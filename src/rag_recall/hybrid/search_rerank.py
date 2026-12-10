@@ -1,366 +1,275 @@
-from PyPDF2 import PdfReader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.embeddings import DashScopeEmbeddings
-from langchain_community.vectorstores import FAISS
-from langchain_community.llms import Tongyi
-from langchain_core.documents import Document
-from rank_bm25 import BM25Okapi
-from modelscope import AutoModelForSequenceClassification, AutoTokenizer, snapshot_download
-from typing import List, Tuple, Set
+"""混合检索 + BGE Rerank 精排的 PDF 问答。"""
+
+from __future__ import annotations
+
+import sys
 from pathlib import Path
-import jieba
+
+_RECALL_ROOT = Path(__file__).resolve().parents[1]
+if str(_RECALL_ROOT) not in sys.path:
+    sys.path.insert(0, str(_RECALL_ROOT))
+_DIR = Path(__file__).resolve().parent
+if str(_DIR) not in sys.path:
+    sys.path.insert(0, str(_DIR))
+
 import torch
-import os
-import pickle
+from common.embeddings import create_embeddings
+from common.paths import DEFAULT_PDF_PATH, MODELS_DIR, VECTOR_DB_HYBRID_DIR
+from common.pdf_store import PDFKnowledgeStore
+from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
+from modelscope import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    snapshot_download,
+)
+from search import HybridRetriever
 
-ROOT = Path(__file__).resolve().parent.parent
+from libs.format import render_template
+from libs.provider import LLMProvider, create_provider
 
-DASHSCOPE_API_KEY = os.getenv('DASHSCOPE_API_KEY')
-if not DASHSCOPE_API_KEY:
-    raise ValueError("请设置环境变量 DASHSCOPE_API_KEY")
+_PROMPTS = _RECALL_ROOT / "common" / "prompts"
+_ANSWER_PROMPT = _PROMPTS / "answer.j2"
+_MULTI_QUERY_PROMPT = _PROMPTS / "multi_queries.j2"
 
-def extract_text_with_page_numbers(pdf) -> Tuple[str, List[int]]:
-    """从PDF中提取文本并记录每行文本对应的页码"""
-    text = ""
-    page_numbers = []
-
-    for page_number, page in enumerate(pdf.pages, start=1):
-        extracted_text = page.extract_text()
-        if extracted_text:
-            text += extracted_text
-            page_numbers.extend([page_number] * len(extracted_text.split("\n")))
-        else:
-            print(f"No text found on page {page_number}.")
-
-    return text, page_numbers
-
-def tokenize_chinese(text: str) -> List[str]:
-    """中文分词"""
-    return list(jieba.cut(text))
 
 class Reranker:
-    """基于ModelScope的Rerank模型"""
+    """基于 ModelScope 的 Rerank 模型。"""
 
-    def __init__(self, model_name: str = "BAAI/bge-reranker-base", cache_dir: str | None = None):
-        """
-        初始化Reranker
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-reranker-base",
+        cache_dir: str | Path | None = None,
+    ):
+        """从 ModelScope 下载并加载序列分类重排序模型。
 
         参数:
-            model_name: ModelScope上的模型名称
-                - BAAI/bge-reranker-base (轻量级，推荐)
-                - BAAI/bge-reranker-large (效果更好，但更慢)
-            cache_dir: 模型缓存目录，默认为项目下的 models/
+            model_name: ModelScope 模型 ID，默认 BAAI/bge-reranker-base
+            cache_dir: 本地模型缓存目录，默认 rag_recall/models
         """
         if cache_dir is None:
-            cache_dir = str(ROOT / "models")
+            cache_dir = MODELS_DIR
+        cache_dir = Path(cache_dir)
         print(f"正在加载Rerank模型: {model_name}")
         print(f"模型缓存目录: {cache_dir}")
-        os.makedirs(cache_dir, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # 先下载模型到指定目录
-        model_dir = snapshot_download(model_name, cache_dir=cache_dir)
+        model_dir = snapshot_download(model_name, cache_dir=str(cache_dir))
         print(f"模型已下载到: {model_dir}")
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
         self.model = AutoModelForSequenceClassification.from_pretrained(model_dir)
         self.model.eval()
-
-        # 使用GPU如果可用
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model.to(self.device)
         print(f"Rerank模型已加载，使用设备: {self.device}")
 
-    def rerank(self, query: str, documents: List[Document], top_k: int = None) -> List[Document]:
-        """
-        对文档进行重排序
+    def rerank(
+        self,
+        query: str,
+        documents: list[Document],
+        top_k: int | None = None,
+    ) -> list[Document]:
+        """按查询与文档相关性分数重排序。
 
         参数:
-            query: 查询文本
-            documents: 待排序的文档列表
-            top_k: 返回前k个结果，None表示返回全部
+            query: 用户查询文本
+            documents: 待重排的 Document 列表
+            top_k: 保留文档数；None 表示全部返回
+
+        返回:
+            按 rerank_score 降序排列的 Document 列表
         """
         if not documents:
             return []
 
-        # 构建query-document对
         pairs = [[query, doc.page_content] for doc in documents]
-
-        # 批量计算分数
         with torch.no_grad():
             inputs = self.tokenizer(
                 pairs,
                 padding=True,
                 truncation=True,
                 max_length=512,
-                return_tensors="pt"
+                return_tensors="pt",
             ).to(self.device)
-
             scores = self.model(**inputs).logits.squeeze(-1).cpu().tolist()
 
-        # 如果只有一个文档，scores可能是float而不是list
         if isinstance(scores, float):
             scores = [scores]
 
-        # 为每个文档添加rerank分数
-        scored_docs = list(zip(documents, scores))
-        scored_docs.sort(key=lambda x: x[1], reverse=True)
-
-        # 更新metadata中的分数
+        scored_docs = sorted(zip(documents, scores), key=lambda x: x[1], reverse=True)
         results = []
         for doc, score in scored_docs:
             doc.metadata["rerank_score"] = score
             results.append(doc)
-
-        if top_k:
+        if top_k is not None:
             results = results[:top_k]
-
         return results
 
-class HybridRetriever:
-    """混合检索器: BM25 + Vector"""
 
-    def __init__(self, chunks: List[str], vectorstore: FAISS, alpha: float = 0.5):
-        self.chunks = chunks
-        self.vectorstore = vectorstore
-        self.alpha = alpha
+class HybridRerankChatPDF:
+    """混合召回 + Rerank 精排 + LLM 回答。"""
 
-        tokenized_chunks = [tokenize_chinese(chunk) for chunk in chunks]
-        self.bm25 = BM25Okapi(tokenized_chunks)
-        self.chunk_to_idx = {chunk: idx for idx, chunk in enumerate(chunks)}
+    def __init__(
+        self,
+        provider: str | LLMProvider = "deepseek",
+        model: str | None = None,
+        *,
+        embedding_backend: str = "local",
+        embedding_model: str | None = None,
+        embedding_dimensions: int | None = None,
+        alpha: float = 0.5,
+        rerank_model: str = "BAAI/bge-reranker-base",
+        rerank_cache_dir: str | Path | None = None,
+    ):
+        """初始化混合检索 + Rerank 问答器。
 
-    def search(self, query: str, k: int = 4) -> List[Document]:
-        """执行混合检索"""
-        tokenized_query = tokenize_chinese(query)
-        bm25_scores = self.bm25.get_scores(tokenized_query)
-
-        max_bm25 = max(bm25_scores) if max(bm25_scores) > 0 else 1
-        bm25_scores_normalized = [s / max_bm25 for s in bm25_scores]
-
-        vector_results = self.vectorstore.similarity_search_with_score(query, k=len(self.chunks))
-
-        vector_scores = {}
-        max_distance = max(score for _, score in vector_results) if vector_results else 1
-        for doc, distance in vector_results:
-            idx = self.chunk_to_idx.get(doc.page_content)
-            if idx is not None:
-                vector_scores[idx] = 1 - (distance / max_distance) if max_distance > 0 else 0
-
-        hybrid_scores = []
-        for idx in range(len(self.chunks)):
-            bm25_score = bm25_scores_normalized[idx]
-            vector_score = vector_scores.get(idx, 0)
-            combined = self.alpha * vector_score + (1 - self.alpha) * bm25_score
-            hybrid_scores.append((idx, combined))
-
-        hybrid_scores.sort(key=lambda x: x[1], reverse=True)
-        top_k = hybrid_scores[:k]
-
-        results = []
-        for idx, score in top_k:
-            doc = Document(page_content=self.chunks[idx], metadata={"hybrid_score": score})
-            results.append(doc)
-
-        return results
-
-def process_text_with_splitter(text: str, page_numbers: List[int], save_path: str = None) -> Tuple[FAISS, List[str]]:
-    """处理文本并创建向量存储"""
-    text_splitter = RecursiveCharacterTextSplitter(
-        separators=["\n\n", "\n", ".", " ", ""],
-        chunk_size=1000,
-        chunk_overlap=200,
-        length_function=len,
-    )
-
-    chunks = text_splitter.split_text(text)
-    print(f"文本被分割成 {len(chunks)} 个块。")
-
-    embeddings = DashScopeEmbeddings(
-        model="text-embedding-v1",
-        dashscope_api_key=DASHSCOPE_API_KEY,
-    )
-
-    knowledgeBase = FAISS.from_texts(chunks, embeddings)
-    print("已从文本块创建知识库。")
-
-    lines = text.split("\n")
-    page_info = {}
-    for chunk in chunks:
-        start_idx = text.find(chunk[:100])
-        if start_idx == -1:
-            for i, line in enumerate(lines):
-                if chunk.startswith(line[:min(50, len(line))]):
-                    start_idx = i
-                    break
-            if start_idx == -1:
-                for i, line in enumerate(lines):
-                    if line and line in chunk:
-                        start_idx = text.find(line)
-                        break
-        if start_idx != -1:
-            line_count = text[:start_idx].count("\n")
-            if line_count < len(page_numbers):
-                page_info[chunk] = page_numbers[line_count]
-            else:
-                page_info[chunk] = page_numbers[-1] if page_numbers else 1
+        参数:
+            provider: Provider 名称或已构造的 LLMProvider
+            model: 覆盖默认聊天模型
+            embedding_backend: ``local``（默认）或 ``provider``
+            embedding_model: 覆盖嵌入模型名
+            embedding_dimensions: 远程 embedding 可选维度
+            alpha: 向量分融合权重
+            rerank_model: ModelScope rerank 模型 ID
+            rerank_cache_dir: rerank 模型缓存目录
+        """
+        if isinstance(provider, LLMProvider):
+            self.provider = provider
+            if model:
+                self.provider.chat_model = model
         else:
-            page_info[chunk] = -1
-    knowledgeBase.page_info = page_info
+            self.provider = create_provider(provider, model=model)
 
-    if save_path:
-        os.makedirs(save_path, exist_ok=True)
-        knowledgeBase.save_local(save_path)
-        print(f"向量数据库已保存到: {save_path}")
-
-        with open(os.path.join(save_path, "page_info.pkl"), "wb") as f:
-            pickle.dump(page_info, f)
-
-        with open(os.path.join(save_path, "chunks.pkl"), "wb") as f:
-            pickle.dump(chunks, f)
-
-    return knowledgeBase, chunks
-
-def load_knowledge_base(load_path: str, embeddings=None) -> Tuple[FAISS, List[str]]:
-    """从磁盘加载向量数据库"""
-    if embeddings is None:
-        embeddings = DashScopeEmbeddings(
-            model="text-embedding-v1",
-            dashscope_api_key=DASHSCOPE_API_KEY,
+        self.alpha = alpha
+        self.embeddings = create_embeddings(
+            embedding_backend,
+            provider=self.provider,
+            model=embedding_model,
+            dimensions=embedding_dimensions,
         )
+        self.store = PDFKnowledgeStore(self.embeddings)
+        self.knowledge_base: FAISS | None = None
+        self.chunks: list[str] = []
+        self.hybrid_retriever: HybridRetriever | None = None
+        self.reranker = Reranker(model_name=rerank_model, cache_dir=rerank_cache_dir)
 
-    knowledgeBase = FAISS.load_local(load_path, embeddings, allow_dangerous_deserialization=True)
-    print(f"向量数据库已从 {load_path} 加载。")
+    def load_or_build(
+        self,
+        pdf_path: str | Path | None = None,
+        vector_db_path: str | Path | None = None,
+        *,
+        force_rebuild: bool = False,
+    ) -> FAISS:
+        """加载或构建向量库与混合检索器。
 
-    page_info_path = os.path.join(load_path, "page_info.pkl")
-    if os.path.exists(page_info_path):
-        with open(page_info_path, "rb") as f:
-            page_info = pickle.load(f)
-        knowledgeBase.page_info = page_info
+        参数:
+            pdf_path: PDF 路径
+            vector_db_path: 向量库目录
+            force_rebuild: 强制重建
 
-    chunks_path = os.path.join(load_path, "chunks.pkl")
-    chunks = []
-    if os.path.exists(chunks_path):
-        with open(chunks_path, "rb") as f:
-            chunks = pickle.load(f)
-
-    return knowledgeBase, chunks
-
-def generate_multi_queries(query: str, llm, num_queries: int = 3) -> List[str]:
-    """使用LLM生成多个查询变体"""
-    prompt = f"""你是一个AI助手，负责生成多个不同视角的搜索查询。
-给定一个用户问题，生成{num_queries}个不同但相关的查询，以帮助检索更全面的信息。
-
-原始问题: {query}
-
-请直接输出{num_queries}个查询，每行一个，不要编号和其他内容:"""
-
-    response = llm.invoke(prompt)
-    queries = [q.strip() for q in response.strip().split('\n') if q.strip()]
-    return [query] + queries[:num_queries]
-
-def hybrid_multi_query_search_with_rerank(
-    query: str,
-    hybrid_retriever: HybridRetriever,
-    reranker: Reranker,
-    llm,
-    initial_k: int = 10,
-    final_k: int = 4
-) -> List[Document]:
-    """混合检索 + 多查询 + Rerank"""
-    queries = generate_multi_queries(query, llm)
-    print(f"生成的查询变体: {queries}")
-
-    # 第一阶段: 多查询混合检索，获取更多候选
-    seen_contents = set()
-    candidate_docs = []
-
-    for q in queries:
-        docs = hybrid_retriever.search(q, k=initial_k)
-        for doc in docs:
-            if doc.page_content not in seen_contents:
-                seen_contents.add(doc.page_content)
-                candidate_docs.append(doc)
-
-    print(f"初步召回 {len(candidate_docs)} 个候选文档")
-
-    # 第二阶段: Rerank精排
-    reranked_docs = reranker.rerank(query, candidate_docs, top_k=final_k)
-    print(f"Rerank后保留 {len(reranked_docs)} 个文档")
-
-    return reranked_docs
-
-def process_query(
-    query: str,
-    hybrid_retriever: HybridRetriever,
-    reranker: Reranker,
-    vectorstore: FAISS,
-    llm
-) -> Tuple[str, Set]:
-    """处理查询并返回回答"""
-    docs = hybrid_multi_query_search_with_rerank(query, hybrid_retriever, reranker, llm)
-
-    context = "\n\n".join([doc.page_content for doc in docs])
-
-    prompt = f"""根据以下上下文回答问题:
-
-{context}
-
-问题: {query}"""
-
-    response = llm.invoke(prompt)
-
-    unique_pages = set()
-    for doc in docs:
-        source_page = vectorstore.page_info.get(doc.page_content.strip(), "未知")
-        unique_pages.add(source_page)
-
-    return response, unique_pages
-
-def main():
-    pdf_path = str(ROOT / '浦发上海浦东发展银行西安分行个金客户经理考核办法.pdf')
-    vector_db_path = str(ROOT / 'data' / 'vector_db_hybrid')
-
-    if os.path.exists(vector_db_path) and os.path.isdir(vector_db_path):
-        print(f"发现现有向量数据库: {vector_db_path}")
-        embeddings = DashScopeEmbeddings(
-            model="text-embedding-v1",
-            dashscope_api_key=DASHSCOPE_API_KEY,
+        返回:
+            FAISS 向量库
+        """
+        kb, chunks = self.store.load_or_build(
+            pdf_path or DEFAULT_PDF_PATH,
+            vector_db_path or VECTOR_DB_HYBRID_DIR,
+            save_chunks=True,
+            force_rebuild=force_rebuild,
         )
-        knowledgeBase, chunks = load_knowledge_base(vector_db_path, embeddings)
-    else:
-        print(f"未找到向量数据库，将从PDF创建新的向量数据库")
-        pdf_reader = PdfReader(pdf_path)
-        text, page_numbers = extract_text_with_page_numbers(pdf_reader)
-        print(f"提取的文本长度: {len(text)} 个字符。")
-        knowledgeBase, chunks = process_text_with_splitter(text, page_numbers, save_path=vector_db_path)
+        if not chunks:
+            chunks = list(getattr(kb, "page_info", {}) or {})
+        self.knowledge_base = kb
+        self.chunks = chunks
+        self.hybrid_retriever = HybridRetriever(chunks, kb, alpha=self.alpha)
+        print("混合检索器已创建 (BM25 + Vector)")
+        return kb
 
-    # 创建混合检索器
-    hybrid_retriever = HybridRetriever(chunks, knowledgeBase, alpha=0.5)
-    print("混合检索器已创建 (BM25 + Vector)")
+    def generate_multi_queries(self, query: str, *, num_queries: int = 3) -> list[str]:
+        """生成多角度查询变体。
 
-    # 创建Reranker (使用ModelScope上的轻量级模型)
-    reranker = Reranker(model_name="BAAI/bge-reranker-base")
+        参数:
+            query: 用户原始问题
+            num_queries: 额外变体条数
 
-    llm = Tongyi(model_name="deepseek-v3", dashscope_api_key=DASHSCOPE_API_KEY)
+        返回:
+            原始问题与变体列表
+        """
+        prompt = render_template(
+            _MULTI_QUERY_PROMPT,
+            {"query": query, "num_queries": num_queries},
+        )
+        response = self.provider.chat(prompt, temperature=0.3)
+        variants = [q.strip() for q in response.strip().split("\n") if q.strip()]
+        return [query] + variants[:num_queries]
 
-    queries = [
-        "客户经理被投诉了，投诉一次扣多少分",
-        # "客户经理每年评聘申报时间是怎样的？",
-        # "客户经理的考核标准是什么？"
-    ]
+    def search_with_rerank(
+        self,
+        query: str,
+        *,
+        initial_k: int = 10,
+        final_k: int = 4,
+        num_queries: int = 3,
+    ) -> list[Document]:
+        """多查询混合召回后再 Rerank。
 
-    for query in queries:
-        print("\n" + "="*50)
-        print(f"查询: {query}")
+        参数:
+            query: 用户问题
+            initial_k: 每条混合检索召回候选数
+            final_k: Rerank 后保留数
+            num_queries: 额外变体数
 
-        response, unique_pages = process_query(query, hybrid_retriever, reranker, knowledgeBase, llm)
+        返回:
+            精排后的 Document 列表
+        """
+        if self.hybrid_retriever is None:
+            raise RuntimeError("请先调用 load_or_build() 加载知识库")
 
-        print("\n回答:")
-        print(response)
+        queries = self.generate_multi_queries(query, num_queries=num_queries)
+        print(f"生成的查询变体: {queries}")
 
-        print("\n来源页码:")
-        for page in sorted(unique_pages):
-            print(f"- 第 {page} 页")
-        print("="*50)
+        seen: set[str] = set()
+        candidates: list[Document] = []
+        for q in queries:
+            for doc in self.hybrid_retriever.search(q, k=initial_k):
+                if doc.page_content not in seen:
+                    seen.add(doc.page_content)
+                    candidates.append(doc)
 
-if __name__ == "__main__":
-    main()
+        print(f"初步召回 {len(candidates)} 个候选文档")
+        reranked = self.reranker.rerank(query, candidates, top_k=final_k)
+        print(f"Rerank后保留 {len(reranked)} 个文档")
+        return reranked
+
+    def ask(
+        self,
+        query: str,
+        *,
+        initial_k: int = 10,
+        final_k: int = 4,
+        num_queries: int = 3,
+    ) -> tuple[str, set]:
+        """混合检索 + Rerank 后生成答案。
+
+        参数:
+            query: 用户问题
+            initial_k: 召回候选数
+            final_k: 精排保留数
+            num_queries: 额外变体数
+
+        返回:
+            (回答文本, 来源页码集合)
+        """
+        docs = self.search_with_rerank(
+            query,
+            initial_k=initial_k,
+            final_k=final_k,
+            num_queries=num_queries,
+        )
+        context = "\n\n".join(doc.page_content for doc in docs)
+        prompt = render_template(_ANSWER_PROMPT, {"context": context, "query": query})
+        answer = self.provider.chat(prompt, temperature=0.3)
+
+        page_info = getattr(self.knowledge_base, "page_info", {}) or {}
+        pages = {page_info.get(doc.page_content.strip(), "未知") for doc in docs}
+        return answer, pages

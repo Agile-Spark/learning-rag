@@ -1,291 +1,245 @@
-from PyPDF2 import PdfReader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.embeddings import DashScopeEmbeddings
+"""BM25 + 向量混合检索的 PDF 问答。"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_RECALL_ROOT = Path(__file__).resolve().parents[1]
+if str(_RECALL_ROOT) not in sys.path:
+    sys.path.insert(0, str(_RECALL_ROOT))
+
+import jieba
+from common.embeddings import create_embeddings
+from common.paths import DEFAULT_PDF_PATH, VECTOR_DB_HYBRID_DIR
+from common.pdf_store import PDFKnowledgeStore
 from langchain_community.vectorstores import FAISS
-from langchain_community.llms import Tongyi
 from langchain_core.documents import Document
 from rank_bm25 import BM25Okapi
-from typing import List, Tuple, Set
-from pathlib import Path
-import jieba
-import os
-import pickle
 
-ROOT = Path(__file__).resolve().parent.parent
+from libs.format import render_template
+from libs.provider import LLMProvider, create_provider
 
-DASHSCOPE_API_KEY = os.getenv('DASHSCOPE_API_KEY')
-if not DASHSCOPE_API_KEY:
-    raise ValueError("请设置环境变量 DASHSCOPE_API_KEY")
+_PROMPTS = _RECALL_ROOT / "common" / "prompts"
+_ANSWER_PROMPT = _PROMPTS / "answer.j2"
+_MULTI_QUERY_PROMPT = _PROMPTS / "multi_queries.j2"
 
-def extract_text_with_page_numbers(pdf) -> Tuple[str, List[int]]:
-    """从PDF中提取文本并记录每行文本对应的页码"""
-    text = ""
-    page_numbers = []
 
-    for page_number, page in enumerate(pdf.pages, start=1):
-        extracted_text = page.extract_text()
-        if extracted_text:
-            text += extracted_text
-            page_numbers.extend([page_number] * len(extracted_text.split("\n")))
-        else:
-            print(f"No text found on page {page_number}.")
+def tokenize_chinese(text: str) -> list[str]:
+    """对中文文本进行 jieba 分词。
 
-    return text, page_numbers
+    参数:
+        text: 待分词的字符串
 
-def tokenize_chinese(text: str) -> List[str]:
-    """中文分词"""
+    返回:
+        分词后的词元列表
+    """
     return list(jieba.cut(text))
 
-class HybridRetriever:
-    """混合检索器: BM25 + Vector"""
 
-    def __init__(self, chunks: List[str], vectorstore: FAISS, alpha: float = 0.5):
-        """
-        初始化混合检索器
+class HybridRetriever:
+    """混合检索器: BM25 + Vector。"""
+
+    def __init__(self, chunks: list[str], vectorstore: FAISS, alpha: float = 0.5):
+        """初始化 BM25 与向量检索融合的混合检索器。
 
         参数:
-            chunks: 文本块列表
-            vectorstore: FAISS向量存储
-            alpha: 向量检索权重 (0-1), BM25权重为 1-alpha
+            chunks: 用于 BM25 索引的文本块列表
+            vectorstore: 已构建的 FAISS 向量存储
+            alpha: 向量分在融合中的权重，取值 0–1，BM25 权重为 1-alpha
         """
         self.chunks = chunks
         self.vectorstore = vectorstore
         self.alpha = alpha
-
-        # 构建BM25索引
         tokenized_chunks = [tokenize_chinese(chunk) for chunk in chunks]
         self.bm25 = BM25Okapi(tokenized_chunks)
-
-        # 构建chunk到索引的映射
         self.chunk_to_idx = {chunk: idx for idx, chunk in enumerate(chunks)}
 
-    def search(self, query: str, k: int = 4) -> List[Document]:
-        """
-        执行混合检索
+    def search(self, query: str, k: int = 4) -> list[Document]:
+        """融合 BM25 与向量相似度分数并返回 Top-K 文档。
 
         参数:
-            query: 查询文本
-            k: 返回结果数量
+            query: 用户查询文本
+            k: 返回的文档数量，默认 4
+
+        返回:
+            带 hybrid_score 元数据的 Document 列表
         """
-        # BM25检索
         tokenized_query = tokenize_chinese(query)
         bm25_scores = self.bm25.get_scores(tokenized_query)
-
-        # 归一化BM25分数
         max_bm25 = max(bm25_scores) if max(bm25_scores) > 0 else 1
         bm25_scores_normalized = [s / max_bm25 for s in bm25_scores]
 
-        # 向量检索 (获取更多结果用于融合)
-        vector_results = self.vectorstore.similarity_search_with_score(query, k=len(self.chunks))
-
-        # 构建向量分数字典 (距离越小越好，转换为分数)
-        vector_scores = {}
-        max_distance = max(score for _, score in vector_results) if vector_results else 1
+        vector_results = self.vectorstore.similarity_search_with_score(
+            query, k=len(self.chunks)
+        )
+        vector_scores: dict[int, float] = {}
+        max_distance = (
+            max(score for _, score in vector_results) if vector_results else 1
+        )
         for doc, distance in vector_results:
             idx = self.chunk_to_idx.get(doc.page_content)
             if idx is not None:
-                # 距离转分数: 1 - (distance / max_distance)
-                vector_scores[idx] = 1 - (distance / max_distance) if max_distance > 0 else 0
+                vector_scores[idx] = (
+                    1 - (distance / max_distance) if max_distance > 0 else 0
+                )
 
-        # 融合分数
         hybrid_scores = []
         for idx in range(len(self.chunks)):
-            bm25_score = bm25_scores_normalized[idx]
-            vector_score = vector_scores.get(idx, 0)
-            combined = self.alpha * vector_score + (1 - self.alpha) * bm25_score
+            combined = (
+                self.alpha * vector_scores.get(idx, 0)
+                + (1 - self.alpha) * bm25_scores_normalized[idx]
+            )
             hybrid_scores.append((idx, combined))
 
-        # 排序并返回top-k
         hybrid_scores.sort(key=lambda x: x[1], reverse=True)
-        top_k = hybrid_scores[:k]
+        return [
+            Document(
+                page_content=self.chunks[idx],
+                metadata={"hybrid_score": score},
+            )
+            for idx, score in hybrid_scores[:k]
+        ]
 
-        results = []
-        for idx, score in top_k:
-            doc = Document(page_content=self.chunks[idx], metadata={"hybrid_score": score})
-            results.append(doc)
 
-        return results
+class HybridChatPDF:
+    """混合检索（BM25+向量）+ 多查询 + LLM 回答。"""
 
-def process_text_with_splitter(text: str, page_numbers: List[int], save_path: str = None) -> Tuple[FAISS, List[str]]:
-    """处理文本并创建向量存储，同时返回chunks用于BM25"""
-    text_splitter = RecursiveCharacterTextSplitter(
-        separators=["\n\n", "\n", ".", " ", ""],
-        chunk_size=1000,
-        chunk_overlap=200,
-        length_function=len,
-    )
+    def __init__(
+        self,
+        provider: str | LLMProvider = "deepseek",
+        model: str | None = None,
+        *,
+        embedding_backend: str = "local",
+        embedding_model: str | None = None,
+        embedding_dimensions: int | None = None,
+        alpha: float = 0.5,
+    ):
+        """初始化混合检索 PDF 问答器。
 
-    chunks = text_splitter.split_text(text)
-    print(f"文本被分割成 {len(chunks)} 个块。")
-
-    embeddings = DashScopeEmbeddings(
-        model="text-embedding-v1",
-        dashscope_api_key=DASHSCOPE_API_KEY,
-    )
-
-    knowledgeBase = FAISS.from_texts(chunks, embeddings)
-    print("已从文本块创建知识库。")
-
-    lines = text.split("\n")
-    page_info = {}
-    for chunk in chunks:
-        start_idx = text.find(chunk[:100])
-        if start_idx == -1:
-            for i, line in enumerate(lines):
-                if chunk.startswith(line[:min(50, len(line))]):
-                    start_idx = i
-                    break
-            if start_idx == -1:
-                for i, line in enumerate(lines):
-                    if line and line in chunk:
-                        start_idx = text.find(line)
-                        break
-        if start_idx != -1:
-            line_count = text[:start_idx].count("\n")
-            if line_count < len(page_numbers):
-                page_info[chunk] = page_numbers[line_count]
-            else:
-                page_info[chunk] = page_numbers[-1] if page_numbers else 1
+        参数:
+            provider: Provider 名称或已构造的 LLMProvider
+            model: 覆盖默认聊天模型
+            embedding_backend: ``local``（默认）或 ``provider``
+            embedding_model: 覆盖嵌入模型名
+            embedding_dimensions: 远程 embedding 可选维度
+            alpha: 向量分融合权重，默认 0.5
+        """
+        if isinstance(provider, LLMProvider):
+            self.provider = provider
+            if model:
+                self.provider.chat_model = model
         else:
-            page_info[chunk] = -1
-    knowledgeBase.page_info = page_info
+            self.provider = create_provider(provider, model=model)
 
-    if save_path:
-        os.makedirs(save_path, exist_ok=True)
-        knowledgeBase.save_local(save_path)
-        print(f"向量数据库已保存到: {save_path}")
-
-        with open(os.path.join(save_path, "page_info.pkl"), "wb") as f:
-            pickle.dump(page_info, f)
-
-        with open(os.path.join(save_path, "chunks.pkl"), "wb") as f:
-            pickle.dump(chunks, f)
-        print(f"chunks已保存到: {os.path.join(save_path, 'chunks.pkl')}")
-
-    return knowledgeBase, chunks
-
-def load_knowledge_base(load_path: str, embeddings=None) -> Tuple[FAISS, List[str]]:
-    """从磁盘加载向量数据库、页码信息和chunks"""
-    if embeddings is None:
-        embeddings = DashScopeEmbeddings(
-            model="text-embedding-v1",
-            dashscope_api_key=DASHSCOPE_API_KEY,
+        self.alpha = alpha
+        self.embeddings = create_embeddings(
+            embedding_backend,
+            provider=self.provider,
+            model=embedding_model,
+            dimensions=embedding_dimensions,
         )
+        self.store = PDFKnowledgeStore(self.embeddings)
+        self.knowledge_base: FAISS | None = None
+        self.chunks: list[str] = []
+        self.hybrid_retriever: HybridRetriever | None = None
 
-    knowledgeBase = FAISS.load_local(load_path, embeddings, allow_dangerous_deserialization=True)
-    print(f"向量数据库已从 {load_path} 加载。")
+    def load_or_build(
+        self,
+        pdf_path: str | Path | None = None,
+        vector_db_path: str | Path | None = None,
+        *,
+        force_rebuild: bool = False,
+    ) -> FAISS:
+        """加载或构建混合检索所需的向量库与 chunks。
 
-    page_info_path = os.path.join(load_path, "page_info.pkl")
-    if os.path.exists(page_info_path):
-        with open(page_info_path, "rb") as f:
-            page_info = pickle.load(f)
-        knowledgeBase.page_info = page_info
-        print("页码信息已加载。")
+        参数:
+            pdf_path: PDF 路径
+            vector_db_path: 向量库目录，默认 data/vector_db_hybrid
+            force_rebuild: 强制重建
 
-    chunks_path = os.path.join(load_path, "chunks.pkl")
-    chunks = []
-    if os.path.exists(chunks_path):
-        with open(chunks_path, "rb") as f:
-            chunks = pickle.load(f)
-        print("chunks已加载。")
-
-    return knowledgeBase, chunks
-
-def generate_multi_queries(query: str, llm, num_queries: int = 3) -> List[str]:
-    """使用LLM生成多个查询变体"""
-    prompt = f"""你是一个AI助手，负责生成多个不同视角的搜索查询。
-给定一个用户问题，生成{num_queries}个不同但相关的查询，以帮助检索更全面的信息。
-
-原始问题: {query}
-
-请直接输出{num_queries}个查询，每行一个，不要编号和其他内容:"""
-
-    response = llm.invoke(prompt)
-    queries = [q.strip() for q in response.strip().split('\n') if q.strip()]
-    return [query] + queries[:num_queries]
-
-def hybrid_multi_query_search(query: str, hybrid_retriever: HybridRetriever, llm, k: int = 4) -> List[Document]:
-    """混合检索 + 多查询"""
-    queries = generate_multi_queries(query, llm)
-    print(f"生成的查询变体: {queries}")
-
-    seen_contents = set()
-    unique_docs = []
-
-    for q in queries:
-        docs = hybrid_retriever.search(q, k=k)
-        for doc in docs:
-            if doc.page_content not in seen_contents:
-                seen_contents.add(doc.page_content)
-                unique_docs.append(doc)
-
-    return unique_docs
-
-def process_query(query: str, hybrid_retriever: HybridRetriever, vectorstore: FAISS, llm) -> Tuple[str, Set]:
-    """处理查询并返回回答"""
-    docs = hybrid_multi_query_search(query, hybrid_retriever, llm)
-    print(f"找到 {len(docs)} 个相关文档")
-
-    context = "\n\n".join([doc.page_content for doc in docs])
-
-    prompt = f"""根据以下上下文回答问题:
-
-{context}
-
-问题: {query}"""
-
-    response = llm.invoke(prompt)
-
-    unique_pages = set()
-    for doc in docs:
-        source_page = vectorstore.page_info.get(doc.page_content.strip(), "未知")
-        unique_pages.add(source_page)
-
-    return response, unique_pages
-
-def main():
-    pdf_path = str(ROOT / '浦发上海浦东发展银行西安分行个金客户经理考核办法.pdf')
-    vector_db_path = str(ROOT / 'data' / 'vector_db_hybrid')
-
-    if os.path.exists(vector_db_path) and os.path.isdir(vector_db_path):
-        print(f"发现现有向量数据库: {vector_db_path}")
-        embeddings = DashScopeEmbeddings(
-            model="text-embedding-v1",
-            dashscope_api_key=DASHSCOPE_API_KEY,
+        返回:
+            FAISS 向量库
+        """
+        kb, chunks = self.store.load_or_build(
+            pdf_path or DEFAULT_PDF_PATH,
+            vector_db_path or VECTOR_DB_HYBRID_DIR,
+            save_chunks=True,
+            force_rebuild=force_rebuild,
         )
-        knowledgeBase, chunks = load_knowledge_base(vector_db_path, embeddings)
-    else:
-        print(f"未找到向量数据库，将从PDF创建新的向量数据库")
-        pdf_reader = PdfReader(pdf_path)
-        text, page_numbers = extract_text_with_page_numbers(pdf_reader)
-        print(f"提取的文本长度: {len(text)} 个字符。")
-        knowledgeBase, chunks = process_text_with_splitter(text, page_numbers, save_path=vector_db_path)
+        if not chunks:
+            # 旧库可能无 chunks.pkl，从 page_info 的 key 恢复
+            chunks = list(getattr(kb, "page_info", {}) or {})
+        self.knowledge_base = kb
+        self.chunks = chunks
+        self.hybrid_retriever = HybridRetriever(chunks, kb, alpha=self.alpha)
+        print(f"混合检索器已创建 (BM25 + Vector, alpha={self.alpha})")
+        return kb
 
-    # 创建混合检索器 (alpha=0.5 表示BM25和向量各占50%权重)
-    hybrid_retriever = HybridRetriever(chunks, knowledgeBase, alpha=0.5)
-    print("混合检索器已创建 (BM25 + Vector, alpha=0.5)")
+    def generate_multi_queries(self, query: str, *, num_queries: int = 3) -> list[str]:
+        """生成多角度查询变体。
 
-    llm = Tongyi(model_name="deepseek-v3", dashscope_api_key=DASHSCOPE_API_KEY)
+        参数:
+            query: 用户原始问题
+            num_queries: 额外变体条数，默认 3
 
-    queries = [
-        "客户经理被投诉了，投诉一次扣多少分",
-        "客户经理每年评聘申报时间是怎样的？",
-        "客户经理的考核标准是什么？"
-    ]
+        返回:
+            原始问题与变体列表
+        """
+        prompt = render_template(
+            _MULTI_QUERY_PROMPT,
+            {"query": query, "num_queries": num_queries},
+        )
+        response = self.provider.chat(prompt, temperature=0.3)
+        variants = [q.strip() for q in response.strip().split("\n") if q.strip()]
+        return [query] + variants[:num_queries]
 
-    for query in queries:
-        print("\n" + "="*50)
-        print(f"查询: {query}")
+    def hybrid_multi_query_search(
+        self, query: str, *, k: int = 4, num_queries: int = 3
+    ) -> list[Document]:
+        """多查询 + 混合检索并去重。
 
-        response, unique_pages = process_query(query, hybrid_retriever, knowledgeBase, llm)
+        参数:
+            query: 用户问题
+            k: 每条查询召回数
+            num_queries: 额外变体数
 
-        print("\n回答:")
-        print(response)
+        返回:
+            去重后的 Document 列表
+        """
+        if self.hybrid_retriever is None:
+            raise RuntimeError("请先调用 load_or_build() 加载知识库")
 
-        print("\n来源页码:")
-        for page in sorted(unique_pages):
-            print(f"- 第 {page} 页")
-        print("="*50)
+        queries = self.generate_multi_queries(query, num_queries=num_queries)
+        print(f"生成的查询变体: {queries}")
 
-if __name__ == "__main__":
-    main()
+        seen: set[str] = set()
+        unique_docs: list[Document] = []
+        for q in queries:
+            for doc in self.hybrid_retriever.search(q, k=k):
+                if doc.page_content not in seen:
+                    seen.add(doc.page_content)
+                    unique_docs.append(doc)
+        return unique_docs
+
+    def ask(self, query: str, *, k: int = 4, num_queries: int = 3) -> tuple[str, set]:
+        """混合多查询检索并由大模型生成答案。
+
+        参数:
+            query: 用户问题
+            k: 每条查询召回数
+            num_queries: 额外变体数
+
+        返回:
+            (回答文本, 来源页码集合)
+        """
+        docs = self.hybrid_multi_query_search(query, k=k, num_queries=num_queries)
+        print(f"找到 {len(docs)} 个相关文档")
+
+        context = "\n\n".join(doc.page_content for doc in docs)
+        prompt = render_template(_ANSWER_PROMPT, {"context": context, "query": query})
+        answer = self.provider.chat(prompt, temperature=0.3)
+
+        page_info = getattr(self.knowledge_base, "page_info", {}) or {}
+        pages = {page_info.get(doc.page_content.strip(), "未知") for doc in docs}
+        return answer, pages

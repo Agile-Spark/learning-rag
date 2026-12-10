@@ -8,6 +8,7 @@ dependencies = [
     "dashscope==1.25.5",
     "faiss-cpu==1.9.0.post1",
     "jieba==0.42.1",
+    "jinja2>=3.1.0",
     "numpy==2.2.6",
     "openai==1.99.9",
     "pandas==2.2.3",
@@ -47,5 +48,12 @@ dependencies = [
     "sentence-transformers>=3.0.0",
 ]
 
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["libs"]
+
 [tool.uv]
-package = false
+package = true

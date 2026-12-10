@@ -1,55 +1,128 @@
-# 知识库版本管理与性能比较
-# 导入依赖库
-import os
-from datetime import datetime
+"""知识库版本管理与检索性能对比。"""
 
-import dashscope
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
 import faiss
 import numpy as np
-from openai import OpenAI
 
-# 从环境变量中获取 API Key
-dashscope.api_key = os.getenv("DASHSCOPE_API_KEY")
+from libs.provider import LLMProvider, create_provider
 
-# 初始化百炼兼容的 OpenAI 客户端
-client = OpenAI(
-    api_key=dashscope.api_key,
-    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+# 网关无 embedding 通道时的本地默认模型（中英多语，体积较小）
+_DEFAULT_LOCAL_EMBEDDING_MODEL = (
+    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 )
 
-# 全局配置
-TEXT_EMBEDDING_MODEL = "text-embedding-v4"
-TEXT_EMBEDDING_DIM = 1024
 
+class _LocalEmbedder:
+    """基于 sentence-transformers 的本地文本向量化器。"""
 
-# 基于 prompt 生成文本
-def get_completion(prompt, model="qwen-turbo-latest"):
-    messages = [{"role": "user", "content": prompt}]
-    response = dashscope.Generation.call(
-        model=model,
-        messages=messages,
-        result_format="message",
-        temperature=0.3,
-    )
-    return response.output.choices[0].message.content
+    def __init__(self, model_name: str = _DEFAULT_LOCAL_EMBEDDING_MODEL):
+        from sentence_transformers import SentenceTransformer
 
+        self.model_name = model_name
+        self._model = SentenceTransformer(model_name)
+        dim_fn = getattr(
+            self._model,
+            "get_embedding_dimension",
+            self._model.get_sentence_embedding_dimension,
+        )
+        self.embedding_dim = int(dim_fn())
 
-def get_text_embedding(text):
-    """获取文本的 Embedding"""
-    response = client.embeddings.create(
-        model=TEXT_EMBEDDING_MODEL, input=text, dimensions=TEXT_EMBEDDING_DIM
-    )
-    return response.data[0].embedding
+    def embed(self, text: str) -> list[float]:
+        vector = self._model.encode(text, normalize_embeddings=True)
+        return vector.tolist()
 
 
 class KnowledgeBaseVersionManager:
-    def __init__(self, model="qwen-turbo-latest"):
-        self.model = model
-        self.versions = {}
+    def __init__(
+        self,
+        provider: str | LLMProvider = "local",
+        model: str | None = None,
+        embedding_model: str | None = None,
+        embedding_dim: int | None = None,
+    ):
+        """初始化知识库版本管理器。
+
+        参数:
+            provider: ``local`` 使用本地 sentence-transformers；
+                或 ``qianwen`` 等远程 Provider / 已构造的 LLMProvider。
+                当前常用中转网关往往无 embedding 通道，默认 ``local``。
+            model: 远程 Provider 的聊天模型覆盖（本地模式忽略）
+            embedding_model: 向量模型名；local 默认为多语 MiniLM，
+                远程为空则用厂商默认（如 text-embedding-v3）
+            embedding_dim: 远程向量维度；local 模式忽略并由模型输出维度决定
+
+        返回:
+            无
+        """
+        self.provider: LLMProvider | None = None
+        self._local_embedder: _LocalEmbedder | None = None
+
+        provider_name = provider if isinstance(provider, str) else provider.name
+        if isinstance(provider, str) and provider.lower() == "local":
+            self._local_embedder = _LocalEmbedder(
+                embedding_model or _DEFAULT_LOCAL_EMBEDDING_MODEL
+            )
+            self.embedding_model = self._local_embedder.model_name
+            self.embedding_dim = self._local_embedder.embedding_dim
+        else:
+            if isinstance(provider, LLMProvider):
+                self.provider = provider
+                if model:
+                    self.provider.chat_model = model
+                if embedding_model:
+                    self.provider.embedding_model = embedding_model
+            else:
+                self.provider = create_provider(
+                    provider,
+                    model=model,
+                    embedding_model=embedding_model,
+                )
+            if self.provider.embedding_model is None:
+                raise ValueError(
+                    f"Provider '{provider_name}' 未配置 embedding 模型。"
+                    "请改用 provider='local'，或换有 embedding 通道的 base_url / 厂商。"
+                )
+            self.embedding_model = self.provider.embedding_model
+            self.embedding_dim = embedding_dim
+
+        self.versions: dict[str, Any] = {}
+
+    def get_text_embedding(self, text: str) -> list[float]:
+        """将文本转为向量表示。
+
+        参数:
+            text: 待嵌入的文本
+
+        返回:
+            浮点数嵌入向量列表
+        """
+        if self._local_embedder is not None:
+            return self._local_embedder.embed(text)
+
+        assert self.provider is not None
+        kwargs: dict[str, Any] = {"model": self.embedding_model}
+        if self.embedding_dim is not None:
+            kwargs["dimensions"] = self.embedding_dim
+        vector = self.provider.embed(text, **kwargs)[0]
+        if self.embedding_dim is None:
+            self.embedding_dim = len(vector)
+        return vector
 
     def create_version(self, knowledge_base, version_name, description=""):
-        """创建知识库版本"""
-        # 构建向量索引
+        """为知识库快照创建命名版本并构建向量索引。
+
+        参数:
+            knowledge_base: 知识切片列表
+            version_name: 版本唯一名称
+            description: 版本说明，默认空字符串
+
+        返回:
+            含索引、统计与元数据的版本信息字典
+        """
         metadata_store, text_index = self.build_vector_index(knowledge_base)
 
         version_info = {
@@ -66,7 +139,14 @@ class KnowledgeBaseVersionManager:
         return version_info
 
     def build_vector_index(self, knowledge_base):
-        """构建向量索引"""
+        """为知识库各切片计算嵌入并建立 FAISS 向量索引。
+
+        参数:
+            knowledge_base: 知识切片列表
+
+        返回:
+            (metadata_store, text_index_map) 元组，分别为元数据列表与 FAISS 索引
+        """
         metadata_store = []
         text_vectors = []
 
@@ -81,13 +161,16 @@ class KnowledgeBaseVersionManager:
                 "chunk_id": chunk.get("id", f"chunk_{i}"),
             }
 
-            # 获取文本embedding
-            vector = get_text_embedding(content)
+            vector = self.get_text_embedding(content)
             text_vectors.append(vector)
             metadata_store.append(metadata)
 
-        # 创建FAISS索引
-        text_index = faiss.IndexFlatL2(TEXT_EMBEDDING_DIM)
+        if self.embedding_dim is None:
+            if not text_vectors:
+                raise ValueError("知识库为空，无法推断 embedding 维度")
+            self.embedding_dim = len(text_vectors[0])
+
+        text_index = faiss.IndexFlatL2(self.embedding_dim)
         text_index_map = faiss.IndexIDMap(text_index)
 
         if text_vectors:
@@ -99,7 +182,14 @@ class KnowledgeBaseVersionManager:
         return metadata_store, text_index_map
 
     def calculate_version_statistics(self, knowledge_base):
-        """计算版本统计信息"""
+        """汇总知识库切片的数量与长度统计。
+
+        参数:
+            knowledge_base: 知识切片列表
+
+        返回:
+            含 total_chunks、total_content_length、average_chunk_length 的字典
+        """
         total_chunks = len(knowledge_base)
         total_content_length = sum(
             len(chunk.get("content", "")) for chunk in knowledge_base
@@ -114,7 +204,15 @@ class KnowledgeBaseVersionManager:
         }
 
     def compare_versions(self, version1_name, version2_name):
-        """比较两个版本的差异"""
+        """对比两个已注册版本的内容变更与统计差异。
+
+        参数:
+            version1_name: 基准版本名称
+            version2_name: 对比版本名称
+
+        返回:
+            含 changes、statistics_comparison 的字典；版本不存在时含 error 键
+        """
         if version1_name not in self.versions or version2_name not in self.versions:
             return {"error": "版本不存在"}
 
@@ -137,7 +235,15 @@ class KnowledgeBaseVersionManager:
         return comparison
 
     def detect_changes(self, kb1, kb2):
-        """检测知识库变化"""
+        """按切片 ID 比对两份知识库的新增、删除、修改与未变条目。
+
+        参数:
+            kb1: 较早或基准知识库列表
+            kb2: 较新或目标知识库列表
+
+        返回:
+            含 added_chunks、removed_chunks、modified_chunks、unchanged_chunks 的字典
+        """
         changes = {
             "added_chunks": [],
             "removed_chunks": [],
@@ -145,11 +251,9 @@ class KnowledgeBaseVersionManager:
             "unchanged_chunks": [],
         }
 
-        # 创建ID映射
         kb1_dict = {chunk.get("id"): chunk for chunk in kb1}
         kb2_dict = {chunk.get("id"): chunk for chunk in kb2}
 
-        # 检测新增和删除
         kb1_ids = set(kb1_dict.keys())
         kb2_ids = set(kb2_dict.keys())
 
@@ -157,19 +261,16 @@ class KnowledgeBaseVersionManager:
         removed_ids = kb1_ids - kb2_ids
         common_ids = kb1_ids & kb2_ids
 
-        # 记录新增的知识切片
         for chunk_id in added_ids:
             changes["added_chunks"].append(
                 {"id": chunk_id, "content": kb2_dict[chunk_id].get("content", "")}
             )
 
-        # 记录删除的知识切片
         for chunk_id in removed_ids:
             changes["removed_chunks"].append(
                 {"id": chunk_id, "content": kb1_dict[chunk_id].get("content", "")}
             )
 
-        # 检测修改的知识切片
         for chunk_id in common_ids:
             chunk1 = kb1_dict[chunk_id]
             chunk2 = kb2_dict[chunk_id]
@@ -188,7 +289,15 @@ class KnowledgeBaseVersionManager:
         return changes
 
     def compare_statistics(self, stats1, stats2):
-        """比较统计信息"""
+        """逐项对比两个版本的统计指标并计算差值与百分比变化。
+
+        参数:
+            stats1: 版本一的统计字典
+            stats2: 版本二的统计字典
+
+        返回:
+            各统计键对应的对比结果字典
+        """
         comparison = {}
 
         for key in stats1.keys():
@@ -212,7 +321,15 @@ class KnowledgeBaseVersionManager:
         return comparison
 
     def compare_dict_statistics(self, dict1, dict2):
-        """比较字典类型的统计信息"""
+        """对比两个嵌套统计字典中同名键的数值差异。
+
+        参数:
+            dict1: 版本一侧的字典统计
+            dict2: 版本另一侧的字典统计
+
+        返回:
+            各键含 version1、version2、difference 的对比字典
+        """
         comparison = {}
         all_keys = set(dict1.keys()) | set(dict2.keys())
 
@@ -228,7 +345,15 @@ class KnowledgeBaseVersionManager:
         return comparison
 
     def evaluate_version_performance(self, version_name, test_queries):
-        """评估版本性能"""
+        """在测试查询集上评估指定版本的检索准确率与响应耗时。
+
+        参数:
+            version_name: 已注册的版本名称
+            test_queries: 测试项列表，含 query 与可选 expected_answer
+
+        返回:
+            含逐条 query_results 与 overall_metrics 的字典；版本不存在时含 error
+        """
         if version_name not in self.versions:
             return {"error": "版本不存在"}
 
@@ -247,7 +372,6 @@ class KnowledgeBaseVersionManager:
             query = query_info["query"]
             expected_answer = query_info.get("expected_answer", "")
 
-            # 使用embedding检索
             start_time = datetime.now()
             retrieved_chunks = self.retrieve_relevant_chunks(query, version_name)
             end_time = datetime.now()
@@ -255,7 +379,6 @@ class KnowledgeBaseVersionManager:
             response_time = (end_time - start_time).total_seconds()
             response_times.append(response_time)
 
-            # 评估检索质量
             is_correct = self.evaluate_retrieval_quality(
                 query, retrieved_chunks, expected_answer
             )
@@ -271,7 +394,6 @@ class KnowledgeBaseVersionManager:
                 }
             )
 
-        # 计算整体指标
         accuracy = correct_answers / total_queries if total_queries > 0 else 0
         avg_response_time = (
             sum(response_times) / len(response_times) if response_times else 0
@@ -287,7 +409,16 @@ class KnowledgeBaseVersionManager:
         return performance_metrics
 
     def retrieve_relevant_chunks(self, query, version_name, k=3):
-        """使用embedding和faiss检索相关知识切片"""
+        """基于嵌入向量与 FAISS 在指定版本中检索最相关的知识切片。
+
+        参数:
+            query: 用户查询文本
+            version_name: 版本名称
+            k: 返回切片数量，默认 3
+
+        返回:
+            含 id、content、similarity_score 的切片列表；版本无效时返回空列表
+        """
         if version_name not in self.versions:
             return []
 
@@ -295,37 +426,41 @@ class KnowledgeBaseVersionManager:
         metadata_store = version_info["metadata_store"]
         text_index = version_info["text_index"]
 
-        # 获取查询的embedding
-        query_vector = np.array([get_text_embedding(query)]).astype("float32")
+        query_vector = np.array([self.get_text_embedding(query)]).astype("float32")
 
-        # 使用faiss进行检索
         distances, indices = text_index.search(query_vector, k)
 
         relevant_chunks = []
         for i, doc_id in enumerate(indices[0]):
-            if doc_id != -1:  # faiss返回-1表示没有找到匹配
-                # 通过ID在元数据中查找
+            if doc_id != -1:  # faiss 返回 -1 表示未命中
                 match = next(
                     (item for item in metadata_store if item["id"] == doc_id), None
                 )
                 if match:
-                    # 构造返回的知识切片格式
                     chunk = {
                         "id": match["chunk_id"],
                         "content": match["content"],
                         "similarity_score": 1.0
-                        / (1.0 + distances[0][i]),  # 将距离转换为相似度
+                        / (1.0 + distances[0][i]),  # L2 距离转相似度
                     }
                     relevant_chunks.append(chunk)
 
         return relevant_chunks
 
     def evaluate_retrieval_quality(self, query, retrieved_chunks, expected_answer):
-        """评估检索质量"""
+        """判断检索结果中是否包含期望答案关键词（简化命中率）。
+
+        参数:
+            query: 用户查询文本（当前逻辑未直接使用）
+            retrieved_chunks: 检索到的知识切片列表
+            expected_answer: 期望答案或需匹配的关键词子串
+
+        返回:
+            任一切片内容包含期望答案（忽略大小写）时返回 True，否则 False
+        """
         if not retrieved_chunks:
             return False
 
-        # 简化的质量评估
         for chunk in retrieved_chunks:
             content = chunk.get("content", "").lower()
             if expected_answer.lower() in content:
@@ -334,7 +469,16 @@ class KnowledgeBaseVersionManager:
         return False
 
     def compare_version_performance(self, version1_name, version2_name, test_queries):
-        """比较两个版本的性能"""
+        """在同一测试集上对比两版本的准确率与响应时间并给出建议。
+
+        参数:
+            version1_name: 第一个版本名称
+            version2_name: 第二个版本名称
+            test_queries: 测试查询列表
+
+        返回:
+            含 performance_comparison 与 recommendation 的字典；评估失败时含 error
+        """
         perf1 = self.evaluate_version_performance(version1_name, test_queries)
         perf2 = self.evaluate_version_performance(version2_name, test_queries)
 
@@ -365,7 +509,15 @@ class KnowledgeBaseVersionManager:
         return comparison
 
     def generate_performance_recommendation(self, perf1, perf2):
-        """生成性能建议"""
+        """根据两版本准确率与耗时生成简短选型建议文案。
+
+        参数:
+            perf1: 版本一的性能评估结果
+            perf2: 版本二的性能评估结果
+
+        返回:
+            面向业务的中文建议字符串
+        """
         acc1 = perf1["overall_metrics"]["accuracy"]
         acc2 = perf2["overall_metrics"]["accuracy"]
         time1 = perf1["overall_metrics"]["avg_response_time"]
@@ -381,7 +533,15 @@ class KnowledgeBaseVersionManager:
             return "推荐使用版本1，性能更优"
 
     def generate_regression_test(self, version_name, test_queries):
-        """生成回归测试"""
+        """对指定版本执行回归测试并统计通过率。
+
+        参数:
+            version_name: 待测版本名称
+            test_queries: 回归用例列表，含 query 与 expected_answer
+
+        返回:
+            含 test_results 与 pass_rate 的字典；版本不存在时含 error
+        """
         if version_name not in self.versions:
             return {"error": "版本不存在"}
 
@@ -399,7 +559,6 @@ class KnowledgeBaseVersionManager:
             query = query_info["query"]
             expected_answer = query_info.get("expected_answer", "")
 
-            # 执行测试
             retrieved_chunks = self.retrieve_relevant_chunks(query, version_name)
             is_passed = self.evaluate_retrieval_quality(
                 query, retrieved_chunks, expected_answer
@@ -422,151 +581,3 @@ class KnowledgeBaseVersionManager:
         )
 
         return regression_results
-
-
-def main():
-    # 初始化版本管理器
-    version_manager = KnowledgeBaseVersionManager()
-
-    print("=== 知识库版本管理与性能比较示例（迪士尼主题乐园） ===\n")
-
-    # 创建版本1（基础版本）
-    knowledge_base_v1 = [
-        {
-            "id": "kb_001",
-            "content": "上海迪士尼乐园位于上海市浦东新区，是中国大陆首座迪士尼主题乐园，于2016年6月16日开园。",
-        },
-        {
-            "id": "kb_002",
-            "content": "上海迪士尼乐园的门票价格：平日成人票价为399元，周末和节假日为499元。",
-        },
-        {"id": "kb_003", "content": "上海迪士尼乐园营业时间为上午8:00至晚上8:00。"},
-    ]
-
-    # 创建版本2（增强版本）
-    knowledge_base_v2 = [
-        {
-            "id": "kb_001",
-            "content": "上海迪士尼乐园位于上海市浦东新区，是中国大陆首座迪士尼主题乐园，于2016年6月16日开园。乐园占地面积390公顷，包含七大主题园区。",
-        },
-        {
-            "id": "kb_002",
-            "content": "上海迪士尼乐园的门票价格：平日成人票价为399元，周末和节假日为499元。儿童票（1.0-1.4米）平日为299元，周末为374元。1.0米以下儿童免费。",
-        },
-        {
-            "id": "kb_003",
-            "content": "上海迪士尼乐园营业时间为上午8:00至晚上8:00，全年无休。建议出发前查看官方网站确认具体时间。",
-        },
-        {
-            "id": "kb_004",
-            "content": "从上海市区到迪士尼乐园可以乘坐地铁11号线到迪士尼站，或乘坐迪士尼专线巴士。",
-        },
-        {
-            "id": "kb_005",
-            "content": "上海迪士尼乐园的特色项目包括：创极速光轮、七个小矮人矿山车、加勒比海盗等。",
-        },
-    ]
-
-    # 功能1: 创建版本
-    print("功能1: 创建知识库版本")
-    v1_info = version_manager.create_version(knowledge_base_v1, "v1.0", "基础版本")
-    v2_info = version_manager.create_version(knowledge_base_v2, "v2.0", "增强版本")
-
-    print("版本1信息:")
-    print(f"  版本名: {v1_info['version_name']}")
-    print(f"  描述: {v1_info['description']}")
-    print(f"  知识切片数量: {v1_info['statistics']['total_chunks']}")
-    print(f"  平均切片长度: {v1_info['statistics']['average_chunk_length']:.0f}字符")
-
-    print("\n版本2信息:")
-    print(f"  版本名: {v2_info['version_name']}")
-    print(f"  描述: {v2_info['description']}")
-    print(f"  知识切片数量: {v2_info['statistics']['total_chunks']}")
-    print(f"  平均切片长度: {v2_info['statistics']['average_chunk_length']:.0f}字符")
-
-    print("\n" + "=" * 60 + "\n")
-
-    # 功能示例2: 版本比较
-    print("功能2: 版本差异比较")
-    comparison = version_manager.compare_versions("v1.0", "v2.0")
-
-    print("版本比较结果:")
-    changes = comparison["changes"]
-    print(f"  新增知识切片: {len(changes['added_chunks'])}个")
-    print(f"  删除知识切片: {len(changes['removed_chunks'])}个")
-    print(f"  修改知识切片: {len(changes['modified_chunks'])}个")
-
-    print("\n新增的知识切片:")
-    for i, chunk in enumerate(changes["added_chunks"], 1):
-        print(f"  {i}. ID: {chunk['id']}")
-        print(f"     内容: {chunk['content']}")
-
-    print("\n修改的知识切片:")
-    for i, chunk in enumerate(changes["modified_chunks"], 1):
-        print(f"  {i}. ID: {chunk['id']}")
-        print(f"     旧内容: {chunk['old_content']}")
-        print(f"     新内容: {chunk['new_content']}")
-
-    print("\n" + "=" * 60 + "\n")
-
-    # 功能3: 性能评估
-    print("功能3: 版本性能评估")
-
-    test_queries = [
-        {
-            "query": "上海迪士尼乐园在哪里？",
-            "expected_answer": "浦东新区",
-        },  # 关键词包含即正确
-        {"query": "门票多少钱？", "expected_answer": "价格"},
-        {"query": "营业时间是什么？", "expected_answer": "8:00"},
-        {"query": "怎么去迪士尼？", "expected_answer": "地铁"},
-        {"query": "有什么好玩的项目？", "expected_answer": "项目"},
-    ]
-
-    perf_v1 = version_manager.evaluate_version_performance("v1.0", test_queries)
-    perf_v2 = version_manager.evaluate_version_performance("v2.0", test_queries)
-
-    print("版本1性能:")
-    print(f"  准确率: {perf_v1['overall_metrics']['accuracy'] * 100:.1f}%")
-    print(
-        f"  平均响应时间: {perf_v1['overall_metrics']['avg_response_time'] * 1000:.1f}ms"
-    )
-
-    print("\n版本2性能:")
-    print(f"  准确率: {perf_v2['overall_metrics']['accuracy'] * 100:.1f}%")
-    print(
-        f"  平均响应时间: {perf_v2['overall_metrics']['avg_response_time'] * 1000:.1f}ms"
-    )
-
-    print("\n" + "=" * 60 + "\n")
-
-    # 功能4: 性能比较
-    print("功能4: 性能比较与建议")
-    perf_comparison = version_manager.compare_version_performance(
-        "v1.0", "v2.0", test_queries
-    )
-
-    print("性能比较结果:")
-    comp = perf_comparison["performance_comparison"]
-    print(f"  准确率提升: {comp['accuracy']['improvement'] * 100:.1f}%")
-    print(f"  响应时间变化: {comp['response_time']['improvement'] * 1000:.1f}ms")
-    print(f"  建议: {perf_comparison['recommendation']}")
-
-    print("\n" + "=" * 60 + "\n")
-
-    # 功能5: 回归测试
-    print("功能5: 回归测试")
-    regression_v2 = version_manager.generate_regression_test("v2.0", test_queries)
-
-    print("回归测试结果:")
-    print(f"  测试通过率: {regression_v2['pass_rate'] * 100:.1f}%")
-    print(f"  测试用例数量: {len(regression_v2['test_results'])}")
-
-    print("\n详细测试结果:")
-    for i, result in enumerate(regression_v2["test_results"], 1):
-        status = "✓" if result["passed"] else "✗"
-        print(f"  {i}. {result['query']} {status}")
-
-
-if __name__ == "__main__":
-    main()

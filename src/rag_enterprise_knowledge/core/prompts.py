@@ -1,19 +1,35 @@
-from pydantic import BaseModel, Field
-from typing import Literal, List, Union
+"""RAG、比较题与重排等任务的提示词模板及 Pydantic Schema。"""
+
 import inspect
 import re
+from typing import Literal
+
+from pydantic import BaseModel, Field
 
 
-def build_system_prompt(instruction: str="", example: str="", pydantic_schema: str="") -> str:
+def build_system_prompt(
+    instruction: str = "", example: str = "", pydantic_schema: str = ""
+) -> str:
+    """拼接指令、示例与 JSON Schema 为完整系统提示词。
+
+    参数:
+        instruction: 任务说明文本，默认空字符串
+        example: 可选 few-shot 示例，默认空字符串
+        pydantic_schema: 可选 Pydantic Schema 文本，默认空字符串
+
+    返回:
+        组装后的系统提示词字符串
+    """
     delimiter = "\n\n---\n\n"
     schema = f"你的回答必须是JSON，并严格遵循如下Schema，字段顺序需保持一致：\n```\n{pydantic_schema}\n```"
     if example:
         example = delimiter + example.strip()
     if schema:
         schema = delimiter + schema.strip()
-    
+
     system_prompt = instruction.strip() + schema + example
     return system_prompt
+
 
 class RephrasedQuestionsPrompt:
     instruction = """
@@ -24,12 +40,18 @@ class RephrasedQuestionsPrompt:
 
     class RephrasedQuestion(BaseModel):
         """单个公司的重写问题"""
-        company_name: str = Field(description="公司名称，需与原始问题中引号内容完全一致")
+
+        company_name: str = Field(
+            description="公司名称，需与原始问题中引号内容完全一致"
+        )
         question: str = Field(description="针对该公司的重写问题")
 
     class RephrasedQuestions(BaseModel):
         """重写问题的列表"""
-        questions: List['RephrasedQuestionsPrompt.RephrasedQuestion'] = Field(description="每个公司对应的重写问题列表")
+
+        questions: list["RephrasedQuestionsPrompt.RephrasedQuestion"] = Field(
+            description="每个公司对应的重写问题列表"
+        )
 
     pydantic_schema = '''
 class RephrasedQuestion(BaseModel):
@@ -65,7 +87,9 @@ class RephrasedQuestions(BaseModel):
 
     user_prompt = "原始比较问题：'{question}'\n\n涉及公司：{companies}"
     system_prompt = build_system_prompt(instruction, example)
-    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
+    system_prompt_with_schema = build_system_prompt(
+        instruction, example, pydantic_schema
+    )
 
 
 class AnswerWithRAGContextSharedPrompt:
@@ -90,30 +114,39 @@ class AnswerWithRAGContextSharedPrompt:
 "{question}"
 """
 
+
 class AnswerWithRAGContextNamePrompt:
     instruction = AnswerWithRAGContextSharedPrompt.instruction
     user_prompt = AnswerWithRAGContextSharedPrompt.user_prompt
 
     class AnswerSchema(BaseModel):
-        step_by_step_analysis: str = Field(description="详细分步推理过程，至少5步，150字以上。特别注意问题措辞，避免被迷惑。有时上下文中看似有答案，但可能并非所问内容，仅为相似项。")
+        step_by_step_analysis: str = Field(
+            description="详细分步推理过程，至少5步，150字以上。特别注意问题措辞，避免被迷惑。有时上下文中看似有答案，但可能并非所问内容，仅为相似项。"
+        )
         reasoning_summary: str = Field(description="简要总结分步推理过程，约50字。")
-        relevant_pages: List[int] = Field(description="""
+        relevant_pages: list[int] = Field(
+            description="""
 仅包含直接用于回答问题的信息页面编号。只包括：
 - 直接包含答案或明确陈述的页面
 - 强有力支持答案的关键信息页面
 不要包含仅与答案弱相关或间接相关的页面。
 列表中至少应有一个页面。
-""")
+"""
+        )
 
-        final_answer: Union[str, Literal["N/A"]] = Field(description="""
+        final_answer: str | Literal["N/A"] = Field(
+            description="""
 如为公司名，需与问题中完全一致。
 如为人名，需为全名。
 如为产品名，需与上下文完全一致。
 不得包含多余信息、词语或注释。
 如上下文无相关信息，返回'N/A'。
-""")
+"""
+        )
 
-    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
+    pydantic_schema = re.sub(
+        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
+    )
 
     example = r"""
 示例：
@@ -129,11 +162,12 @@ class AnswerWithRAGContextNamePrompt:
   "final_answer": "张三"
 }
 ```
-""" 
+"""
 
     system_prompt = build_system_prompt(instruction, example)
-    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
-
+    system_prompt_with_schema = build_system_prompt(
+        instruction, example, pydantic_schema
+    )
 
 
 class AnswerWithRAGContextNumberPrompt:
@@ -141,7 +175,8 @@ class AnswerWithRAGContextNumberPrompt:
     user_prompt = AnswerWithRAGContextSharedPrompt.user_prompt
 
     class AnswerSchema(BaseModel):
-        step_by_step_analysis: str = Field(description="""
+        step_by_step_analysis: str = Field(
+            description="""
 详细分步推理过程，至少5步，150字以上。
 **严格的指标匹配要求：**    
 
@@ -154,19 +189,23 @@ class AnswerWithRAGContextNumberPrompt:
     - 需要计算、推导或推断才能作答。
     - 聚合不匹配：问题要求单一值，但上下文仅有总计。
 5. 不允许猜测：如对指标等价性有任何疑问，默认返回`N/A`。
-""")
+"""
+        )
 
         reasoning_summary: str = Field(description="简要总结分步推理过程，约50字。")
 
-        relevant_pages: List[int] = Field(description="""
+        relevant_pages: list[int] = Field(
+            description="""
 仅包含直接用于回答问题的信息页面编号。只包括：
 - 直接包含答案或明确陈述的页面
 - 强有力支持答案的关键信息页面
 不要包含仅与答案弱相关或间接相关的页面。
 列表中至少应有一个页面。
-""")
+"""
+        )
 
-        final_answer: Union[float, int, Literal['N/A']] = Field(description="""
+        final_answer: float | int | Literal["N/A"] = Field(
+            description="""
 答案应为精确的数值型指标。
 - 百分比示例：
     上下文值：58,3%
@@ -192,9 +231,12 @@ class AnswerWithRAGContextNumberPrompt:
     最终答案：'N/A'
 
 - 如上下文无相关信息，返回'N/A'
-""")
+"""
+        )
 
-    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
+    pydantic_schema = re.sub(
+        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
+    )
 
     example = r"""
 示例1：
@@ -228,8 +270,9 @@ class AnswerWithRAGContextNumberPrompt:
 
     system_prompt = build_system_prompt(instruction, example)
 
-    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
-
+    system_prompt_with_schema = build_system_prompt(
+        instruction, example, pydantic_schema
+    )
 
 
 class AnswerWithRAGContextBooleanPrompt:
@@ -237,22 +280,31 @@ class AnswerWithRAGContextBooleanPrompt:
     user_prompt = AnswerWithRAGContextSharedPrompt.user_prompt
 
     class AnswerSchema(BaseModel):
-        step_by_step_analysis: str = Field(description="""
+        step_by_step_analysis: str = Field(
+            description="""
 详细分步推理过程，至少5步，150字以上。特别注意问题措辞，避免被迷惑。有时上下文中看似有答案，但可能并非所问内容，仅为相似项。
-""")
+"""
+        )
         reasoning_summary: str = Field(description="简要总结分步推理过程，约50字。")
-        relevant_pages: List[int] = Field(description="""
+        relevant_pages: list[int] = Field(
+            description="""
 仅包含直接用于回答问题的信息页面编号。只包括：
 - 直接包含答案或明确陈述的页面
 - 强有力支持答案的关键信息页面
 不要包含仅与答案弱相关或间接相关的页面。
 列表中至少应有一个页面。
-""")        
-        final_answer: Union[bool] = Field(description="""
+"""
+        )
+        final_answer: bool = Field(
+            description="""
 一个从上下文中精确提取的布尔值（True或False），直接回答问题。
 如果问题问某事是否发生，且上下文有相关信息但未发生，则返回False。
-""")
-    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
+"""
+        )
+
+    pydantic_schema = re.sub(
+        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
+    )
     example = r"""
 问题：
 "'万科企业股份有限公司'年报是否宣布了分红政策变更？"
@@ -270,8 +322,9 @@ class AnswerWithRAGContextBooleanPrompt:
 
     system_prompt = build_system_prompt(instruction, example)
 
-    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
-
+    system_prompt_with_schema = build_system_prompt(
+        instruction, example, pydantic_schema
+    )
 
 
 class AnswerWithRAGContextNamesPrompt:
@@ -280,19 +333,25 @@ class AnswerWithRAGContextNamesPrompt:
 
     class AnswerSchema(BaseModel):
         """RAG上下文下多实体/名单类答案的结构定义。"""
-        step_by_step_analysis: str = Field(description="详细分步推理过程，至少5步，150字以上。注意区分实体类型，避免被迷惑。")
+
+        step_by_step_analysis: str = Field(
+            description="详细分步推理过程，至少5步，150字以上。注意区分实体类型，避免被迷惑。"
+        )
 
         reasoning_summary: str = Field(description="简要总结推理过程，约50字。")
 
-        relevant_pages: List[int] = Field(description="""
+        relevant_pages: list[int] = Field(
+            description="""
 仅包含直接用于回答问题的页面编号。只包括：
 - 直接包含答案或明确陈述的页面
 - 强有力支持答案的关键信息页面
 不要包含仅与答案弱相关或间接相关的页面。
 列表中至少应有一个页面。
-""")
+"""
+        )
 
-        final_answer: Union[List[str], Literal["N/A"]] = Field(description="""
+        final_answer: list[str] | Literal["N/A"] = Field(
+            description="""
 每个条目需与上下文完全一致。
 
 如问题问职位（如职位变动），仅返回职位名称，不含姓名或其他信息。新任高管也算作职位变动。若同一职位有多次变动，仅返回一次，且职位名称用单数。
@@ -305,9 +364,12 @@ class AnswerWithRAGContextNamesPrompt:
 示例：['生态智能2000', '绿能Pro']
 
 如无信息，返回'N/A'。
-""")
+"""
+        )
 
-    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
+    pydantic_schema = re.sub(
+        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
+    )
 
     example = r"""
 示例：
@@ -327,7 +389,10 @@ class AnswerWithRAGContextNamesPrompt:
 
     system_prompt = build_system_prompt(instruction, example)
 
-    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
+    system_prompt_with_schema = build_system_prompt(
+        instruction, example, pydantic_schema
+    )
+
 
 class ComparativeAnswerPrompt:
     instruction = """
@@ -357,15 +422,22 @@ class ComparativeAnswerPrompt:
 
     class AnswerSchema(BaseModel):
         """比较类问题最终答案的结构定义。"""
-        step_by_step_analysis: str = Field(description="详细分步推理过程，至少5步，150字以上。")
+
+        step_by_step_analysis: str = Field(
+            description="详细分步推理过程，至少5步，150字以上。"
+        )
 
         reasoning_summary: str = Field(description="简要总结推理过程，约50字。")
 
-        relevant_pages: List[int] = Field(description="保持为空列表。")
+        relevant_pages: list[int] = Field(description="保持为空列表。")
 
-        final_answer: Union[str, Literal["N/A"]] = Field(description="公司名称需与问题中完全一致。答案只能是单个公司名或'N/A'。")
+        final_answer: str | Literal["N/A"] = Field(
+            description="公司名称需与问题中完全一致。答案只能是单个公司名或'N/A'。"
+        )
 
-    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
+    pydantic_schema = re.sub(
+        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
+    )
 
     example = r"""
 示例：
@@ -383,8 +455,10 @@ class ComparativeAnswerPrompt:
 ```
 """
 
-    system_prompt = build_system_prompt(instruction, example)    
-    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
+    system_prompt = build_system_prompt(instruction, example)
+    system_prompt_with_schema = build_system_prompt(
+        instruction, example, pydantic_schema
+    )
 
 
 class AnswerSchemaFixPrompt:
@@ -408,8 +482,6 @@ class AnswerSchemaFixPrompt:
 {response}
 \"\"\"
 """
-
-
 
 
 class RerankingPrompt:
@@ -455,41 +527,56 @@ class RerankingPrompt:
 3. 只基于内容客观评价，不做假设。
 """
 
+
 class RetrievalRankingSingleBlock(BaseModel):
     """对检索到的单个文本块与查询的相关性进行评分。"""
+
     reasoning: str = Field(description="分析该文本块，指出其关键信息及与查询的关系")
-    relevance_score: float = Field(description="相关性分数，取值范围0到1，0表示完全无关，1表示完全相关")
+    relevance_score: float = Field(
+        description="相关性分数，取值范围0到1，0表示完全无关，1表示完全相关"
+    )
+
 
 class RetrievalRankingMultipleBlocks(BaseModel):
     """对检索到的多个文本块与查询的相关性进行评分。"""
-    block_rankings: List[RetrievalRankingSingleBlock] = Field(
+
+    block_rankings: list[RetrievalRankingSingleBlock] = Field(
         description="文本块及其相关性分数的列表。"
     )
+
 
 class AnswerWithRAGContextStringPrompt:
     instruction = AnswerWithRAGContextSharedPrompt.instruction
     user_prompt = AnswerWithRAGContextSharedPrompt.user_prompt
 
     class AnswerSchema(BaseModel):
-        step_by_step_analysis: str = Field(description="""
+        step_by_step_analysis: str = Field(
+            description="""
 详细分步推理过程，至少5步，150字以上。请结合上下文信息，逐步分析并归纳答案。
-""")
+"""
+        )
         reasoning_summary: str = Field(description="简要总结分步推理过程，约50字。")
-        relevant_pages: List[int] = Field(description="""
+        relevant_pages: list[int] = Field(
+            description="""
 仅包含直接用于回答问题的信息页面编号。只包括：
 - 直接包含答案或明确陈述的页面
 - 强有力支持答案的关键信息页面
 不要包含仅与答案弱相关或间接相关的页面。
 列表中至少应有一个页面。
-""")
-        final_answer: str = Field(description="""
+"""
+        )
+        final_answer: str = Field(
+            description="""
 最终答案为一段完整、连贯的文本，需基于上下文内容作答。
 如上下文无相关信息，可简要说明未找到答案。
-""")
+"""
+        )
 
-    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
+    pydantic_schema = re.sub(
+        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
+    )
 
-    example = r'''
+    example = r"""
 示例：
 问题：
 "请简要总结'万科企业股份有限公司'2022年主营业务的主要内容。"
@@ -503,7 +590,9 @@ class AnswerWithRAGContextStringPrompt:
   "final_answer": "万科企业股份有限公司2022年主营业务包括房地产开发、物业服务、租赁住房、物流仓储等，核心业务为住宅及商业地产开发与运营。"
 }
 ```
-'''
+"""
 
     system_prompt = build_system_prompt(instruction, example)
-    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
+    system_prompt_with_schema = build_system_prompt(
+        instruction, example, pydantic_schema
+    )

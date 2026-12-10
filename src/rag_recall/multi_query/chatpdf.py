@@ -1,223 +1,154 @@
-from PyPDF2 import PdfReader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.embeddings import DashScopeEmbeddings
-from langchain_community.vectorstores import FAISS
-from langchain_community.llms import Tongyi
-from typing import List, Tuple, Set
+"""多查询扩展召回的 PDF 问答。"""
+
+from __future__ import annotations
+
+import sys
 from pathlib import Path
-import os
-import pickle
 
-ROOT = Path(__file__).resolve().parent.parent
+_RECALL_ROOT = Path(__file__).resolve().parents[1]
+if str(_RECALL_ROOT) not in sys.path:
+    sys.path.insert(0, str(_RECALL_ROOT))
 
-# 获取环境变量中的 DASHSCOPE_API_KEY
-DASHSCOPE_API_KEY = os.getenv('DASHSCOPE_API_KEY')
-if not DASHSCOPE_API_KEY:
-    raise ValueError("请设置环境变量 DASHSCOPE_API_KEY")
+from common.embeddings import create_embeddings
+from common.paths import DEFAULT_PDF_PATH, VECTOR_DB_DIR
+from common.pdf_store import PDFKnowledgeStore
+from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 
-def extract_text_with_page_numbers(pdf) -> Tuple[str, List[int]]:
-    """
-    从PDF中提取文本并记录每行文本对应的页码
-    """
-    text = ""
-    page_numbers = []
+from libs.format import render_template
+from libs.provider import LLMProvider, create_provider
 
-    for page_number, page in enumerate(pdf.pages, start=1):
-        extracted_text = page.extract_text()
-        if extracted_text:
-            text += extracted_text
-            page_numbers.extend([page_number] * len(extracted_text.split("\n")))
+_PROMPTS = _RECALL_ROOT / "common" / "prompts"
+_ANSWER_PROMPT = _PROMPTS / "answer.j2"
+_MULTI_QUERY_PROMPT = _PROMPTS / "multi_queries.j2"
+
+
+class MultiQueryChatPDF:
+    """多查询变体检索 + LLM 回答。"""
+
+    def __init__(
+        self,
+        provider: str | LLMProvider = "deepseek",
+        model: str | None = None,
+        *,
+        embedding_backend: str = "local",
+        embedding_model: str | None = None,
+        embedding_dimensions: int | None = None,
+    ):
+        """初始化多查询 PDF 问答器。
+
+        参数:
+            provider: Provider 名称或已构造的 LLMProvider
+            model: 覆盖默认聊天模型
+            embedding_backend: ``local``（默认）或 ``provider``
+            embedding_model: 覆盖嵌入模型名
+            embedding_dimensions: 远程 embedding 可选维度
+        """
+        if isinstance(provider, LLMProvider):
+            self.provider = provider
+            if model:
+                self.provider.chat_model = model
         else:
-            print(f"No text found on page {page_number}.")
+            self.provider = create_provider(provider, model=model)
 
-    return text, page_numbers
-
-def process_text_with_splitter(text: str, page_numbers: List[int], save_path: str = None) -> FAISS:
-    """
-    处理文本并创建向量存储
-    """
-    text_splitter = RecursiveCharacterTextSplitter(
-        separators=["\n\n", "\n", ".", " ", ""],
-        chunk_size=1000,
-        chunk_overlap=200,
-        length_function=len,
-    )
-
-    chunks = text_splitter.split_text(text)
-    print(f"文本被分割成 {len(chunks)} 个块。")
-
-    embeddings = DashScopeEmbeddings(
-        model="text-embedding-v1",
-        dashscope_api_key=DASHSCOPE_API_KEY,
-    )
-
-    knowledgeBase = FAISS.from_texts(chunks, embeddings)
-    print("已从文本块创建知识库。")
-
-    lines = text.split("\n")
-    page_info = {}
-    for chunk in chunks:
-        start_idx = text.find(chunk[:100])
-        if start_idx == -1:
-            for i, line in enumerate(lines):
-                if chunk.startswith(line[:min(50, len(line))]):
-                    start_idx = i
-                    break
-            if start_idx == -1:
-                for i, line in enumerate(lines):
-                    if line and line in chunk:
-                        start_idx = text.find(line)
-                        break
-        if start_idx != -1:
-            line_count = text[:start_idx].count("\n")
-            if line_count < len(page_numbers):
-                page_info[chunk] = page_numbers[line_count]
-            else:
-                page_info[chunk] = page_numbers[-1] if page_numbers else 1
-        else:
-            page_info[chunk] = -1
-    knowledgeBase.page_info = page_info
-
-    if save_path:
-        os.makedirs(save_path, exist_ok=True)
-        knowledgeBase.save_local(save_path)
-        print(f"向量数据库已保存到: {save_path}")
-
-        with open(os.path.join(save_path, "page_info.pkl"), "wb") as f:
-            pickle.dump(page_info, f)
-        print(f"页码信息已保存到: {os.path.join(save_path, 'page_info.pkl')}")
-
-    return knowledgeBase
-
-def load_knowledge_base(load_path: str, embeddings = None) -> FAISS:
-    """
-    从磁盘加载向量数据库和页码信息
-    """
-    if embeddings is None:
-        embeddings = DashScopeEmbeddings(
-            model="text-embedding-v1",
-            dashscope_api_key=DASHSCOPE_API_KEY,
+        self.embeddings = create_embeddings(
+            embedding_backend,
+            provider=self.provider,
+            model=embedding_model,
+            dimensions=embedding_dimensions,
         )
+        self.store = PDFKnowledgeStore(self.embeddings)
+        self.knowledge_base: FAISS | None = None
 
-    knowledgeBase = FAISS.load_local(load_path, embeddings, allow_dangerous_deserialization=True)
-    print(f"向量数据库已从 {load_path} 加载。")
+    def load_or_build(
+        self,
+        pdf_path: str | Path | None = None,
+        vector_db_path: str | Path | None = None,
+        *,
+        force_rebuild: bool = False,
+    ) -> FAISS:
+        """加载或从 PDF 构建向量库。
 
-    page_info_path = os.path.join(load_path, "page_info.pkl")
-    if os.path.exists(page_info_path):
-        with open(page_info_path, "rb") as f:
-            page_info = pickle.load(f)
-        knowledgeBase.page_info = page_info
-        print("页码信息已加载。")
-    else:
-        print("警告: 未找到页码信息文件。")
+        参数:
+            pdf_path: PDF 路径，默认示例考核办法
+            vector_db_path: 向量库目录，默认 data/vector_db
+            force_rebuild: 强制重建
 
-    return knowledgeBase
-
-def generate_multi_queries(query: str, llm, num_queries: int = 3) -> List[str]:
-    """
-    使用LLM生成多个查询变体
-    """
-    prompt = f"""你是一个AI助手，负责生成多个不同视角的搜索查询。
-给定一个用户问题，生成{num_queries}个不同但相关的查询，以帮助检索更全面的信息。
-每个查询应该从不同角度表达相同的信息需求。
-
-原始问题: {query}
-
-请直接输出{num_queries}个查询，每行一个，不要编号和其他内容:"""
-
-    response = llm.invoke(prompt)
-    queries = [q.strip() for q in response.strip().split('\n') if q.strip()]
-    queries = [query] + queries[:num_queries]
-    return queries
-
-def multi_query_search(query: str, vectorstore, llm, k: int = 4) -> List:
-    """
-    执行多查询检索，合并去重结果
-    """
-    queries = generate_multi_queries(query, llm)
-    print(f"生成的查询变体: {queries}")
-
-    seen_contents = set()
-    unique_docs = []
-
-    for q in queries:
-        docs = vectorstore.similarity_search(q, k=k)
-        for doc in docs:
-            content = doc.page_content
-            if content not in seen_contents:
-                seen_contents.add(content)
-                unique_docs.append(doc)
-
-    return unique_docs
-
-def process_query_with_multi_retriever(query: str, vectorstore, llm) -> Tuple[str, Set]:
-    """
-    使用多查询检索处理查询
-    """
-    docs = multi_query_search(query, vectorstore, llm)
-    print(f"找到 {len(docs)} 个相关文档")
-
-    context = "\n\n".join([doc.page_content for doc in docs])
-
-    prompt = f"""根据以下上下文回答问题:
-
-{context}
-
-问题: {query}"""
-
-    response = llm.invoke(prompt)
-
-    unique_pages = set()
-    for doc in docs:
-        text_content = doc.page_content
-        source_page = vectorstore.page_info.get(text_content.strip(), "未知")
-        unique_pages.add(source_page)
-
-    return response, unique_pages
-
-def main():
-    pdf_path = str(ROOT / '浦发上海浦东发展银行西安分行个金客户经理考核办法.pdf')
-    vector_db_path = str(ROOT / 'data' / 'vector_db')
-
-    if os.path.exists(vector_db_path) and os.path.isdir(vector_db_path):
-        print(f"发现现有向量数据库: {vector_db_path}")
-        embeddings = DashScopeEmbeddings(
-            model="text-embedding-v1",
-            dashscope_api_key=DASHSCOPE_API_KEY,
+        返回:
+            FAISS 向量库
+        """
+        kb, _ = self.store.load_or_build(
+            pdf_path or DEFAULT_PDF_PATH,
+            vector_db_path or VECTOR_DB_DIR,
+            force_rebuild=force_rebuild,
         )
-        knowledgeBase = load_knowledge_base(vector_db_path, embeddings)
-    else:
-        print(f"未找到向量数据库，将从PDF创建新的向量数据库")
-        pdf_reader = PdfReader(pdf_path)
-        text, page_numbers = extract_text_with_page_numbers(pdf_reader)
-        print(f"提取的文本长度: {len(text)} 个字符。")
-        knowledgeBase = process_text_with_splitter(text, page_numbers, save_path=vector_db_path)
+        self.knowledge_base = kb
+        return kb
 
-    llm = Tongyi(model_name="deepseek-v3", dashscope_api_key=DASHSCOPE_API_KEY)
+    def generate_multi_queries(self, query: str, *, num_queries: int = 3) -> list[str]:
+        """用大模型生成多角度查询变体。
 
-    queries = [
-        "客户经理被投诉了，投诉一次扣多少分",
-        "客户经理每年评聘申报时间是怎样的？",
-        "客户经理的考核标准是什么？"
-    ]
+        参数:
+            query: 用户原始问题
+            num_queries: 额外变体条数，默认 3
 
-    for query in queries:
-        print("\n" + "="*50)
-        print(f"查询: {query}")
-
-        response, unique_pages = process_query_with_multi_retriever(
-            query,
-            knowledgeBase,
-            llm
+        返回:
+            原始问题与变体查询组成的列表
+        """
+        prompt = render_template(
+            _MULTI_QUERY_PROMPT,
+            {"query": query, "num_queries": num_queries},
         )
+        response = self.provider.chat(prompt, temperature=0.3)
+        variants = [q.strip() for q in response.strip().split("\n") if q.strip()]
+        return [query] + variants[:num_queries]
 
-        print("\n回答:")
-        print(response)
+    def multi_query_search(
+        self, query: str, *, k: int = 4, num_queries: int = 3
+    ) -> list[Document]:
+        """对多条查询变体分别检索并合并去重。
 
-        print("\n来源页码:")
-        for page in sorted(unique_pages):
-            print(f"- 第 {page} 页")
-        print("="*50)
+        参数:
+            query: 用户原始问题
+            k: 每条查询返回的文档数，默认 4
+            num_queries: 额外变体条数，默认 3
 
-if __name__ == "__main__":
-    main()
+        返回:
+            去重后的 Document 列表
+        """
+        if self.knowledge_base is None:
+            raise RuntimeError("请先调用 load_or_build() 加载知识库")
+
+        queries = self.generate_multi_queries(query, num_queries=num_queries)
+        print(f"生成的查询变体: {queries}")
+
+        seen: set[str] = set()
+        unique_docs: list[Document] = []
+        for q in queries:
+            for doc in self.knowledge_base.similarity_search(q, k=k):
+                if doc.page_content not in seen:
+                    seen.add(doc.page_content)
+                    unique_docs.append(doc)
+        return unique_docs
+
+    def ask(self, query: str, *, k: int = 4, num_queries: int = 3) -> tuple[str, set]:
+        """多查询检索上下文并生成答案与来源页码。
+
+        参数:
+            query: 用户问题
+            k: 每条查询召回数，默认 4
+            num_queries: 额外变体数，默认 3
+
+        返回:
+            (回答文本, 来源页码集合)
+        """
+        docs = self.multi_query_search(query, k=k, num_queries=num_queries)
+        print(f"找到 {len(docs)} 个相关文档")
+
+        context = "\n\n".join(doc.page_content for doc in docs)
+        prompt = render_template(_ANSWER_PROMPT, {"context": context, "query": query})
+        answer = self.provider.chat(prompt, temperature=0.3)
+
+        page_info = getattr(self.knowledge_base, "page_info", {}) or {}
+        pages = {page_info.get(doc.page_content.strip(), "未知") for doc in docs}
+        return answer, pages
