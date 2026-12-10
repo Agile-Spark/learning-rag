@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": ".cursor/hooks/track-edits.sh"
+      }
+    ],
+    "stop": [
+      {
+        "command": ".cursor/hooks/lint-on-stop.sh",
+        "timeout": 120,
+        "loop_limit": 3
+      }
+    ]
+  }
+}

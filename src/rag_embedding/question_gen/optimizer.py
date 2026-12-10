@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -11,33 +10,12 @@ import numpy as np
 from rank_bm25 import BM25Okapi
 
 from libs.format import render_template
+from libs.helpers import parse_json_response
 from libs.provider import LLMProvider, create_provider
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _GENERATE_QUESTIONS_PROMPT = _PROMPTS_DIR / "generate_questions.j2"
 _GENERATE_DIVERSE_QUESTIONS_PROMPT = _PROMPTS_DIR / "generate_diverse_questions.j2"
-
-
-def preprocess_json_response(response):
-    """预处理 AI 返回文本，剥离 Markdown 代码块包裹。
-
-    参数:
-        response: 模型返回的原始字符串
-
-    返回:
-        去除代码块标记并去除首尾空白后的纯文本；空输入返回空字符串
-    """
-    if not response:
-        return ""
-
-    if response.startswith("```json"):
-        response = response[7:]
-    elif response.startswith("```"):
-        response = response[3:]
-
-    response = response.removesuffix("```")
-
-    return response.strip()
 
 
 def preprocess_text(text):
@@ -139,23 +117,22 @@ class KnowledgeBaseOptimizer:
         )
 
         response = self.provider.chat(prompt, temperature=0.7)
-
-        response = preprocess_json_response(response)
-
-        try:
-            result = json.loads(response)
+        result = parse_json_response(
+            response,
+            default={
+                "questions": [
+                    {
+                        "question": f"关于{knowledge_chunk[:50]}...的问题",
+                        "question_type": "直接问",
+                        "keywords": [],
+                        "difficulty": "中等",
+                    }
+                ]
+            },
+        )
+        if isinstance(result, dict):
             return result.get("questions", [])
-        except json.JSONDecodeError as e:
-            print(f"JSON解析失败: {e}")
-            print(f"AI返回内容: {response[:50]}...")
-            return [
-                {
-                    "question": f"关于{knowledge_chunk[:50]}...的问题",
-                    "question_type": "直接问",
-                    "keywords": [],
-                    "difficulty": "中等",
-                }
-            ]
+        return []
 
     def build_knowledge_index(self, knowledge_base):
         """为知识库原文与生成问题分别构建 BM25 索引。
@@ -348,13 +325,11 @@ class KnowledgeBaseOptimizer:
             "query_details": [],
         }
 
-        for i, query_info in enumerate(test_queries):
+        for query_info in test_queries:
             user_query = query_info["query"]
             correct_chunk = query_info["correct_chunk"]
 
-            content_results = self.search_similar_chunks(
-                user_query, k=1, search_type="content"
-            )
+            content_results = self.search_similar_chunks(user_query, k=1, search_type="content")
             content_correct = False
             content_score = 0.0
             content_chunk_id = None
@@ -364,9 +339,7 @@ class KnowledgeBaseOptimizer:
                 content_score = content_results[0]["similarity"]
                 content_chunk_id = best_match["id"]
 
-            question_results = self.search_similar_chunks(
-                user_query, k=1, search_type="question"
-            )
+            question_results = self.search_similar_chunks(user_query, k=1, search_type="question")
             question_correct = False
             question_score = 0.0
             question_chunk_id = None
@@ -416,13 +389,7 @@ class KnowledgeBaseOptimizer:
         )
 
         response = self.provider.chat(prompt, temperature=0.7)
-
-        response = preprocess_json_response(response)
-
-        try:
-            result = json.loads(response)
+        result = parse_json_response(response, default={"questions": []})
+        if isinstance(result, dict):
             return result.get("questions", [])
-        except json.JSONDecodeError as e:
-            print(f"多样化问题生成JSON解析失败: {e}")
-            print(f"AI返回内容: {response[:200]}...")
-            return []
+        return []

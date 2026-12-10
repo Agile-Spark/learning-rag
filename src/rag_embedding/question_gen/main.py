@@ -4,14 +4,7 @@ from optimizer import KnowledgeBaseOptimizer
 
 
 def main():
-    """运行问题生成与 BM25 检索对比的完整示例。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """运行问题生成与 BM25 检索对比的完整示例。"""
     optimizer = KnowledgeBaseOptimizer(
         provider="deepseek", model="deepseek-v4-1-flash-economy-261017"
     )
@@ -68,16 +61,12 @@ def main():
     questions = optimizer.generate_questions_for_chunk(test_chunk, num_questions=5)
     print("\n生成的5个问题:")
     for i, q in enumerate(questions, 1):
-        print(
-            f"  {i}. {q['question']} (类型: {q['question_type']}, 难度: {q['difficulty']})"
-        )
+        print(f"  {i}. {q['question']} (类型: {q['question_type']}, 难度: {q['difficulty']})")
 
     print("\n" + "=" * 60 + "\n")
 
     print("示例2: 生成更多样化的问题（8个）")
-    diverse_questions = optimizer.generate_diverse_questions(
-        test_chunk, num_questions=8
-    )
+    diverse_questions = optimizer.generate_diverse_questions(test_chunk, num_questions=8)
     print("\n生成的8个多样化问题:")
     for i, q in enumerate(diverse_questions, 1):
         print(f"  {i}. {q['question']}")
@@ -103,9 +92,7 @@ def main():
 
     print("正在为知识库生成问题...")
     for chunk in knowledge_base:
-        chunk["generated_questions"] = optimizer.generate_questions_for_chunk(
-            chunk["content"]
-        )
+        chunk["generated_questions"] = optimizer.generate_questions_for_chunk(chunk["content"])
     print("为知识库生成问题完毕")
 
     results = optimizer.evaluate_retrieval_methods(knowledge_base, test_queries)
@@ -121,9 +108,7 @@ def main():
 
     print("\n=== 详细分析 ===")
 
-    sorted_details = sorted(
-        results["query_details"], key=lambda x: x["score_diff"], reverse=True
-    )
+    sorted_details = sorted(results["query_details"], key=lambda x: x["score_diff"], reverse=True)
 
     print("\n问题检索方法表现更好的查询（按分数差异排序）:")
     for i, detail in enumerate(sorted_details[:5], 1):

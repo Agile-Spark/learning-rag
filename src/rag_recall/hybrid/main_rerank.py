@@ -16,14 +16,7 @@ from search_rerank import HybridRerankChatPDF
 
 
 def main():
-    """构建混合检索与 Rerank 管道并运行示例问答。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """构建混合检索与 Rerank 管道并运行示例问答。"""
     chatpdf = HybridRerankChatPDF(
         provider="deepseek",
         model="deepseek-v4-1-flash-economy-261017",

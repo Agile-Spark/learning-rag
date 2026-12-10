@@ -16,14 +16,7 @@ from chatpdf import MultiQueryChatPDF
 
 
 def main():
-    """加载知识库并对示例问题执行多查询 RAG。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """加载知识库并对示例问题执行多查询 RAG。"""
     chatpdf = MultiQueryChatPDF(
         provider="deepseek",
         model="deepseek-v4-1-flash-economy-261017",

@@ -4,14 +4,7 @@ from checker import KnowledgeBaseHealthChecker
 
 
 def main():
-    """运行知识库健康度检查并打印示例报告。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """运行知识库健康度检查并打印示例报告。"""
     checker = KnowledgeBaseHealthChecker(
         provider="deepseek", model="deepseek-v4-1-flash-economy-261017"
     )
@@ -75,9 +68,7 @@ def main():
 
     print("1. 缺少的知识分析:")
     missing = health_report["missing_knowledge"]
-    print(
-        f"   覆盖率: {health_report['missing_knowledge']['coverage_score'] * 100:.1f}%"
-    )
+    print(f"   覆盖率: {health_report['missing_knowledge']['coverage_score'] * 100:.1f}%")
     print(f"   缺少知识点数量: {len(missing['missing_knowledge'])}")
     for i, item in enumerate(missing["missing_knowledge"][:3], 1):
         print(f"   {i}. 查询: {item['query']}")

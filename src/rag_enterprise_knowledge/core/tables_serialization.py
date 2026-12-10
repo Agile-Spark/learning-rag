@@ -36,14 +36,7 @@ class TqdmLoggingHandler(logging.Handler):
 
 
 def process_messages():
-    """排空消息队列并通过 tqdm.write 打印日志。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """排空消息队列并通过 tqdm.write 打印日志。"""
     while not message_queue.empty():
         level, msg = message_queue.get_nowait()
         tqdm.write(msg)
@@ -85,25 +78,17 @@ class TableSerializer(BaseOpenaiProcessor):
             (表格前文, 表格后文) 字符串元组
         """
         table_info = next(
-            table
-            for table in json_report["tables"]
-            if table["table_id"] == target_table_index
+            table for table in json_report["tables"] if table["table_id"] == target_table_index
         )
         page_num = table_info["page"]
 
         page_content = next(
-            (
-                page["content"]
-                for page in json_report["content"]
-                if page["page"] == page_num
-            ),
+            (page["content"] for page in json_report["content"] if page["page"] == page_num),
             [],
         )
 
         if not page_content:
-            self.logger.warning(
-                f"Page {page_num} not found for table {target_table_index}"
-            )
+            self.logger.warning(f"Page {page_num} not found for table {target_table_index}")
             return "", ""
 
         current_table_position = -1
@@ -124,16 +109,12 @@ class TableSerializer(BaseOpenaiProcessor):
                 next_table_position = i
                 break
 
-        start_position = (
-            previous_table_position + 1 if previous_table_position != -1 else 0
-        )
+        start_position = previous_table_position + 1 if previous_table_position != -1 else 0
         context_before = page_content[start_position:current_table_position]
 
         context_after = []
         if next_table_position == -1:
-            context_after = page_content[
-                current_table_position + 1 : current_table_position + 4
-            ]
+            context_after = page_content[current_table_position + 1 : current_table_position + 4]
         else:
             blocks_between = next_table_position - (current_table_position + 1)
             if blocks_between > 3:
@@ -187,12 +168,7 @@ class TableSerializer(BaseOpenaiProcessor):
             response_format=reponse_schema,
         )
 
-        input_message = user_prompt + system_prompt + str(reponse_schema.schema())
-        input_tokens = self.count_tokens(input_message)
-        output_tokens = self.count_tokens(str(answer_dict))
-
-        result = answer_dict
-        return result
+        return answer_dict
 
     def _serialize_table(self, json_report: dict, target_table_index: int) -> dict:
         """序列化报告中的单个表格。
@@ -204,13 +180,9 @@ class TableSerializer(BaseOpenaiProcessor):
         返回:
             该表格的序列化结果字典
         """
-        context_before, context_after = self._get_table_context(
-            json_report, target_table_index
-        )
+        context_before, context_after = self._get_table_context(json_report, target_table_index)
         table_info = next(
-            table
-            for table in json_report["tables"]
-            if table["table_id"] == target_table_index
+            table for table in json_report["tables"] if table["table_id"] == target_table_index
         )
         table_content = table_info["html"]
         result = self._send_serialization_request(
@@ -260,13 +232,9 @@ class TableSerializer(BaseOpenaiProcessor):
             table_index = table["table_id"]
             table_indices.append(table_index)
 
-            context_before, context_after = self._get_table_context(
-                json_report, table_index
-            )
+            context_before, context_after = self._get_table_context(json_report, table_index)
             table_info = next(
-                table
-                for table in json_report["tables"]
-                if table["table_id"] == table_index
+                table for table in json_report["tables"] if table["table_id"] == table_index
             )
             table_content = table_info["html"]
 
@@ -292,11 +260,9 @@ class TableSerializer(BaseOpenaiProcessor):
             save_filepath=results_filepath,
         )
 
-        for table_index, result in zip(table_indices, results):
+        for table_index, result in zip(table_indices, results, strict=True):
             table_info = next(
-                table
-                for table in json_report["tables"]
-                if table["table_id"] == table_index
+                table for table in json_report["tables"] if table["table_id"] == table_index
             )
 
             new_table = {}
@@ -321,7 +287,7 @@ class TableSerializer(BaseOpenaiProcessor):
             无
         """
         try:
-            with open(json_path, "r", encoding="utf-8") as f:
+            with open(json_path, encoding="utf-8") as f:
                 json_report = json.load(f)
 
             thread_id = threading.get_ident()
@@ -449,8 +415,6 @@ class TableSerialization:
         relevant_headers_list: list[str] = Field(
             description="A list of ALL headers relevant to the subject. These headers will serve as keys in each information block. In most cases each column header represents a core entity"
         )
-        information_blocks: list["TableSerialization.SerializedInformationBlock"] = (
-            Field(
-                description="Complete list of fully described context-independent information blocks"
-            )
+        information_blocks: list["TableSerialization.SerializedInformationBlock"] = Field(
+            description="Complete list of fully described context-independent information blocks"
         )

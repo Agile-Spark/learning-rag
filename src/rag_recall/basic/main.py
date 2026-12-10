@@ -17,14 +17,7 @@ from chatpdf import BasicChatPDF
 
 
 def main():
-    """演示 PDF 入库与基础相似度检索问答。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """演示 PDF 入库与基础相似度检索问答。"""
     chatpdf = BasicChatPDF(
         provider="deepseek",
         model="deepseek-v4-1-flash-economy-261017",

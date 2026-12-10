@@ -57,3 +57,16 @@ packages = ["libs"]
 
 [tool.uv]
 package = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# 示例入口需先改 sys.path 再本地 import
+"src/rag_recall/**/main*.py" = ["E402"]
+"src/rag_embedding/**/main.py" = ["E402"]

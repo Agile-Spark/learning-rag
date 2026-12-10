@@ -8,6 +8,7 @@ RAG 学习工作区：统一用 uv 管理依赖，示例代码在 `src/` 下按�
 |------|------|
 | [`libs/provider/`](libs/provider/README.md) | 统一模型 Provider（DeepSeek / 通义千问），密钥走 `.env` |
 | [`libs/format/`](libs/format/README.md) | Jinja2 提示词模板引擎（模板 + 结构化变量 → 最终文本） |
+| [`libs/helpers/`](libs/helpers/README.md) | 公用辅助（如解析模型返回中的 JSON） |
 | [`src/rag_embedding/`](src/rag_embedding/README.md) | 知识库问题生成、对话沉淀、健康度检查、版本对比 |
 | [`src/rag_recall/`](src/rag_recall/README.md) | PDF 问答、多查询召回、BM25+向量混合检索与重排 |
 | [`src/rag_rerank/`](src/rag_rerank/README.md) | 本地 BGE Reranker / GTE-Qwen2 相似度示例 |

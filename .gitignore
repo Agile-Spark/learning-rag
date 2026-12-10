@@ -5,12 +5,11 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.cursor/hooks/state/
 .DS_Store
 .env
 *.log
 .ipynb_checkpoints/
-.cursor/
-
 # secrets / local env (keep env.example only)
 **/env
 **/.env

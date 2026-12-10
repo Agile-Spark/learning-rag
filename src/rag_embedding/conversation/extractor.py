@@ -2,37 +2,16 @@
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from pathlib import Path
 
 from libs.format import render_template
+from libs.helpers import parse_json_response
 from libs.provider import LLMProvider, create_provider
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _EXTRACT_PROMPT = _PROMPTS_DIR / "extract_knowledge.j2"
 _MERGE_PROMPT = _PROMPTS_DIR / "merge_knowledge.j2"
-
-
-def preprocess_json_response(response):
-    """预处理 AI 返回文本，剥离 Markdown 代码块包裹。
-
-    参数:
-        response: 模型返回的原始字符串
-
-    返回:
-        去除代码块标记并去除首尾空白后的纯文本；空输入返回空字符串
-    """
-    if not response:
-        return ""
-
-    if response.startswith("```json"):
-        response = response[7:]
-    elif response.startswith("```"):
-        response = response[3:]
-
-    response = response.removesuffix("```")
-    return response.strip()
 
 
 class ConversationKnowledgeExtractor:
@@ -73,19 +52,14 @@ class ConversationKnowledgeExtractor:
             {"conversation": conversation},
         )
         response = self.provider.chat(prompt, temperature=0.3)
-        response = preprocess_json_response(response)
-
-        try:
-            result = json.loads(response)
-            return result
-        except json.JSONDecodeError as e:
-            print(f"对话知识提取JSON解析失败: {e}")
-            print(f"AI返回内容: {response[:200]}...")
-            return {
+        return parse_json_response(
+            response,
+            default={
                 "extracted_knowledge": [],
                 "conversation_summary": "无法解析对话",
                 "user_intent": "未知",
-            }
+            },
+        )
 
     def batch_extract_knowledge(self, conversations):
         """对多段对话依次抽取知识并累计出现频次。
@@ -127,9 +101,7 @@ class ConversationKnowledgeExtractor:
 
         print(f"过滤前知识点数量: {len(knowledge_list)}")
         print(f"过滤后知识点数量: {len(filtered_knowledge)}")
-        print(
-            f"过滤掉的'需求'和'问题'类型知识点: {len(knowledge_list) - len(filtered_knowledge)}"
-        )
+        print(f"过滤掉的'需求'和'问题'类型知识点: {len(knowledge_list) - len(filtered_knowledge)}")
 
         knowledge_by_type = {}
         for knowledge in filtered_knowledge:
@@ -190,17 +162,10 @@ class ConversationKnowledgeExtractor:
             },
         )
         response = self.provider.chat(prompt, temperature=0.3)
-        response = preprocess_json_response(response)
-
-        try:
-            result = json.loads(response)
-            return result
-        except json.JSONDecodeError as e:
-            print(f"知识合并JSON解析失败: {e}")
-            print(f"AI返回内容: {response[:200]}...")
-
-            best_knowledge = max(knowledge_group, key=lambda x: x.get("confidence", 0))
-            return {
+        best_knowledge = max(knowledge_group, key=lambda x: x.get("confidence", 0))
+        return parse_json_response(
+            response,
+            default={
                 "knowledge_type": knowledge_type,
                 "content": best_knowledge["content"],
                 "confidence": best_knowledge.get("confidence", 0.5),
@@ -208,4 +173,5 @@ class ConversationKnowledgeExtractor:
                 "keywords": list(all_keywords),
                 "category": best_knowledge["category"],
                 "sources": all_sources,
-            }
+            },
+        )

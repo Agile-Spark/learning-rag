@@ -4,14 +4,7 @@ from manager import KnowledgeBaseVersionManager
 
 
 def main():
-    """演示版本创建、差异对比、性能评估与回归测试流程。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """演示版本创建、差异对比、性能评估与回归测试流程。"""
     # 中转网关通常无 embedding 通道，默认用本地 sentence-transformers
     version_manager = KnowledgeBaseVersionManager(provider="local")
 
@@ -110,22 +103,16 @@ def main():
 
     print("版本1性能:")
     print(f"  准确率: {perf_v1['overall_metrics']['accuracy'] * 100:.1f}%")
-    print(
-        f"  平均响应时间: {perf_v1['overall_metrics']['avg_response_time'] * 1000:.1f}ms"
-    )
+    print(f"  平均响应时间: {perf_v1['overall_metrics']['avg_response_time'] * 1000:.1f}ms")
 
     print("\n版本2性能:")
     print(f"  准确率: {perf_v2['overall_metrics']['accuracy'] * 100:.1f}%")
-    print(
-        f"  平均响应时间: {perf_v2['overall_metrics']['avg_response_time'] * 1000:.1f}ms"
-    )
+    print(f"  平均响应时间: {perf_v2['overall_metrics']['avg_response_time'] * 1000:.1f}ms")
 
     print("\n" + "=" * 60 + "\n")
 
     print("功能4: 性能比较与建议")
-    perf_comparison = version_manager.compare_version_performance(
-        "v1.0", "v2.0", test_queries
-    )
+    perf_comparison = version_manager.compare_version_performance("v1.0", "v2.0", test_queries)
 
     print("性能比较结果:")
     comp = perf_comparison["performance_comparison"]

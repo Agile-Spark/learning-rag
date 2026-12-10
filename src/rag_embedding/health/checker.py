@@ -2,38 +2,17 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from pathlib import Path
 
 from libs.format import render_template
+from libs.helpers import parse_json_response
 from libs.provider import LLMProvider, create_provider
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _MISSING_PROMPT = _PROMPTS_DIR / "check_missing.j2"
 _OUTDATED_PROMPT = _PROMPTS_DIR / "check_outdated.j2"
 _CONFLICTING_PROMPT = _PROMPTS_DIR / "check_conflicting.j2"
-
-
-def preprocess_json_response(response):
-    """预处理 AI 返回文本，剥离 Markdown 代码块包裹。
-
-    参数:
-        response: 模型返回的原始字符串
-
-    返回:
-        去除代码块标记并去除首尾空白后的纯文本；空输入返回空字符串
-    """
-    if not response:
-        return ""
-
-    if response.startswith("```json"):
-        response = response[7:]
-    elif response.startswith("```"):
-        response = response[3:]
-
-    response = response.removesuffix("```")
-    return response.strip()
 
 
 def _as_float(value, default: float = 0.0) -> float:
@@ -113,10 +92,7 @@ class KnowledgeBaseHealthChecker:
 
         try:
             response = self.provider.chat(prompt, temperature=0.3)
-            response = preprocess_json_response(response)
-            result = json.loads(response)
-            return result
-
+            return parse_json_response(response, default=None)
         except Exception as e:
             print(f"LLM检查缺少知识失败: {e}")
             return None
@@ -135,9 +111,7 @@ class KnowledgeBaseHealthChecker:
             content = chunk.get("content", "")
             chunk_id = chunk.get("id", "unknown")
             last_updated = chunk.get("last_updated", "unknown")
-            knowledge_lines.append(
-                f"ID: {chunk_id} | 更新时间: {last_updated} | 内容: {content}"
-            )
+            knowledge_lines.append(f"ID: {chunk_id} | 更新时间: {last_updated} | 内容: {content}")
 
         knowledge_text = "\n".join(knowledge_lines)
         current_time = datetime.now().strftime("%Y年%m月%d日")
@@ -152,10 +126,7 @@ class KnowledgeBaseHealthChecker:
 
         try:
             response = self.provider.chat(prompt, temperature=0.3)
-            response = preprocess_json_response(response)
-            result = json.loads(response)
-            return result
-
+            return parse_json_response(response, default=None)
         except Exception as e:
             print(f"LLM检查过期知识失败: {e}")
             return None
@@ -184,17 +155,12 @@ class KnowledgeBaseHealthChecker:
 
         try:
             response = self.provider.chat(prompt, temperature=0.3)
-            response = preprocess_json_response(response)
-            result = json.loads(response)
-            return result
-
+            return parse_json_response(response, default=None)
         except Exception as e:
             print(f"LLM检查冲突知识失败: {e}")
             return None
 
-    def calculate_overall_health_score(
-        self, missing_result, outdated_result, conflicting_result
-    ):
+    def calculate_overall_health_score(self, missing_result, outdated_result, conflicting_result):
         """根据覆盖、新鲜度与一致性分项得分加权得到综合健康分。
 
         参数:
@@ -218,11 +184,7 @@ class KnowledgeBaseHealthChecker:
         outdated_result["freshness_score"] = freshness_score
         conflicting_result["consistency_score"] = consistency_score
 
-        overall_score = (
-            coverage_score * 0.4
-            + freshness_score * 0.3
-            + consistency_score * 0.3
-        )
+        overall_score = coverage_score * 0.4 + freshness_score * 0.3 + consistency_score * 0.3
 
         return overall_score
 
@@ -299,9 +261,7 @@ class KnowledgeBaseHealthChecker:
         else:
             return "需要改进"
 
-    def generate_recommendations(
-        self, missing_result, outdated_result, conflicting_result
-    ):
+    def generate_recommendations(self, missing_result, outdated_result, conflicting_result):
         """依据三项检查结果生成可执行的维护建议列表。
 
         参数:
@@ -325,9 +285,7 @@ class KnowledgeBaseHealthChecker:
         if outdated_count > 0:
             recommendations.append(f"更新{outdated_count}个过期知识点，确保信息时效性")
 
-        conflicting_count = len(
-            conflicting_result.get("conflicting_knowledge", []) or []
-        )
+        conflicting_count = len(conflicting_result.get("conflicting_knowledge", []) or [])
         if conflicting_count > 0:
             recommendations.append(f"解决{conflicting_count}个知识冲突，提高一致性")
 

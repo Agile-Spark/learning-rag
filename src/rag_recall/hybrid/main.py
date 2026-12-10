@@ -16,14 +16,7 @@ from search import HybridChatPDF
 
 
 def main():
-    """构建混合检索管道并对示例问题运行 RAG。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """构建混合检索管道并对示例问题运行 RAG。"""
     chatpdf = HybridChatPDF(
         provider="deepseek",
         model="deepseek-v4-1-flash-economy-261017",

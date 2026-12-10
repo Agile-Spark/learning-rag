@@ -10,14 +10,7 @@ dashscope.api_key = api_key
 
 
 def get_single_text_embedding():
-    """调用 DashScope 对单条文本生成嵌入向量并打印响应。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """调用 DashScope 对单条文本生成嵌入向量并打印响应。"""
     resp = TextEmbedding.call(
         model=TextEmbedding.Models.text_embedding_v1, input="这是要转换为嵌入向量的文本"
     )
@@ -25,14 +18,7 @@ def get_single_text_embedding():
 
 
 def get_batch_text_embedding():
-    """调用 DashScope 对多条文本批量生成嵌入向量并打印响应。
-
-    参数:
-        无
-
-    返回:
-        无
-    """
+    """调用 DashScope 对多条文本批量生成嵌入向量并打印响应。"""
     resp = TextEmbedding.call(
         model=TextEmbedding.Models.text_embedding_v1, input=["文本1", "文本2", "文本3"]
     )
