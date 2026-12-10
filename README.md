@@ -40,3 +40,7 @@ cd src/rag_enterprise_knowledge && uv run python cli.py --help
 ```
 
 各子项目的功能说明与更多命令见对应目录下的 `README.md`。
+
+## License
+
+[MIT](LICENSE) © 2026 Agile-Spark
