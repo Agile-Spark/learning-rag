@@ -1,0 +1,32 @@
+# learning-rag
+
+RAG 学习工作区：统一用 uv 管理依赖，示例代码在 `src/` 下按主题拆分。
+
+## 子项目
+
+| 目录 | 说明 |
+|------|------|
+| [`src/rag_embedding/`](src/rag_embedding/README.md) | 知识库问题生成、对话沉淀、健康度检查、版本对比 |
+| [`src/rag_recall/`](src/rag_recall/README.md) | PDF 问答、多查询召回、BM25+向量混合检索与重排 |
+| [`src/rag_rerank/`](src/rag_rerank/README.md) | 本地 BGE Reranker / GTE-Qwen2 相似度示例 |
+| [`src/rag_enterprise_knowledge/`](src/rag_enterprise_knowledge/README.md) | 企业年报 RAG 流水线（CLI + Streamlit） |
+
+## 环境
+
+```bash
+uv sync
+export DASHSCOPE_API_KEY=your_key
+```
+
+Python 版本见 `.python-version`（当前为 3.12）。
+
+## 运行示例
+
+```bash
+uv run python src/rag_embedding/health/check.py
+uv run python src/rag_recall/basic/chatpdf_faiss.py
+uv run python src/rag_rerank/bge_reranker.py
+cd src/rag_enterprise_knowledge && uv run python cli.py --help
+```
+
+各子项目的功能说明与更多命令见对应目录下的 `README.md`。

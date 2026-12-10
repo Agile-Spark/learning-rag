@@ -1,0 +1,33 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+.env
+*.log
+.ipynb_checkpoints/
+.cursor/
+
+# secrets / local env (keep env.example only)
+**/env
+**/.env
+**/.env.*
+!**/.env.example
+!**/env.example
+
+# local model weights & caches
+**/models/
+**/._____temp/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+
+# runtime / OS
+debug-paste.log
+.Python

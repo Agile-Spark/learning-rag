@@ -1,0 +1,51 @@
+[project]
+name = "learning-rag"
+version = "0.1.0"
+description = "Unified RAG learning workspace"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    # shared / embedding
+    "dashscope==1.25.5",
+    "faiss-cpu==1.9.0.post1",
+    "jieba==0.42.1",
+    "numpy==2.2.6",
+    "openai==1.99.9",
+    "pandas==2.2.3",
+    "rank-bm25==0.2.2",
+    # enterprise knowledge
+    "aiohttp==3.10.10",
+    "tiktoken==0.8.0",
+    "python-dotenv==1.0.1",
+    "pydantic==2.9.2",
+    "requests==2.32.3",
+    "tqdm==4.66.5",
+    "tabulate==0.9.0",
+    "docling==2.14.0",
+    "pyprojroot==0.3.0",
+    "pypdf2==3.0.1",
+    "json-repair==0.35.0",
+    "google-ai-generativelanguage==0.6.15",
+    "google-api-core==2.24.1",
+    "google-api-python-client==2.160.0",
+    "google-auth==2.38.0",
+    "google-auth-httplib2==0.2.0",
+    "google-generativeai==0.8.4",
+    "googleapis-common-protos==1.66.0",
+    "click==8.1.7",
+    "httpx==0.27.2",
+    "streamlit>=1.40.0",
+    # recall
+    "langchain==0.3.25",
+    "langchain-community==0.3.23",
+    "langchain-openai==0.3.16",
+    "langchain-text-splitters>=0.3.0",
+    "langchain-core>=0.3.0",
+    # rerank
+    "modelscope==1.25.0",
+    "torch==2.7.0",
+    "transformers==4.49.0",
+    "sentence-transformers>=3.0.0",
+]
+
+[tool.uv]
+package = false
