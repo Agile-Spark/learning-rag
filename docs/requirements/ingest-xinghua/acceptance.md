@@ -1,12 +1,12 @@
 # 验收记录
 
-状态：全栈自测通过；独立测试：未进行，主人要求先提 PR；业务验收：待主人 review。
+状态：M1 全栈自测通过；独立测试：未进行，主人要求先提 PR；业务验收：待主人 review。M2 需求已修订（R9、R12，见 requirement.md 与 decisions.md），修订后的 R9、R12 均未验收；下文 R1、R8、R9 的自测记录按 M1 旧口径写成，保留为历史记录，修订后需重新核对。
 
 本记录只写全栈自测事实，不代替独立测试、项目经理或主人的验收结论。
 
 ## R1 落库
 
-- 实测：`uv run rag-ingest ingest` 写入 `ingest_fake_1024`。JSON 摘要与库内计数均为文档 64、块 2440。
+- 实测（M1 旧口径，M2 起运行时不再使用 fake）：`uv run rag-ingest ingest` 写入 `ingest_fake_1024`。JSON 摘要与库内计数均为文档 64、块 2440。
 - 集成测试：`test_ingest_writes_documents_and_chunks`。
 - OCR：`test_ocr_page_marked_and_skipped`。实测仅 `2026-04-30_公司2025年内部控制自我评价报告.pdf` 第 20 页标记 `ocr_needed` 并跳过，其余页入库。
 
@@ -45,8 +45,10 @@
 
 ## R9 可替换
 
+以下为 M1 旧口径的自测记录。修订后的 R9 要求 FakeEmbedder 仅作测试夹具并放在测试目录、不用于运行时和 dry-run、不在 CLI 配置中暴露；当前代码未按修订后的 R9 调整，待 M2 实现后重新自测，此处不判定通过。
+
 - 单元测试：`test_fake_embedder_deterministic_normalized_1024`。
-- 实测：FakeEmbedder 写入 `ingest_fake_1024`，未创建 `ingest_bge_m3_1024`。
+- 实测（M1 旧口径）：FakeEmbedder 写入 `ingest_fake_1024`，未创建 `ingest_bge_m3_1024`。
 
 ## R10 工程与测试
 
@@ -65,7 +67,7 @@
 
 ## R12 真实模型
 
-M2，未做。
+M2，未做。需求已修订（BGE-M3 为唯一运行时 embedder，补充近义召回夹具、调试检索命令、token 抽查等要求，见 requirement.md），尚未验收。
 
 ## 未测到的项
 
