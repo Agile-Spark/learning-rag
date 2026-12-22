@@ -1,0 +1,9 @@
+{
+  "project": "learning-rag",
+  "purpose": "RAG 学习工作区",
+  "github": "Agile-Spark/learning-rag",
+  "playbook": null,
+  "docsRoot": "docs",
+  "requirementsRoot": "docs/requirements",
+  "archiveRoot": "docs/archive"
+}
