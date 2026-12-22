@@ -19,6 +19,7 @@ if [[ "$status" != "completed" ]]; then
   exit 0
 fi
 
+# ruff 配置在 backend/pyproject.toml，ruff 会按文件所在目录自动向上发现，无需显式指定路径。
 # 优先 PATH 上的 ruff，否则用 uvx
 if command -v ruff >/dev/null 2>&1; then
   RUFF=(ruff)
