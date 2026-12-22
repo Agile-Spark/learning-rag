@@ -2,7 +2,7 @@
 
 An extensible enterprise AI Agent framework.
 
-nexa-agent 是一个面向企业制度、年报等 PDF 资料的 **RAG 知识库问答系统**，同时也是一个 RAG / Agent 的学习工作区。当前主线由三部分组成：
+nexa-agent 是一个面向企业的 **RAG 知识库问答系统**，同时也是一个 RAG / Agent 的学习工作区。当前主线由三部分组成：
 
 - **知识库管理后台**：上传 PDF，经解析、清洗、切分、向量化后写入 PostgreSQL + pgvector；提供文档管理、检索调试。
 - **问答 Agent**：基于 LangGraph 的 15 节点问答图，混合检索（向量 + BM25）、可选重排、证据评估、答案校验，流式输出带引用的答案。
@@ -278,6 +278,7 @@ npm run dev      # http://localhost:5173 ，/api 代理到 localhost:8000
 | 文档 | 内容 |
 |---|---|
 | [docs/development.md](docs/development.md) | 开发指南：环境、运行步骤、测试、评测、排错 |
+| [docs/docker.md](docs/docker.md) | Docker 部署：compose 一键拉起 db + backend + web |
 | [backend/README.md](backend/README.md) | 后端：环境变量、HTTP 接口、检索方式、模型接入、worker、LangSmith |
 | [frontend/README.md](frontend/README.md) | 前端：结构、约定、联调 |
 | [docs/requirements/](docs/requirements/README.md) | 需求、决策、验收记录 |

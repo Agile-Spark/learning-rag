@@ -4,18 +4,16 @@
 
 ## 1. 开发流程总览
 
-```mermaid
-flowchart TD
-    A["1 安装工具<br/>uv · Node · PostgreSQL"] --> B["2 准备 PostgreSQL<br/>建库 + vector 扩展"]
-    B --> C["3 准备 BGE-M3 权重<br/>models/BAAI/bge-m3"]
-    C --> D["4 配置 backend/.env<br/>+ model_config.yaml"]
-    D --> E["5 安装后端依赖<br/>uv sync --extra local"]
-    E --> F["6 启动后端<br/>uvicorn :8000"]
-    F --> G["7 启动前端<br/>npm run dev :5173"]
-    G --> H["8 上传 PDF → 处理 → 问答"]
-    H --> I["9 改代码 → lint / 测试"]
-    I --> J["10 可选：LangSmith 评测"]
-```
+1. 安装工具：uv、Node.js、PostgreSQL（第 2 节）
+2. 准备 PostgreSQL：建库并安装 `vector` 扩展（3.2）
+3. 准备 BGE-M3 权重：放到 `models/BAAI/bge-m3`（3.3、3.4）
+4. 配置 `backend/.env` 和 `model_config.yaml`（3.5、3.6）
+5. 安装后端依赖：`uv sync --extra local`（4.1）
+6. 启动后端：`uvicorn`，端口 8000（4.1）
+7. 启动前端：`npm run dev`，端口 5173（4.2）
+8. 上传 PDF → 处理 → 问答（4.3）
+9. 改代码 → lint / 测试（第 5 节）
+10. 可选：LangSmith 追踪与批量评测（第 6 节）
 
 ## 2. 环境要求
 

@@ -1,0 +1,81 @@
+# nexa-agent 的 Docker 部署：db（PostgreSQL + pgvector）、backend（FastAPI + 入库 worker）、web（nginx + 前端）。
+#
+# 用法（在仓库根或本目录均可）：
+#   cp payload/docker/.env.example payload/docker/.env        # 按注释修改，至少改密码与 RAG_ADMIN_TOKEN
+#   cp backend/model_config.example.yaml backend/model_config.yaml   # 配好 chat 模型
+#   # 把 BGE-M3 权重放到 models/BAAI/bge-m3（容器运行时不联网下载）
+#   docker compose -f payload/docker/docker-compose.yml up -d --build
+#   打开 http://localhost:8080，首次输入 RAG_ADMIN_TOKEN
+#
+# payload/docker/.env 同时用于：compose 变量替换，以及作为 backend 容器的环境变量文件。
+name: nexa-agent
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nexa}
+      POSTGRES_USER: ${POSTGRES_USER:-nexa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 payload/docker/.env 里设置 POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # 默认不对外暴露数据库；需要从宿主机连接时取消注释（仅绑定本机）
+    # ports:
+    #   - "127.0.0.1:${DB_PORT:-5432}:5432"
+
+  backend:
+    build:
+      context: ../../backend
+      args:
+        # cpu（默认，镜像小）| auto | cu128 ...（GPU 构建）
+        TORCH_BACKEND: ${TORCH_BACKEND:-cpu}
+    image: ${IMAGE_REGISTRY:-}nexa-agent-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # 以下由 compose 固定，容器内路径与卷挂载一一对应，.env 里同名变量不生效
+      DATABASE_URL: postgresql://${POSTGRES_USER:-nexa}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-nexa}
+      RAG_DATA_DIR: /data
+      RAG_MODEL_CACHE: /models
+      RAG_MODEL_CONFIG: /app/model_config.yaml
+      # 容器里没有 MPS，默认用 CPU；GPU 构建且已配好 NVIDIA runtime 时可在 .env 里改
+      RAG_EMBED_DEVICE: ${RAG_EMBED_DEVICE:-cpu}
+    volumes:
+      # 上传的 PDF：$RAG_DATA_DIR/uploads
+      - ${DATA_DIR:-../../data}:/data
+      # BGE-M3 权重：/models/BAAI/bge-m3，只读
+      - ${MODELS_DIR:-../../models}:/models:ro
+      # 模型接入配置（含供应商地址，已被 git 忽略）；不存在时让 compose 直接报错，而不是建出一个空目录
+      - type: bind
+        source: ${MODEL_CONFIG_FILE:-../../backend/model_config.yaml}
+        target: /app/model_config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      db:
+        condition: service_healthy
+    # 仅绑定本机，方便直接调试 API；对外访问请走 web
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+
+  web:
+    build:
+      context: ../../frontend
+    image: ${IMAGE_REGISTRY:-}nexa-agent-web:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-8080}:80"
+
+volumes:
+  pgdata:
