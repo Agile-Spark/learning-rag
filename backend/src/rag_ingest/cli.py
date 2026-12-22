@@ -12,6 +12,7 @@ from rag_ingest.db.connect import connect
 from rag_ingest.db.schema import SchemaError, drop_schema, init_schema, schema_exists
 from rag_ingest.identity import current_doc_key, internal_control_doc_key
 from rag_ingest.parse import parse_pdf
+from rag_ingest.pipeline import PipelineError, ingest
 from rag_ingest.schema_bind import assert_schema_binding
 from rag_ingest.store.pgvector import PgVectorStore
 
@@ -63,6 +64,17 @@ def cmd_status() -> int:
         conn.close()
     print(json.dumps(payload, ensure_ascii=False))
     return 0
+
+
+def cmd_ingest(root: str | None) -> int:
+    settings, conn, store = _store_from_settings()
+    try:
+        init_schema(conn, settings.schema)
+        report = ingest(settings, store, root=root)
+    finally:
+        conn.close()
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if report["failed"]["count"] == 0 else 1
 
 
 def cmd_parse(path_str: str) -> int:
@@ -132,6 +144,8 @@ def build_parser() -> argparse.ArgumentParser:
     drop.add_argument("--name", required=True)
     parse = sub.add_parser("parse")
     parse.add_argument("--path", required=True)
+    ingest_parser = sub.add_parser("ingest")
+    ingest_parser.add_argument("--root", default=None)
     return parser
 
 
@@ -147,9 +161,11 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_drop_schema(args.name)
         if args.command == "parse":
             return cmd_parse(args.path)
+        if args.command == "ingest":
+            return cmd_ingest(args.root)
         parser.error(f"未知命令：{args.command}")
         return 2
-    except (ConfigError, SchemaError) as exc:
+    except (ConfigError, SchemaError, PipelineError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

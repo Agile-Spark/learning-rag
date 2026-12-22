@@ -43,7 +43,7 @@ markers = [
     "integration: 需要本机 PostgreSQL 与 vector 扩展",
     "model: 需要真实 BGE-M3，M2 才跑",
 ]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 
 [tool.ruff]
 target-version = "py312"
