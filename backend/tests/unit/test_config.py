@@ -22,7 +22,18 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://example.invalid/db")
     monkeypatch.setenv("RAG_DATA_DIR", str(data_dir))
     monkeypatch.setenv("RAG_MODEL_CACHE", str(model_cache))
-    for name in ("RAG_EMBED_BACKEND", "RAG_SCHEMA", "RAG_EMBED_DEVICE", "RAG_EMBED_BATCH_SIZE"):
+    monkeypatch.setenv("RAG_KB_NAME", "测试知识库")
+    monkeypatch.setenv("RAG_SPLITTER_PROFILE", "auto")
+    monkeypatch.setenv("RAG_ADMIN_TOKEN", "test-token")
+    for name in (
+        "RAG_EMBED_BACKEND",
+        "RAG_SCHEMA",
+        "RAG_EMBED_DEVICE",
+        "RAG_EMBED_BATCH_SIZE",
+        "RAG_KB_DESCRIPTION",
+        "RAG_COMPANY_ID",
+        "RAG_MAX_UPLOAD_MB",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -37,6 +48,9 @@ def _write_fake_env(path: Path, tmp_path: Path, database_url: str) -> None:
                 f"DATABASE_URL={database_url}",
                 f"RAG_DATA_DIR={data_dir}",
                 f"RAG_MODEL_CACHE={model_cache}",
+                "RAG_KB_NAME=文件里的库",
+                "RAG_SPLITTER_PROFILE=generic",
+                "RAG_ADMIN_TOKEN=file-token",
                 "RAG_EMBED_DEVICE=cpu",
                 "",
             ]
@@ -80,6 +94,13 @@ def test_load_settings_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     assert settings.embed_device == "auto"
     assert settings.embed_batch_size == 8
     assert settings.model_path == settings.model_cache / "BAAI" / "bge-m3"
+    assert settings.upload_dir == settings.data_dir / "uploads"
+    assert settings.kb_name == "测试知识库"
+    assert settings.splitter_profile == "auto"
+    assert settings.admin_token == "test-token"
+    assert settings.kb_description == ""
+    assert settings.company_id == ""
+    assert settings.max_upload_mb == 50
     assert "example.invalid" in settings.database_url
 
 
@@ -94,7 +115,12 @@ def test_env_overrides_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setenv("DATABASE_URL", "postgresql://from-env.invalid/db")
     monkeypatch.setenv("RAG_DATA_DIR", str(data_dir))
     monkeypatch.setenv("RAG_MODEL_CACHE", str(model_cache))
+    monkeypatch.setenv("RAG_KB_NAME", "env 库")
+    monkeypatch.delenv("RAG_SPLITTER_PROFILE", raising=False)
+    monkeypatch.delenv("RAG_ADMIN_TOKEN", raising=False)
     settings = load_settings()
+    assert settings.kb_name == "env 库"
+    assert settings.splitter_profile == "generic"
     assert settings.database_url == "postgresql://from-env.invalid/db"
     assert settings.data_dir == data_dir.resolve()
 
@@ -109,9 +135,13 @@ def test_dotenv_used_when_env_absent(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         "RAG_MODEL_CACHE",
         "RAG_EMBED_DEVICE",
         "RAG_SCHEMA",
+        "RAG_KB_NAME",
+        "RAG_SPLITTER_PROFILE",
+        "RAG_ADMIN_TOKEN",
     ):
         monkeypatch.delenv(name, raising=False)
     settings = load_settings()
+    assert settings.admin_token == "file-token"
     assert settings.database_url == "postgresql://from-file.invalid/db"
     assert settings.data_dir == (tmp_path / "data-from-file").resolve()
     assert settings.embed_device == "cpu"
@@ -183,3 +213,37 @@ def test_embed_batch_size_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         monkeypatch.setenv("RAG_EMBED_BATCH_SIZE", bad)
         with pytest.raises(ConfigError, match="RAG_EMBED_BATCH_SIZE"):
             load_settings()
+
+
+@pytest.mark.parametrize("name", ["RAG_KB_NAME", "RAG_SPLITTER_PROFILE", "RAG_ADMIN_TOKEN"])
+def test_required_kb_variables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ConfigError, match=name):
+        load_settings()
+
+
+def test_splitter_profile_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    for value in ("auto", "articles", "sections", "GENERIC"):
+        monkeypatch.setenv("RAG_SPLITTER_PROFILE", value)
+        assert load_settings().splitter_profile == value.lower()
+    monkeypatch.setenv("RAG_SPLITTER_PROFILE", "magic")
+    with pytest.raises(ConfigError, match="RAG_SPLITTER_PROFILE"):
+        load_settings()
+
+
+def test_optional_kb_variables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RAG_KB_DESCRIPTION", "描述")
+    monkeypatch.setenv("RAG_COMPANY_ID", "002109")
+    monkeypatch.setenv("RAG_MAX_UPLOAD_MB", "5")
+    settings = load_settings()
+    assert (settings.kb_description, settings.company_id, settings.max_upload_mb) == (
+        "描述",
+        "002109",
+        5,
+    )
+    monkeypatch.setenv("RAG_MAX_UPLOAD_MB", "0")
+    with pytest.raises(ConfigError, match="RAG_MAX_UPLOAD_MB"):
+        load_settings()

@@ -6,7 +6,6 @@ import re
 
 from rag_ingest.config import (
     EMBEDDING_DIM,
-    LEGACY_FAKE_SCHEMA,
     REAL_MODEL_NAME,
     REAL_SCHEMA,
     ConfigError,
@@ -37,7 +36,7 @@ def assert_schema_binding(schema: str, model_name: str, dim: int) -> None:
 
     - ingest_bge_m3_1024 只接受 BAAI/bge-m3 与 1024 维。
     - ingest_test_* 临时 schema 接受任意模型名（测试夹具用），维度仍须 1024。
-    - 其余 schema（含 M1 遗留的 ingest_fake_1024）一律拒绝写入。
+    - 其余 schema 一律拒绝。
     """
     validate_schema_name(schema)
     if dim != EMBEDDING_DIM:
@@ -51,8 +50,6 @@ def assert_schema_binding(schema: str, model_name: str, dim: int) -> None:
         return
     if is_temp_schema(schema):
         return
-    if schema == LEGACY_FAKE_SCHEMA:
-        raise ConfigError(f"{LEGACY_FAKE_SCHEMA} 为 M1 遗留 schema，运行时不再写入。")
     raise ConfigError(
         f"不支持的 schema：{schema}。"
         f"运行时只写 {REAL_SCHEMA}，测试只写 {TEMP_SCHEMA_PREFIX}* 临时 schema。"

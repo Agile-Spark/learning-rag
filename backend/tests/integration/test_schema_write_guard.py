@@ -1,7 +1,8 @@
 import pytest
 
 from rag_ingest.config import ConfigError
-from rag_ingest.store.pgvector import PgVectorStore
+from rag_ingest.llama.store import build_vector_store
+from rag_ingest.store.documents import DocumentStore
 
 pytestmark = pytest.mark.integration
 
@@ -12,17 +13,24 @@ def test_non_real_model_rejected_for_real_schema(database_url: str) -> None:
     conn = connect(database_url)
     try:
         with pytest.raises(ConfigError, match="ingest_bge_m3_1024"):
-            PgVectorStore(conn, "ingest_bge_m3_1024", model_name="fake", dim=1024)
+            DocumentStore(conn, "ingest_bge_m3_1024", model_name="fake", dim=1024)
     finally:
         conn.close()
 
 
-def test_legacy_fake_schema_not_writable(database_url: str) -> None:
+def test_removed_fake_schema_not_writable(database_url: str) -> None:
     from rag_ingest.db.connect import connect
 
     conn = connect(database_url)
     try:
-        with pytest.raises(ConfigError, match="遗留"):
-            PgVectorStore(conn, "ingest_fake_1024", model_name="fake", dim=1024)
+        with pytest.raises(ConfigError, match="不支持"):
+            DocumentStore(conn, "ingest_fake_1024", model_name="fake", dim=1024)
     finally:
         conn.close()
+
+
+def test_vector_store_factory_applies_same_guard(database_url: str) -> None:
+    with pytest.raises(ConfigError, match="ingest_bge_m3_1024"):
+        build_vector_store(database_url, "ingest_bge_m3_1024", model_name="fake", dim=1024)
+    with pytest.raises(ConfigError, match="不支持"):
+        build_vector_store(database_url, "ingest_fake_1024", model_name="fake", dim=1024)

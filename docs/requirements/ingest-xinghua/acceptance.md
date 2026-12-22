@@ -44,7 +44,7 @@
 - 单元：`tests/unit/test_schema_bind.py`——`ingest_bge_m3_1024` 只接受 `BAAI/bge-m3` 与 1024 维（`test_real_model_binds_real_schema`、`test_non_real_model_cannot_write_real_schema`、`test_wrong_model_rejected`、`test_wrong_dim_rejected`）；`ingest_fake_1024` 与未知 schema 拒绝写入（`test_legacy_fake_schema_not_writable`、`test_unknown_schema_rejected`）；非法 schema 名拒绝；`ingest_test_*` 临时 schema 接受夹具模型名。
 - 单元：`test_config.py` 的 `test_removed_rag_schema_is_ignored_with_warning`：运行时 schema 固定推导为 `ingest_bge_m3_1024`，`RAG_SCHEMA` 被设置只警告并忽略。
 - 集成：`test_non_real_model_rejected_for_real_schema`、`test_legacy_fake_schema_not_writable`、`test_init_db_idempotent`。
-- 写入前校验模型名与维度沿用 `PgVectorStore.validate_embedding`。
+- 写入前校验模型名与维度沿用 `assert_schema_binding`（`DocumentStore` 与 `build_vector_store`）。
 
 ## R9 可替换
 

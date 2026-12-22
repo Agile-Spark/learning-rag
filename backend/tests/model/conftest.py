@@ -23,8 +23,9 @@ from rag_ingest.config import (
 from rag_ingest.db.connect import connect
 from rag_ingest.db.schema import schema_exists, vector_extension_installed
 from rag_ingest.embedders.local import BgeM3Embedder
+from rag_ingest.llama.store import build_vector_store, close_vector_store
 from rag_ingest.protocols import EmbedderUnavailableError
-from rag_ingest.store.pgvector import PgVectorStore
+from rag_ingest.store.documents import DocumentStore
 
 
 @pytest.fixture(scope="session")
@@ -48,7 +49,7 @@ def embedder(settings: Settings) -> BgeM3Embedder:
 
 
 @pytest.fixture(scope="session")
-def real_store(settings: Settings) -> Iterator[PgVectorStore]:
+def real_store(settings: Settings) -> Iterator[DocumentStore]:
     try:
         conn = connect(settings.database_url)
     except Exception as exc:  # noqa: BLE001
@@ -57,13 +58,24 @@ def real_store(settings: Settings) -> Iterator[PgVectorStore]:
         if not vector_extension_installed(conn):
             pytest.skip("当前库没有 vector 扩展")
         if not schema_exists(conn, settings.schema):
-            pytest.skip(f"{settings.schema} 不存在，请先 rag-ingest ingest")
-        store = PgVectorStore(conn, settings.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM)
+            pytest.skip(f"{settings.schema} 不存在，请先通过管理后台上传并处理文档")
+        store = DocumentStore(conn, settings.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM)
         if store.document_count() == 0:
-            pytest.skip(f"{settings.schema} 为空，请先 rag-ingest ingest")
+            pytest.skip(f"{settings.schema} 为空，请先通过管理后台上传并处理文档")
         yield store
     finally:
         conn.close()
+
+
+@pytest.fixture(scope="session")
+def real_vector_store(settings: Settings, real_store: DocumentStore):
+    instance = build_vector_store(
+        settings.database_url, settings.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
+    )
+    try:
+        yield instance
+    finally:
+        close_vector_store(instance)
 
 
 @pytest.fixture

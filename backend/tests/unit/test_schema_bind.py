@@ -34,14 +34,11 @@ def test_wrong_model_rejected() -> None:
         assert_schema_binding("ingest_bge_m3_1024", "other/model", 1024)
 
 
-def test_legacy_fake_schema_not_writable() -> None:
-    with pytest.raises(ConfigError, match="遗留"):
-        assert_schema_binding("ingest_fake_1024", "fake", 1024)
-
-
 def test_unknown_schema_rejected() -> None:
     with pytest.raises(ConfigError, match="不支持"):
         assert_schema_binding("public", "BAAI/bge-m3", 1024)
+    with pytest.raises(ConfigError, match="不支持"):
+        assert_schema_binding("ingest_fake_1024", "fake", 1024)
 
 
 def test_illegal_schema_name_rejected() -> None:

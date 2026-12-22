@@ -9,18 +9,18 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from rag_ingest.retrieval.tokenizer import DEFAULT_TOKENIZER, TOKENIZERS
+
 REAL_SCHEMA = "ingest_bge_m3_1024"
-# M1 遗留 schema，运行时不再写入；仅 drop-schema 子命令在 M2 验收并报告后可删除。
-LEGACY_FAKE_SCHEMA = "ingest_fake_1024"
 REAL_MODEL_NAME = "BAAI/bge-m3"
 EMBEDDING_DIM = 1024
 EMBED_DEVICES = ("auto", "mps", "cpu")
 DEFAULT_EMBED_DEVICE = "auto"
 # 实测 8/16/32：MPS 下 2440 块耗时 43.6/42.1/42.3s，峰值内存占用约 4.1/5.2/6.3GB，故取 8。
 DEFAULT_EMBED_BATCH_SIZE = 8
-COMPANY_ID = "002109"
-COMPANY_DIR = "xinghua-002109"
-ALLOWED_KINDS = ("现行制度", "内控与评价报告")
+# auto 按文档内容在 articles / sections / generic 中择一。
+SPLITTER_PROFILES = ("auto", "articles", "sections", "generic")
+DEFAULT_MAX_UPLOAD_MB = 50
 
 logger = logging.getLogger(__name__)
 
@@ -35,25 +35,25 @@ class Settings:
     data_dir: Path
     model_cache: Path
     schema: str
+    kb_name: str
+    splitter_profile: str
+    admin_token: str
+    kb_description: str = ""
+    company_id: str = ""
+    max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB
     embed_device: str = DEFAULT_EMBED_DEVICE
     embed_batch_size: int = DEFAULT_EMBED_BATCH_SIZE
+    bm25_tokenizer: str = DEFAULT_TOKENIZER
 
     @property
-    def materials_root(self) -> Path:
-        return self.data_dir / "rag-materials"
-
-    @property
-    def company_root(self) -> Path:
-        return self.materials_root / COMPANY_DIR
+    def upload_dir(self) -> Path:
+        """上传文件落在 $RAG_DATA_DIR/uploads。"""
+        return self.data_dir / "uploads"
 
     @property
     def model_path(self) -> Path:
         """BGE-M3 权重目录：$RAG_MODEL_CACHE/BAAI/bge-m3。"""
         return self.model_cache / REAL_MODEL_NAME
-
-    @property
-    def manifest_path(self) -> Path:
-        return self.materials_root / "manifest.json"
 
 
 class _EnvValues(BaseSettings):
@@ -70,7 +70,14 @@ class _EnvValues(BaseSettings):
     rag_model_cache: str | None = None
     rag_embed_device: str | None = None
     rag_embed_batch_size: str | None = None
-    # 已移除的选项：M2 起运行时只有 BGE-M3，schema 由模型名与维度推导。仍被设置时只警告，不生效。
+    rag_kb_name: str | None = None
+    rag_kb_description: str | None = None
+    rag_splitter_profile: str | None = None
+    rag_company_id: str | None = None
+    rag_admin_token: str | None = None
+    rag_max_upload_mb: str | None = None
+    rag_bm25_tokenizer: str | None = None
+    # 已移除的选项：仍被设置时只警告，不生效。
     rag_embed_backend: str | None = None
     rag_schema: str | None = None
 
@@ -124,15 +131,31 @@ def _require_existing_dir(name: str, value: str | None) -> Path:
     return path.resolve()
 
 
+def _positive_int(name: str, text: str, default: int) -> int:
+    text = text.strip()
+    try:
+        number = int(text) if text else default
+    except ValueError:
+        raise ConfigError(f"{name} 必须是正整数，收到 {text}。") from None
+    if number < 1:
+        raise ConfigError(f"{name} 必须是正整数，收到 {number}。")
+    return number
+
+
 def load_settings() -> Settings:
     values = _load_env_values()
     database_url = _require_value("DATABASE_URL", values.database_url)
     data_dir = _require_existing_dir("RAG_DATA_DIR", values.rag_data_dir)
     model_cache = _require_existing_dir("RAG_MODEL_CACHE", values.rag_model_cache)
-    if (values.rag_embed_backend or "").strip():
-        logger.warning(
-            "RAG_EMBED_BACKEND 已移除，M2 起运行时只使用 %s，该变量被忽略。", REAL_MODEL_NAME
+    kb_name = _require_value("RAG_KB_NAME", values.rag_kb_name)
+    profile = _require_value("RAG_SPLITTER_PROFILE", values.rag_splitter_profile).lower()
+    if profile not in SPLITTER_PROFILES:
+        raise ConfigError(
+            f"RAG_SPLITTER_PROFILE 只能是 {'、'.join(SPLITTER_PROFILES)}，收到 {profile}。"
         )
+    admin_token = _require_value("RAG_ADMIN_TOKEN", values.rag_admin_token)
+    if (values.rag_embed_backend or "").strip():
+        logger.warning("RAG_EMBED_BACKEND 已移除，运行时只使用 %s，该变量被忽略。", REAL_MODEL_NAME)
     if (values.rag_schema or "").strip():
         logger.warning("RAG_SCHEMA 已移除，运行时 schema 固定由模型名与维度推导，该变量被忽略。")
     from rag_ingest.schema_bind import assert_schema_binding, default_schema
@@ -142,18 +165,25 @@ def load_settings() -> Settings:
     device = (values.rag_embed_device or "").strip().lower() or DEFAULT_EMBED_DEVICE
     if device not in EMBED_DEVICES:
         raise ConfigError(f"RAG_EMBED_DEVICE 只能是 {'、'.join(EMBED_DEVICES)}，收到 {device}。")
-    batch_text = (values.rag_embed_batch_size or "").strip()
-    try:
-        batch_size = int(batch_text) if batch_text else DEFAULT_EMBED_BATCH_SIZE
-    except ValueError:
-        raise ConfigError(f"RAG_EMBED_BATCH_SIZE 必须是正整数，收到 {batch_text}。") from None
-    if batch_size < 1:
-        raise ConfigError(f"RAG_EMBED_BATCH_SIZE 必须是正整数，收到 {batch_size}。")
+    tokenizer = (values.rag_bm25_tokenizer or "").strip().lower() or DEFAULT_TOKENIZER
+    if tokenizer not in TOKENIZERS:
+        raise ConfigError(f"RAG_BM25_TOKENIZER 只能是 {'、'.join(TOKENIZERS)}，收到 {tokenizer}。")
     return Settings(
         database_url=database_url,
         data_dir=data_dir,
         model_cache=model_cache,
         schema=schema,
+        kb_name=kb_name,
+        kb_description=(values.rag_kb_description or "").strip(),
+        splitter_profile=profile,
+        company_id=(values.rag_company_id or "").strip(),
+        admin_token=admin_token,
+        max_upload_mb=_positive_int(
+            "RAG_MAX_UPLOAD_MB", values.rag_max_upload_mb or "", DEFAULT_MAX_UPLOAD_MB
+        ),
         embed_device=device,
-        embed_batch_size=batch_size,
+        embed_batch_size=_positive_int(
+            "RAG_EMBED_BATCH_SIZE", values.rag_embed_batch_size or "", DEFAULT_EMBED_BATCH_SIZE
+        ),
+        bm25_tokenizer=tokenizer,
     )

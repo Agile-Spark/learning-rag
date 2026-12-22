@@ -82,8 +82,7 @@ def _pack_by_length(article_no: str, text: str) -> list[str]:
 
 
 class ArticleSplitter:
-    def split(self, pages: list[PageText], *, kind: str, title: str) -> list[Chunk]:
-        del kind
+    def split(self, pages: list[PageText], *, title: str) -> list[Chunk]:
         rows = _iter_lines(pages)
         chunks: list[Chunk] = []
         chapter = ""

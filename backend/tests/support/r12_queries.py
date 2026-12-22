@@ -2,7 +2,8 @@
 
 查询与期望在看到任何检索结果之前写定并单独提交，事后不得为提高命中率而改动。
 查询由人对照 ingest_fake_1024 里的条款原文改写成口语近义句（不照抄原文用词）。
-判定标准：期望的（制度 doc_key，条号 article_no）两者同时出现在 top 5 块内，该条记为命中。
+判定标准：期望的（制度 doc_key 即文档标题 title，条号 article_no）
+两者同时出现在 top 5 块内，该条记为命中。
 """
 
 from __future__ import annotations

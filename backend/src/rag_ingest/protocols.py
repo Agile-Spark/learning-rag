@@ -18,18 +18,22 @@ class Embedder(Protocol):
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """返回与 texts 等长的向量列表。"""
+        ...
 
 
 class Loader(Protocol):
     def load(self, path: Path) -> ParsedDocument:
         """解析单个 PDF。"""
+        ...
 
 
 class Cleaner(Protocol):
     def clean(self, pages: list) -> list:
         """清洗页文本。"""
+        ...
 
 
 class Splitter(Protocol):
-    def split(self, pages: list, *, kind: str, title: str) -> list[Chunk]:
-        """按文献类型切分。"""
+    def split(self, pages: list, *, title: str) -> list[Chunk]:
+        """把清洗后的页文本切成块。"""
+        ...

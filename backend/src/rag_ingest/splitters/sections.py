@@ -13,8 +13,7 @@ SHORT_CHARS = 40
 
 
 class SectionSplitter:
-    def split(self, pages: list[PageText], *, kind: str, title: str) -> list[Chunk]:
-        del kind
+    def split(self, pages: list[PageText], *, title: str) -> list[Chunk]:
         rows: list[tuple[int, str]] = []
         for page in pages:
             if page.ocr_needed:

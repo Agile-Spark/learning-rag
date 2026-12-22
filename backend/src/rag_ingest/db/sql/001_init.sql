@@ -1,3 +1,0 @@
--- 建表由 db/schema.py 使用 psycopg.sql.Identifier 执行。
--- 本文件只说明目标结构，不直接拼接 schema 名。
--- documents / chunks 见 schema.py 中的幂等 DDL。

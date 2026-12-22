@@ -26,14 +26,3 @@ class Chunk:
     chunk_index: int
     text: str
     metadata: dict[str, Any]
-
-
-@dataclass
-class ManifestEntry:
-    kind: str
-    name: str
-    date: str
-    title: str
-    path: str
-    url: str
-    folder: str

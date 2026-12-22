@@ -6,8 +6,15 @@ from pathlib import Path
 import pytest
 
 from rag_ingest.cleaners.text import TextCleaner
+from rag_ingest.llama.reader import PdfReader
+from rag_ingest.llama.transforms import LegalNodeParser, PageCleaner
 from rag_ingest.loaders.pdf import PdfLoader
-from rag_ingest.parse import parse_pdf
+
+
+def _nodes(path: Path, doc_id: str, profile: str = "auto"):
+    """Reader → 清洗 → NodeParser，不做向量化，不碰数据库。"""
+    pages = PdfReader().load_data(path, extra_info={"doc_id": doc_id})
+    return LegalNodeParser(profile=profile, company_id="T01")(PageCleaner()(pages))
 
 
 def _data_root() -> Path | None:
@@ -55,14 +62,52 @@ def test_ocr_page_marked_and_skipped() -> None:
     ocr_pages = [page for page in parsed.pages if page.ocr_needed]
     assert len(ocr_pages) == 1
     assert ocr_pages[0].page == 20
-    chunks, ocr_needed, _digest = parse_pdf(
-        path,
-        kind="内控与评价报告",
-        title="2025年内部控制自我评价报告",
-        version_date="2026-04-30",
-        doc_key="2025年内部控制自我评价报告",
-    )
-    assert ocr_needed
-    assert all(chunk.metadata["page"] != 20 for chunk in chunks)
+    nodes = _nodes(path, "d1")
+    assert nodes
+    assert all(node.metadata["ocr_needed"] for node in nodes)
+    assert all(node.metadata["page"] != 20 for node in nodes)
     cleaned = TextCleaner().clean(parsed.pages)
     assert any(page.ocr_needed and page.page == 20 for page in cleaned)
+
+
+def test_parse_generated_pdfs(tmp_path: Path) -> None:
+    from llama_index.core.schema import MetadataMode, NodeRelationship
+    from tests.support.pdfs import ARTICLE_PAGES, GENERIC_PAGES, make_pdf
+
+    article = _nodes(make_pdf(tmp_path / "a.pdf", ARTICLE_PAGES), "a")
+    assert {n.metadata["splitter"] for n in article} == {"articles"}
+    assert {n.metadata["article_no"] for n in article} >= {"第一条", "第二条"}
+    assert [n.node_id for n in article] == [f"a:{i}" for i in range(len(article))]
+    assert [n.metadata["chunk_index"] for n in article] == list(range(len(article)))
+    for node in article:
+        assert node.metadata["company_id"] == "T01"
+        assert node.ref_doc_id == "a"
+        assert node.relationships[NodeRelationship.SOURCE].node_id == "a"
+        # 向量化与 LLM 看到的都只是正文，不带任何元数据
+        assert node.get_content(MetadataMode.EMBED) == node.text
+        assert node.get_content(MetadataMode.LLM) == node.text
+
+    generic = _nodes(make_pdf(tmp_path / "g.pdf", GENERIC_PAGES), "g")
+    assert {n.metadata["splitter"] for n in generic} == {"generic"}
+    assert generic
+
+
+def test_node_parser_groups_pages_by_document(tmp_path: Path) -> None:
+    from tests.support.pdfs import ARTICLE_PAGES, GENERIC_PAGES, make_pdf
+
+    pages = PdfReader().load_data(
+        make_pdf(tmp_path / "a.pdf", ARTICLE_PAGES), extra_info={"doc_id": "a"}
+    ) + PdfReader().load_data(
+        make_pdf(tmp_path / "g.pdf", GENERIC_PAGES), extra_info={"doc_id": "g"}
+    )
+    nodes = LegalNodeParser()(PageCleaner()(pages))
+    assert {n.ref_doc_id for n in nodes} == {"a", "g"}
+    assert {n.metadata["splitter"] for n in nodes if n.ref_doc_id == "a"} == {"articles"}
+    assert {n.metadata["splitter"] for n in nodes if n.ref_doc_id == "g"} == {"generic"}
+
+
+def test_reader_requires_doc_id(tmp_path: Path) -> None:
+    from tests.support.pdfs import ARTICLE_PAGES, make_pdf
+
+    with pytest.raises(ValueError, match="doc_id"):
+        PdfReader().load_data(make_pdf(tmp_path / "a.pdf", ARTICLE_PAGES))

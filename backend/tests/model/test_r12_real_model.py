@@ -12,7 +12,6 @@ import pytest
 from tests.support.r12_queries import R12_CASES, TOP_K
 
 from rag_ingest.config import EMBEDDING_DIM
-from rag_ingest.pipeline import ingest
 
 pytestmark = pytest.mark.model
 
@@ -24,10 +23,24 @@ SAMPLE_TEXTS = [
     "出差人员应当在职务级别对应的住宿费标准限额内选择宾馆住宿。",
 ]
 EXPECTED_DOCUMENTS = 64
-M1_CHUNKS = 2440  # M1 在 ingest_fake_1024 的块数，切分未改动，应一致
+M1_CHUNKS = 2440  # M1 旧流程的块数，仅供对照记录
 TOKEN_LIMIT = 8192
 # 「明显小于 8192」在测试里的量化：最大 token 数不超过上限的一半。
 TOKEN_CEILING = TOKEN_LIMIT // 2
+
+
+def _service(embedder, real_store, real_vector_store, tokenizer: str):
+    from contextlib import contextmanager
+
+    from rag_ingest.llama.embedding import LlamaEmbedding
+    from rag_ingest.llama.search import SearchService
+
+    @contextmanager
+    def docs():
+        yield real_store
+
+    embed_model = LlamaEmbedding(embedder)
+    return SearchService(real_vector_store, docs, lambda: embed_model, tokenizer)
 
 
 def _norm(vector: list[float]) -> float:
@@ -69,7 +82,7 @@ def test_mps_and_cpu_output_same_dimension(settings, record) -> None:
 
 def test_chunk_token_counts_well_below_limit(embedder, real_store, record) -> None:
     with real_store.conn.cursor() as cur:
-        cur.execute(f"SELECT text FROM {real_store.schema}.chunks")
+        cur.execute(f"SELECT text FROM {real_store.schema}.data_chunks")
         texts = [row[0] for row in cur.fetchall()]
     counts = sorted(embedder.token_counts(texts))
     quantiles = statistics.quantiles(counts, n=100, method="inclusive")
@@ -86,46 +99,52 @@ def test_chunk_token_counts_well_below_limit(embedder, real_store, record) -> No
         "ceiling_used_by_test": TOKEN_CEILING,
     }
     record("token_counts", stats)
-    assert len(counts) == real_store.chunk_count()
+    assert len(counts) == real_store.chunk_total()
     assert counts[-1] < TOKEN_CEILING
 
 
-def test_store_counts_match_run_report(settings, embedder, real_store, tmp_path, record) -> None:
-    """重跑 ingest 应全部 skipped；报告里的文档数、块数须与 SQL 直接计数一致。"""
-    report = ingest(settings, real_store, embedder=embedder)
+def test_store_counts_are_consistent(real_store, record) -> None:
+    """文档数、状态与块数须自洽；块数与旧流程 M1 的差异只记录不断言（切分策略已改为 auto）。"""
     with real_store.conn.cursor() as cur:
         cur.execute(f"SELECT COUNT(*) FROM {real_store.schema}.documents")
         documents = cur.fetchone()[0]
-        cur.execute(f"SELECT COUNT(*) FROM {real_store.schema}.chunks")
+        cur.execute(f"SELECT COUNT(*) FROM {real_store.schema}.data_chunks")
         chunks = cur.fetchone()[0]
+        cur.execute(
+            f"SELECT COUNT(*) FROM {real_store.schema}.documents d "
+            f"WHERE d.status = 'ok' AND EXISTS "
+            f"(SELECT 1 FROM {real_store.schema}.data_chunks c "
+            f"WHERE c.metadata_->>'doc_id' = d.doc_id)"
+        )
+        ok_with_chunks = cur.fetchone()[0]
+    counts = real_store.status_counts()
     record(
         "counts",
         {
-            "report_documents": report["documents"],
-            "report_chunks": report["chunks"],
             "sql_documents": documents,
             "sql_chunks": chunks,
-            "skipped": report["skipped"]["count"],
+            "status_counts": counts,
+            "ok_with_chunks": ok_with_chunks,
             "m1_chunks": M1_CHUNKS,
         },
     )
-    assert report["failed"]["count"] == 0
-    assert report["skipped"]["count"] == EXPECTED_DOCUMENTS
-    assert report["success"]["count"] == 0
-    assert report["documents"] == documents == EXPECTED_DOCUMENTS
-    assert report["chunks"] == chunks == M1_CHUNKS
+    assert counts["failed"] == 0
+    assert documents == counts["ok"] == ok_with_chunks == EXPECTED_DOCUMENTS
+    assert chunks == real_store.chunk_total()
 
 
-def test_r12_recall_records_hit_rate(embedder, real_store, record) -> None:
+def test_r12_recall_records_hit_rate(embedder, real_store, real_vector_store, record) -> None:
     """判定：期望（制度，条号）出现在 top 5 内即命中。只记录，不对命中率设阈值。"""
+
+    service = _service(embedder, real_store, real_vector_store, "bigram")
     rows = []
     for case in R12_CASES:
-        hits = real_store.search(embedder.embed([case.query])[0], TOP_K)
+        hits = service.search(case.query, TOP_K, "vector")
         top = [
             {
                 "rank": rank,
                 "score": round(float(hit["score"]), 4),
-                "doc_key": hit["metadata"].get("doc_key"),
+                "doc_key": hit["title"],
                 "article_no": hit["metadata"].get("article_no"),
             }
             for rank, hit in enumerate(hits, start=1)
@@ -173,3 +192,45 @@ def test_r12_recall_records_hit_rate(embedder, real_store, record) -> None:
             )
             for item in row["top5"]:
                 print("   ", item)
+
+
+def test_r12_recall_by_search_mode(embedder, real_store, real_vector_store, record) -> None:
+    """同一组 R12 查询，对比 vector / bm25 / hybrid（两种分词器）的 top 5 命中率。
+
+    只记录，不设阈值。
+    """
+    configs = [
+        ("vector", "jieba"),
+        ("bm25", "jieba"),
+        ("bm25", "bigram"),
+        ("hybrid", "jieba"),
+        ("hybrid", "bigram"),
+    ]
+    summary = []
+    for mode, tokenizer in configs:
+        service = _service(embedder, real_store, real_vector_store, tokenizer)
+        rows = []
+        for case in R12_CASES:
+            hits = service.search(case.query, TOP_K, mode)
+            rank = next(
+                (
+                    r
+                    for r, hit in enumerate(hits, start=1)
+                    if hit["title"] == case.doc_key
+                    and hit["metadata"].get("article_no") == case.article_no
+                ),
+                None,
+            )
+            rows.append({"query": case.query, "hit_rank": rank})
+        hit_count = sum(1 for row in rows if row["hit_rank"] is not None)
+        summary.append(
+            {
+                "mode": mode,
+                "tokenizer": tokenizer if mode != "vector" else None,
+                "hits": hit_count,
+                "total": len(rows),
+                "rows": rows,
+            }
+        )
+        print(f"{mode:6s} {tokenizer if mode != 'vector' else '-':7s} {hit_count}/{len(rows)}")
+    record("recall_by_mode", {"top_k": TOP_K, "configs": summary})

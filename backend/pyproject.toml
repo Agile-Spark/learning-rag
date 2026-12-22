@@ -1,16 +1,20 @@
 [project]
 name = "rag-ingest"
 version = "0.1.0"
-description = "兴化制度 PDF 解析、切分并写入 PostgreSQL + pgvector"
+description = "知识库管理后台后端：PDF 解析、切分、向量化并写入 PostgreSQL + pgvector"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
+    "python-multipart>=0.0.9",
     "uvicorn>=0.32",
     "psycopg[binary]>=3.2",
     "pgvector>=0.3",
     "pydantic-settings>=2.6",
     "pymupdf>=1.24",
     "pdfplumber>=0.11",
+    "jieba>=0.42.1",
+    "llama-index-core>=0.14,<0.15",
+    "llama-index-vector-stores-postgres>=0.10",
 ]
 
 [project.optional-dependencies]
@@ -22,9 +26,6 @@ dev = [
     "pytest>=8.3",
     "httpx>=0.27",
 ]
-
-[project.scripts]
-rag-ingest = "rag_ingest.cli:main"
 
 [build-system]
 requires = ["hatchling"]

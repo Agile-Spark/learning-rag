@@ -1,0 +1,29 @@
+# oss
+
+RAG 项目的管理后台前端：React 19 + TypeScript + Vite + Tailwind CSS v4 + HeroUI v3 + React Router 7。包管理器：**npm**。
+
+```bash
+cd oss
+npm install
+npm run dev        # http://localhost:5173 ，/api/* 代理到 http://localhost:8000
+npm run lint
+npm run typecheck
+npm run build      # 产物在 dist/
+```
+
+## 约定
+
+- 图标统一使用 [`@gravity-ui/icons`](https://github.com/gravity-ui/icons)，按需具名导入（如 `import { Copy } from "@gravity-ui/icons"`），不要再手写内联 SVG。
+
+## 结构
+
+- `src/layouts/AdminLayout.tsx`：侧边栏 + 内容区布局
+- `src/routes.tsx`：菜单与路由共用的配置，新增页面在此加一项
+- `src/lib/api.ts`：对后端的唯一出口（带 admin token）；`src/lib/auth.tsx`：token 输入门
+- `src/pages/`：概览（只读设置与统计）、文档管理（上传、多选、批量处理、块预览、编辑、删除）、检索调试
+
+## 联调
+
+后端在 `backend/` 下启动：`uv run uvicorn rag_ingest.api:app --port 8000`（需要 `backend/.env`，见其 README）。首次打开页面输入后端的 `RAG_ADMIN_TOKEN`，token 只存在浏览器 localStorage。
+
+「处理」由后端启动一个 worker 逐份处理，同一时刻全局只有一个；已有任务时再触发会提示 409。

@@ -1,0 +1,7 @@
+{
+  "include": ["backend/src", "backend/tests"],
+  "exclude": ["**/node_modules", "**/.venv"],
+  "venvPath": "backend",
+  "venv": ".venv",
+  "extraPaths": ["backend/src", "backend"]
+}

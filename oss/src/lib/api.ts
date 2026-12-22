@@ -1,0 +1,186 @@
+// 管理后台对后端的唯一出口：带 admin token，统一错误。
+const TOKEN_KEY = "rag_admin_token";
+export const AUTH_EVENT = "rag-auth-required";
+
+export type DocStatus = "pending" | "queued" | "processing" | "ok" | "failed";
+
+export interface KbSettings {
+  name: string;
+  description: string;
+  splitter_profile: string;
+  company_id: string;
+  embedding_model: string;
+  embedding_dim: number;
+  max_upload_mb: number;
+  documents: number;
+  chunks: number;
+  status_counts: Record<DocStatus, number>;
+  busy: boolean;
+}
+
+export interface DocumentItem {
+  doc_id: string;
+  title: string;
+  category: string;
+  original_name: string;
+  size: number;
+  status: DocStatus;
+  error: string | null;
+  ocr_needed: boolean;
+  splitter: string | null;
+  created_at: string;
+  updated_at: string;
+  processed_at: string | null;
+  chunk_count: number;
+}
+
+export interface DocumentList {
+  items: DocumentItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  status_counts: Record<DocStatus, number>;
+  busy: boolean;
+}
+
+export interface ChunkItem {
+  chunk_id: string;
+  chunk_index: number;
+  text: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface ChunkList {
+  items: ChunkItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export type SearchMode = "vector" | "bm25" | "hybrid";
+
+export const SEARCH_MODE_LABEL: Record<SearchMode, string> = {
+  vector: "向量检索",
+  bm25: "BM25 关键词",
+  hybrid: "混合（向量 + BM25）",
+};
+
+// score 含义随 mode 变化：vector=余弦相似度；bm25=BM25 分数；hybrid=RRF 分数
+export const SCORE_LABEL: Record<SearchMode, string> = {
+  vector: "相似度",
+  bm25: "BM25",
+  hybrid: "RRF",
+};
+
+export interface SearchHit {
+  rank: number;
+  score: number;
+  vector_rank: number | null;
+  vector_score: number | null;
+  bm25_rank: number | null;
+  bm25_score: number | null;
+  doc_id: string;
+  title: string;
+  category: string;
+  article_no: string;
+  page: number | null;
+  chunk_id: string;
+  text: string;
+  metadata: Record<string, unknown>;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export const getToken = () => localStorage.getItem(TOKEN_KEY) ?? "";
+export const setToken = (token: string) =>
+  localStorage.setItem(TOKEN_KEY, token);
+export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("Authorization", `Bearer ${getToken()}`);
+  if (init.body && !(init.body instanceof FormData))
+    headers.set("Content-Type", "application/json");
+  let resp: Response;
+  try {
+    resp = await fetch(`/api${path}`, { ...init, headers });
+  } catch {
+    throw new ApiError(0, "无法连接后端，请确认已启动 backend 服务。");
+  }
+  if (resp.status === 401) {
+    clearToken();
+    window.dispatchEvent(new Event(AUTH_EVENT));
+    throw new ApiError(401, "token 无效，请重新输入。");
+  }
+  if (!resp.ok) {
+    let detail = `请求失败（${resp.status}）`;
+    try {
+      const body = (await resp.json()) as { detail?: unknown };
+      if (typeof body.detail === "string") detail = body.detail;
+      else if (body.detail) detail = JSON.stringify(body.detail);
+    } catch {
+      /* 响应体不是 JSON */
+    }
+    throw new ApiError(resp.status, detail);
+  }
+  return resp.status === 204 ? (undefined as T) : ((await resp.json()) as T);
+}
+
+export const api = {
+  settings: () => request<KbSettings>("/settings"),
+  documents: (params: { status?: string; page: number; pageSize: number }) => {
+    const q = new URLSearchParams({
+      page: String(params.page),
+      page_size: String(params.pageSize),
+    });
+    if (params.status) q.set("status", params.status);
+    return request<DocumentList>(`/documents?${q}`);
+  },
+  upload: (file: File, category: string) => {
+    const form = new FormData();
+    form.set("file", file);
+    form.set("category", category);
+    return request<DocumentItem>("/documents", { method: "POST", body: form });
+  },
+  patch: (id: string, body: { title?: string; category?: string }) =>
+    request<DocumentItem>(`/documents/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  remove: (id: string) =>
+    request<void>(`/documents/${id}`, { method: "DELETE" }),
+  process: (docIds: string[]) =>
+    request<{ queued: number }>("/documents/process", {
+      method: "POST",
+      body: JSON.stringify({ doc_ids: docIds }),
+    }),
+  chunks: (id: string, page: number) =>
+    request<ChunkList>(`/documents/${id}/chunks?page=${page}&page_size=10`),
+  search: (query: string, topK: number, mode: SearchMode) =>
+    request<{ mode: SearchMode; results: SearchHit[] }>("/search", {
+      method: "POST",
+      body: JSON.stringify({ query, top_k: topK, mode }),
+    }),
+};
+
+export const STATUS_LABEL: Record<DocStatus, string> = {
+  pending: "待处理",
+  queued: "排队中",
+  processing: "处理中",
+  ok: "已完成",
+  failed: "失败",
+};
+
+export const formatSize = (bytes: number) =>
+  bytes >= 1024 * 1024
+    ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+
+export const formatTime = (iso: string | null) =>
+  iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false }) : "-";
