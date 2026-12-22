@@ -1,23 +1,38 @@
+# --- Python / backend ---
 .venv/
+backend/.venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# --- frontend (npm) ---
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+npm-debug.log*
+
+# --- editor / OS / agent state ---
 .cursor/hooks/state/
 .DS_Store
+
+# --- secrets / local env (keep env.example only) ---
 .env
-*.log
-.ipynb_checkpoints/
-# secrets / local env (keep env.example only)
 **/env
 **/.env
 **/.env.*
 !**/.env.example
 !**/env.example
 
-# local model weights & caches
+# --- local model weights & caches ---
 **/models/
 **/._____temp/
 *.safetensors
@@ -27,11 +42,7 @@ __pycache__/
 *.onnx
 *.gguf
 
-# runtime / OS
+# --- runtime logs ---
+*.log
 debug-paste.log
 .Python
-
-# frontend
-node_modules/
-dist/
-*.tsbuildinfo
