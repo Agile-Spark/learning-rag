@@ -16,7 +16,7 @@ uv sync
 
 ## 环境变量
 
-应用只读环境变量，不读取 `.env`。可参考 `.env.example`，把值 export 到当前 shell。
+应用自动加载 `backend/.env`，可用 `RAG_ENV_FILE` 指定路径，已导出的环境变量优先。可参考 `.env.example` 编写 `backend/.env`（该文件已被 git 忽略，不要提交）。
 
 | 变量 | 要求 |
 |---|---|
@@ -25,8 +25,9 @@ uv sync
 | `RAG_MODEL_CACHE` | 必填，指向主检出 `models/`。路径不存在即报错。M1 不加载权重。 |
 | `RAG_EMBED_BACKEND` | `fake` 或 `local`。M1 使用 `fake`。 |
 | `RAG_SCHEMA` | 与 embedder 绑定。M1 使用 `ingest_fake_1024`。FakeEmbedder 禁止写入 `ingest_bge_m3_1024`。 |
+| `RAG_ENV_FILE` | 可选。指向任意 `.env` 绝对路径，供 worktree 使用主检出里的文件。指向的文件不存在时清晰报错。默认的 `backend/.env` 不存在则静默跳过。 |
 
-本机开发示例（无密码，只在命令行环境变量中设置，不要写入被跟踪文件）：
+本机开发示例（无密码；可写入被忽略的 `backend/.env`，或在命令行 export。已导出的变量不会被 `.env` 覆盖）：
 
 ```bash
 export DATABASE_URL='postgresql:///enterprise-rag?host=/tmp'

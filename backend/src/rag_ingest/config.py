@@ -1,10 +1,12 @@
-"""只读环境变量的运行配置。不加载 .env 文件。"""
+"""运行配置：真实环境变量优先，其次自动加载 .env。"""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 FAKE_SCHEMA = "ingest_fake_1024"
 REAL_SCHEMA = "ingest_bge_m3_1024"
@@ -41,15 +43,62 @@ class Settings:
         return self.materials_root / "manifest.json"
 
 
-def _require_env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise ConfigError(f"缺少环境变量 {name}。该变量无默认值，请在命令行环境中设置。")
-    return value
+class _EnvValues(BaseSettings):
+    """由 pydantic-settings 读取环境变量与可选 .env，环境变量优先。"""
+
+    model_config = SettingsConfigDict(
+        extra="ignore",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+    )
+
+    database_url: str | None = None
+    rag_data_dir: str | None = None
+    rag_model_cache: str | None = None
+    rag_embed_backend: str | None = None
+    rag_schema: str | None = None
 
 
-def _require_existing_dir(name: str) -> Path:
-    raw = _require_env(name)
+def backend_dir() -> Path:
+    """由包位置推导 backend/，不依赖当前工作目录。"""
+    return Path(__file__).resolve().parents[2]
+
+
+def default_env_file() -> Path:
+    return backend_dir() / ".env"
+
+
+def resolve_env_file() -> Path | None:
+    override = os.environ.get("RAG_ENV_FILE", "").strip()
+    if override:
+        path = Path(override)
+        if not path.is_absolute():
+            raise ConfigError(f"RAG_ENV_FILE 必须是绝对路径，收到：{override}")
+        if not path.is_file():
+            raise ConfigError(f"RAG_ENV_FILE 指向的文件不存在：{path}")
+        return path
+    candidate = default_env_file()
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def _load_env_values() -> _EnvValues:
+    env_file = resolve_env_file()
+    if env_file is None:
+        return _EnvValues(_env_file=None)
+    return _EnvValues(_env_file=env_file)
+
+
+def _require_value(name: str, value: str | None) -> str:
+    text = (value or "").strip()
+    if not text:
+        raise ConfigError(f"缺少 {name}。该变量无默认值，请通过环境变量或 .env 提供。")
+    return text
+
+
+def _require_existing_dir(name: str, value: str | None) -> Path:
+    raw = _require_value(name, value)
     path = Path(raw).expanduser()
     if not path.is_dir():
         raise ConfigError(
@@ -60,11 +109,12 @@ def _require_existing_dir(name: str) -> Path:
 
 
 def load_settings() -> Settings:
-    database_url = _require_env("DATABASE_URL")
-    data_dir = _require_existing_dir("RAG_DATA_DIR")
-    model_cache = _require_existing_dir("RAG_MODEL_CACHE")
-    embed_backend = os.environ.get("RAG_EMBED_BACKEND", "fake").strip() or "fake"
-    schema = os.environ.get("RAG_SCHEMA", FAKE_SCHEMA).strip() or FAKE_SCHEMA
+    values = _load_env_values()
+    database_url = _require_value("DATABASE_URL", values.database_url)
+    data_dir = _require_existing_dir("RAG_DATA_DIR", values.rag_data_dir)
+    model_cache = _require_existing_dir("RAG_MODEL_CACHE", values.rag_model_cache)
+    embed_backend = (values.rag_embed_backend or "fake").strip() or "fake"
+    schema = (values.rag_schema or FAKE_SCHEMA).strip() or FAKE_SCHEMA
     if embed_backend not in {"fake", "local"}:
         raise ConfigError("RAG_EMBED_BACKEND 只能是 fake 或 local。")
     if embed_backend == "local":

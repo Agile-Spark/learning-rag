@@ -1,11 +1,17 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
 
 from rag_ingest.config import ConfigError, load_settings
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    missing = tmp_path / "no-default.env"
+    monkeypatch.setattr("rag_ingest.config.default_env_file", lambda: missing)
+    monkeypatch.delenv("RAG_ENV_FILE", raising=False)
 
 
 def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -18,6 +24,26 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("RAG_MODEL_CACHE", str(model_cache))
     monkeypatch.setenv("RAG_EMBED_BACKEND", "fake")
     monkeypatch.setenv("RAG_SCHEMA", "ingest_fake_1024")
+
+
+def _write_fake_env(path: Path, tmp_path: Path, database_url: str) -> None:
+    data_dir = tmp_path / "data-from-file"
+    model_cache = tmp_path / "models-from-file"
+    data_dir.mkdir(exist_ok=True)
+    model_cache.mkdir(exist_ok=True)
+    path.write_text(
+        "\n".join(
+            [
+                f"DATABASE_URL={database_url}",
+                f"RAG_DATA_DIR={data_dir}",
+                f"RAG_MODEL_CACHE={model_cache}",
+                "RAG_EMBED_BACKEND=fake",
+                "RAG_SCHEMA=ingest_fake_1024",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
 
 
 def test_missing_database_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -54,4 +80,52 @@ def test_load_settings_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     assert settings.schema == "ingest_fake_1024"
     assert settings.embed_backend == "fake"
     assert "example.invalid" in settings.database_url
-    assert os.environ["DATABASE_URL"]
+
+
+def test_env_overrides_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env_file = tmp_path / "fake.env"
+    _write_fake_env(env_file, tmp_path, "postgresql://from-file.invalid/db")
+    monkeypatch.setenv("RAG_ENV_FILE", str(env_file))
+    data_dir = tmp_path / "data"
+    model_cache = tmp_path / "models"
+    data_dir.mkdir()
+    model_cache.mkdir()
+    monkeypatch.setenv("DATABASE_URL", "postgresql://from-env.invalid/db")
+    monkeypatch.setenv("RAG_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("RAG_MODEL_CACHE", str(model_cache))
+    settings = load_settings()
+    assert settings.database_url == "postgresql://from-env.invalid/db"
+    assert settings.data_dir == data_dir.resolve()
+
+
+def test_dotenv_used_when_env_absent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env_file = tmp_path / "fake.env"
+    _write_fake_env(env_file, tmp_path, "postgresql://from-file.invalid/db")
+    monkeypatch.setenv("RAG_ENV_FILE", str(env_file))
+    for name in (
+        "DATABASE_URL",
+        "RAG_DATA_DIR",
+        "RAG_MODEL_CACHE",
+        "RAG_EMBED_BACKEND",
+        "RAG_SCHEMA",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = load_settings()
+    assert settings.database_url == "postgresql://from-file.invalid/db"
+    assert settings.data_dir == (tmp_path / "data-from-file").resolve()
+
+
+def test_rag_env_file_missing_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    missing = tmp_path / "absent.env"
+    monkeypatch.setenv("RAG_ENV_FILE", str(missing))
+    with pytest.raises(ConfigError, match="RAG_ENV_FILE"):
+        load_settings()
+
+
+def test_default_env_file_missing_is_silent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    settings = load_settings()
+    assert settings.database_url == "postgresql://example.invalid/db"
