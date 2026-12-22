@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from rag_ingest.api import app
+from api.admin.app import app
 
 
 def test_health_ok_without_db_and_token() -> None:

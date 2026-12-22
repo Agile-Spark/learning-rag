@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from rag_ingest.embedders.local import BgeM3Embedder
-from rag_ingest.protocols import EmbedderUnavailableError
+from rag_agent.infrastructure.embedders.bge_m3 import BgeM3Embedder
+from rag_agent.model_gateway.exceptions import ModelUnavailableError
 
 
 def test_constants() -> None:
@@ -22,7 +22,7 @@ def test_invalid_args() -> None:
 
 def test_missing_weights_gives_clear_error(tmp_path: Path) -> None:
     pytest.importorskip("sentence_transformers")
-    with pytest.raises(EmbedderUnavailableError, match="权重目录不完整"):
+    with pytest.raises(ModelUnavailableError, match="权重目录不完整"):
         BgeM3Embedder(tmp_path / "BAAI" / "bge-m3").check_available()
 
 

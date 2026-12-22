@@ -1,7 +1,7 @@
 import ast
 from pathlib import Path
 
-SRC = Path(__file__).resolve().parents[2] / "src" / "rag_ingest"
+SRC = Path(__file__).resolve().parents[2] / "src" / "rag_agent"
 
 
 def test_runtime_never_creates_vector_extension() -> None:

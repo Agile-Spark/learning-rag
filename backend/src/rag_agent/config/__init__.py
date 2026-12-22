@@ -1,0 +1,41 @@
+"""运行配置。对外只暴露 settings 里的公开名字，其余实现细节留在 settings.py。"""
+
+from rag_agent.config.settings import (
+    DEFAULT_CHAT_MODEL,
+    DEFAULT_EMBED_BATCH_SIZE,
+    DEFAULT_EMBED_DEVICE,
+    DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_EMBEDDING_PROVIDER,
+    DEFAULT_MAX_UPLOAD_MB,
+    DEFAULT_RERANK_MODEL,
+    EMBED_DEVICES,
+    EMBEDDING_DIM,
+    EMBEDDING_PROVIDERS,
+    REAL_MODEL_NAME,
+    REAL_SCHEMA,
+    SPLITTER_PROFILES,
+    ConfigError,
+    Settings,
+    backend_dir,
+    load_settings,
+)
+
+__all__ = [
+    "DEFAULT_CHAT_MODEL",
+    "DEFAULT_EMBEDDING_MODEL",
+    "DEFAULT_EMBEDDING_PROVIDER",
+    "DEFAULT_EMBED_BATCH_SIZE",
+    "DEFAULT_EMBED_DEVICE",
+    "DEFAULT_MAX_UPLOAD_MB",
+    "DEFAULT_RERANK_MODEL",
+    "EMBEDDING_DIM",
+    "EMBEDDING_PROVIDERS",
+    "EMBED_DEVICES",
+    "REAL_MODEL_NAME",
+    "REAL_SCHEMA",
+    "SPLITTER_PROFILES",
+    "ConfigError",
+    "Settings",
+    "backend_dir",
+    "load_settings",
+]

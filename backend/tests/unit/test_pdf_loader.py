@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from rag_ingest.cleaners.text import TextCleaner
-from rag_ingest.llama.reader import PdfReader
-from rag_ingest.llama.transforms import LegalNodeParser, PageCleaner
-from rag_ingest.loaders.pdf import PdfLoader
+from rag_agent.rag.ingestion.cleaner import TextCleaner
+from rag_agent.rag.ingestion.pdf_loader import PdfLoader
+from rag_agent.rag.ingestion.reader import PdfReader
+from rag_agent.rag.ingestion.transforms import LegalNodeParser, PageCleaner
 
 
 def _nodes(path: Path, doc_id: str, profile: str = "auto"):

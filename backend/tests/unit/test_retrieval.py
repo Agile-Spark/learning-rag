@@ -11,15 +11,15 @@ from llama_index.core.retrievers import BaseRetriever
 from llama_index.core.retrievers.fusion_retriever import FUSION_MODES
 from llama_index.core.schema import NodeWithScore, TextNode
 
-from rag_ingest.llama.retrievers import (
+from rag_agent.rag.retrieval.bm25 import Bm25Index
+from rag_agent.rag.retrieval.retrievers import (
     Bm25Corpus,
     RoutedNodeWithScore,
     RrfFusionRetriever,
     ZhBm25Retriever,
 )
-from rag_ingest.llama.search import candidate_count
-from rag_ingest.retrieval.bm25 import Bm25Index
-from rag_ingest.retrieval.tokenizer import get_tokenizer, tokenize_bigram, tokenize_jieba
+from rag_agent.rag.retrieval.search import candidate_count
+from rag_agent.rag.retrieval.tokenizer import get_tokenizer, tokenize_bigram, tokenize_jieba
 
 # ---- 分词 ----
 
@@ -176,7 +176,7 @@ def _patch_loader(monkeypatch: pytest.MonkeyPatch) -> None:
         vector_store.loads += 1
         return list(vector_store.nodes[doc_id])
 
-    monkeypatch.setattr("rag_ingest.llama.retrievers.load_document_nodes", load)
+    monkeypatch.setattr("rag_agent.rag.retrieval.retrievers.load_document_nodes", load)
 
 
 class FakeDocs:

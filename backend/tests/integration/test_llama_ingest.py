@@ -11,8 +11,8 @@ from llama_index.vector_stores.postgres import PGVectorStore
 from tests.support.fake_embedder import FakeEmbedder
 from tests.support.pdfs import ARTICLE_PAGES, make_pdf
 
-from rag_ingest.llama.embedding import LlamaEmbedding
-from rag_ingest.llama.ingest import ingest_pdf
+from rag_agent.rag.adapters.embedding import LlamaEmbedding
+from rag_agent.rag.ingestion.pipeline import ingest_pdf
 
 pytestmark = pytest.mark.integration
 

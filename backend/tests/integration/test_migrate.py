@@ -5,9 +5,9 @@ import uuid
 
 import pytest
 
-from rag_ingest.db.connect import connect
-from rag_ingest.db.migrate import MIGRATIONS, migrate
-from rag_ingest.db.schema import SchemaError, drop_schema, schema_exists, table_exists
+from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.migrate import MIGRATIONS, migrate
+from rag_agent.infrastructure.db.schema import SchemaError, drop_schema, schema_exists, table_exists
 
 pytestmark = pytest.mark.integration
 
@@ -73,7 +73,9 @@ def test_legacy_structure_is_rejected(database_url: str) -> None:
 
 
 def test_missing_vector_extension_is_reported(database_url: str, monkeypatch) -> None:
-    monkeypatch.setattr("rag_ingest.db.migrate.require_vector_extension", _raise_missing)
+    monkeypatch.setattr(
+        "rag_agent.infrastructure.db.migrate.require_vector_extension", _raise_missing
+    )
     conn = connect(database_url)
     try:
         with pytest.raises(SchemaError, match="vector"):

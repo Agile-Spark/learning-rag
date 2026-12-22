@@ -1,8 +1,8 @@
-from rag_ingest.domain import PageText
-from rag_ingest.splitters.articles import ArticleSplitter
-from rag_ingest.splitters.generic import GenericSplitter
-from rag_ingest.splitters.sections import SectionSplitter
-from rag_ingest.splitters.select import resolve_profile
+from rag_agent.models.schemas import PageText
+from rag_agent.rag.ingestion.splitters.articles import ArticleSplitter
+from rag_agent.rag.ingestion.splitters.generic import GenericSplitter
+from rag_agent.rag.ingestion.splitters.sections import SectionSplitter
+from rag_agent.rag.ingestion.splitters.select import resolve_profile
 
 
 def test_article_split_keeps_article_no_and_limit() -> None:

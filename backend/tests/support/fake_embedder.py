@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import math
 
-from rag_ingest.config import EMBEDDING_DIM
+from rag_agent.config import EMBEDDING_DIM
 
 FAKE_MODEL_NAME = "fake"
 

@@ -1,5 +1,5 @@
-from rag_ingest.cleaners.text import TextCleaner
-from rag_ingest.domain import PageText
+from rag_agent.models.schemas import PageText
+from rag_agent.rag.ingestion.cleaner import TextCleaner
 
 
 def test_removes_page_numbers_and_toc() -> None:

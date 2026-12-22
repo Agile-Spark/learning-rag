@@ -1,7 +1,7 @@
 import pytest
 
-from rag_ingest.config import ConfigError
-from rag_ingest.schema_bind import assert_schema_binding, default_schema
+from rag_agent.config import ConfigError
+from rag_agent.infrastructure.schema_bind import assert_schema_binding, default_schema
 
 
 def test_default_schema_derived_from_model_and_dim() -> None:

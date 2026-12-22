@@ -13,19 +13,19 @@ from pathlib import Path
 
 import pytest
 
-from rag_ingest.config import (
+from rag_agent.config import (
     EMBEDDING_DIM,
     REAL_MODEL_NAME,
     ConfigError,
     Settings,
     load_settings,
 )
-from rag_ingest.db.connect import connect
-from rag_ingest.db.schema import schema_exists, vector_extension_installed
-from rag_ingest.embedders.local import BgeM3Embedder
-from rag_ingest.llama.store import build_vector_store, close_vector_store
-from rag_ingest.protocols import EmbedderUnavailableError
-from rag_ingest.store.documents import DocumentStore
+from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.schema import schema_exists, vector_extension_installed
+from rag_agent.infrastructure.embedders.bge_m3 import BgeM3Embedder
+from rag_agent.knowledge.documents import DocumentStore
+from rag_agent.model_gateway.exceptions import ModelUnavailableError
+from rag_agent.rag.adapters.vector_store import build_vector_store, close_vector_store
 
 
 @pytest.fixture(scope="session")
@@ -43,7 +43,7 @@ def embedder(settings: Settings) -> BgeM3Embedder:
     )
     try:
         instance.check_available()
-    except EmbedderUnavailableError as exc:
+    except ModelUnavailableError as exc:
         pytest.skip(str(exc))
     return instance
 

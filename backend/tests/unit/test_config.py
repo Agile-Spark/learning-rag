@@ -4,13 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from rag_ingest.config import ConfigError, load_settings
+from rag_agent.config import ConfigError, load_settings
 
 
 @pytest.fixture(autouse=True)
 def _isolate_default_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     missing = tmp_path / "no-default.env"
-    monkeypatch.setattr("rag_ingest.config.default_env_file", lambda: missing)
+    monkeypatch.setattr("rag_agent.config.settings.default_env_file", lambda: missing)
     monkeypatch.delenv("RAG_ENV_FILE", raising=False)
 
 
@@ -33,6 +33,11 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "RAG_KB_DESCRIPTION",
         "RAG_COMPANY_ID",
         "RAG_MAX_UPLOAD_MB",
+        "RAG_EMBEDDING_PROVIDER",
+        "RAG_MODEL_CONFIG",
+        "RAG_EMBEDDING_MODEL",
+        "RAG_CHAT_MODEL",
+        "RAG_RERANK_MODEL",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -246,4 +251,53 @@ def test_optional_kb_variables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     )
     monkeypatch.setenv("RAG_MAX_UPLOAD_MB", "0")
     with pytest.raises(ConfigError, match="RAG_MAX_UPLOAD_MB"):
+        load_settings()
+
+
+# ---- 模型配置（LiteLLM） ----
+
+
+def test_model_settings_default_to_local_embedding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    settings = load_settings()
+    assert settings.embedding_provider == "local"
+    assert settings.model_config_path is None
+    assert settings.embedding_model == "bge-m3"
+
+
+def test_model_settings_are_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    config = tmp_path / "models.yaml"
+    config.write_text("model_list: []\n", encoding="utf-8")
+    monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "LiteLLM")
+    monkeypatch.setenv("RAG_MODEL_CONFIG", str(config))
+    monkeypatch.setenv("RAG_CHAT_MODEL", "chat-main")
+    settings = load_settings()
+    assert settings.embedding_provider == "litellm"
+    assert settings.model_config_path == config
+    assert settings.chat_model == "chat-main"
+
+
+def test_litellm_provider_requires_model_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "litellm")
+    with pytest.raises(ConfigError, match="RAG_MODEL_CONFIG"):
+        load_settings()
+
+
+def test_invalid_model_settings_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "openai")
+    with pytest.raises(ConfigError, match="RAG_EMBEDDING_PROVIDER"):
+        load_settings()
+    monkeypatch.delenv("RAG_EMBEDDING_PROVIDER")
+    monkeypatch.setenv("RAG_MODEL_CONFIG", "relative/models.yaml")
+    with pytest.raises(ConfigError, match="绝对路径"):
+        load_settings()
+    monkeypatch.setenv("RAG_MODEL_CONFIG", str(tmp_path / "missing.yaml"))
+    with pytest.raises(ConfigError, match="不存在"):
         load_settings()

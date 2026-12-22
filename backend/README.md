@@ -1,6 +1,6 @@
-# rag-ingest 后端
+# rag-agent 后端
 
-知识库管理后台的后端：PDF 上传、解析、切分、向量化并写入 PostgreSQL + pgvector。一个数据库就是一个知识库；所有操作经 HTTP 接口，由 `oss/` 管理后台触发，没有 CLI。运行时 embedder 只有本地 BGE-M3，向量写入 `ingest_bge_m3_1024`。FakeEmbedder 只是测试夹具（`tests/support/`），不在运行时代码里。
+知识库管理后台的后端：PDF 上传、解析、切分、向量化并写入 PostgreSQL + pgvector，并预留 Agent 与 LiteLLM 模型接入。一个数据库就是一个知识库；所有操作经 HTTP 接口，由 `oss/` 管理后台触发，没有 CLI。向量固定是 BGE-M3 / 1024 维，写入 `ingest_bge_m3_1024`（embedding 默认进程内本地模型，也可以经 LiteLLM 调用，见「模型接入」）。FakeEmbedder 只是测试夹具（`tests/support/`），不在运行时代码里。
 
 需求与决策见 `docs/requirements/kb-admin/`。
 
@@ -14,7 +14,51 @@ uv sync
 
 默认 `uv sync` 不安装 torch / sentence-transformers，单元与集成测试用夹具即可跑。运行真实模型（worker、`/search`、`pytest -m model`）需要：`uv sync --extra local`。
 
-虚拟环境在 `backend/.venv`。不要在 `backend/` 内创建名为 `models/` 或 `env` 的目录或文件。
+虚拟环境在 `backend/.venv`。不要在 `backend/` 根下创建名为 `models/` 或 `env` 的目录或文件（`src/rag_agent/models/` 是代码包，已在 `.gitignore` 放行，不受影响）。
+
+## 目录结构
+
+```
+src/
+├── api/                   # 应用层·HTTP：每个子包是一个独立的 FastAPI 应用
+│   └── admin/             # 知识库管理后台（给 oss 用）：uvicorn api.admin.app:app
+│       ├── app.py         # create_app / lifespan / /health，装配路由
+│       ├── deps.py        # 依赖注入：配置、鉴权、数据库、向量库、存储、检索服务
+│       ├── workers.py     # 拉起 worker 子进程
+│       └── routers/       # 按业务领域拆分：knowledge_base / documents / search
+├── worker/                # 应用层·后台进程：每个子包是一个独立入口
+│   └── ingestion/         # 文档入库：python -m worker.ingestion
+└── rag_agent/             # 领域库（api / worker 都只依赖它）
+    ├── agent/                 # nodes / graphs / routers / tools（占位，LangGraph 预留）
+    ├── rag/
+    │   ├── ingestion/         # PDF 读取、清洗、切分、NodeParser、入库流程
+    │   ├── retrieval/         # BM25、分词、检索器、RRF 融合、SearchService
+    │   ├── generation/        # 占位
+    │   └── adapters/          # 接入 LlamaIndex：embedding、PGVectorStore 工厂
+    ├── model_gateway/         # 模型接入（LiteLLM SDK）：client / chat / embedding / reranker / registry / routing / exceptions
+    ├── models/                # 领域模型：schemas.py（页、块、Chat / Rerank 响应）、capabilities.py（能力与逻辑模型）
+    ├── knowledge/             # documents 表、状态机、入库任务与 worker 逻辑
+    ├── document/              # 上传校验、文档 id
+    ├── infrastructure/        # db（连接、迁移）、文件存储、schema 绑定、本地 BGE-M3
+    ├── evaluation/            # 占位
+    ├── observability/         # 日志初始化
+    └── config/                # 配置加载
+```
+
+依赖方向：`api / worker → rag_agent`；`rag_agent` 内部为 `knowledge → rag → model_gateway / infrastructure → models / config`。`models/` 在 `.gitignore` 里被放行（仓库根的 `/models/` 才是权重目录）。
+
+## 模型接入（LiteLLM）
+
+`model_gateway` 把 Chat、Embedding、Reranker 统一成一个入口 `ModelGateway(settings)`，底层是进程内的 [LiteLLM](https://docs.litellm.ai/) SDK：逻辑模型名 → 一个或多个部署，由 `litellm.Router` 做负载均衡、重试、降级和超时。不需要单独部署网关服务。
+
+- **模型配置文件**：`RAG_MODEL_CONFIG` 指向一个 YAML，写法沿用 LiteLLM proxy 的 `config.yaml`（`model_list` + 可选 `router_settings`），示例见 `model_config.example.yaml`。同名的多个条目是同一个逻辑模型的多个部署；`model_info.mode` 决定能力（`chat` 默认、`embedding`、`rerank`）；`router_settings` 原样传给 `litellm.Router`。
+- **密钥**：配置里用 `os.environ/NAME` 引用，值放在 `backend/.env`。启动时只把配置里引用到、且进程环境里还没有的变量从 `.env` 导出，不覆盖已有环境变量，也不会导出 `.env` 里无关的内容。
+- **逻辑模型名**：`RAG_EMBEDDING_MODEL`（默认 `bge-m3`）、`RAG_CHAT_MODEL`（默认 `chat-default`）、`RAG_RERANK_MODEL`（默认 `rerank-default`），要和配置里的 `model_name` 一致。
+- **embedding 来源**：`RAG_EMBEDDING_PROVIDER=local`（默认）在进程内跑本地 BGE-M3，配置文件里不要再定义同名的 embedding 模型；`litellm` 经 Router 调用，必须配置 `RAG_MODEL_CONFIG`。Chat 与 Reranker 只能走 LiteLLM。
+- **向量库绑定 BGE-M3 / 1024 维**：LiteLLM 的 embedding 逻辑模型必须是输出 1024 维的 BGE-M3，维度不符直接报 `ModelResponseError`，不会写入；同维度的其他模型无法被发现，需要自己保证。
+- **统一异常**：`ModelUnavailableError`（连不上、超时、429/5xx、缺本地依赖、没配 `RAG_MODEL_CONFIG`）、`ModelRequestError`（鉴权失败、模型不存在、参数错误等 4xx）、`ModelResponseError`（响应结构或维度不对）、`ModelNotRegisteredError`。`/search` 把第一个映射为 503，其余模型错误映射为 502；非 litellm 的异常（程序错误）原样抛出，不被吞掉。
+- **Reranker**：Router 只有异步 `arerank`，所以 `Reranker` 同时提供 `arerank`（异步）和 `rerank`（同步，内部 `asyncio.run`，不能在已运行的事件循环里调用）。
+- **测试情况**：chat 通过真实的 `litellm.Router` + `mock_response` 离线测过；embedding / rerank 用假 Router 测响应解析；异常翻译用真实的 litellm 异常对象。**没有连过真实的供应商**，配好真实模型后需要自己跑一次。
 
 ## 环境变量
 
@@ -28,6 +72,9 @@ uv sync
 | `RAG_KB_NAME` | 必填，知识库名称，供后台展示。 |
 | `RAG_SPLITTER_PROFILE` | 必填，`auto`、`articles`、`sections` 或 `generic`。`auto` 按文档内容择一：至少 3 行「第X条」用 articles，至少 3 行「一、」用 sections，否则 generic。 |
 | `RAG_ADMIN_TOKEN` | 必填，管理后台共享 token。除 `/health` 外所有接口需请求头 `Authorization: Bearer <token>`。 |
+| `RAG_EMBEDDING_PROVIDER` | 可选，`local`（默认，进程内 BGE-M3）或 `litellm`（经 Router，必须同时配置 `RAG_MODEL_CONFIG`）。 |
+| `RAG_MODEL_CONFIG` | 可选，LiteLLM 模型配置 YAML 的绝对路径（见 `model_config.example.yaml`）。使用 Chat / Reranker 或 `litellm` embedding 时必填。 |
+| `RAG_EMBEDDING_MODEL` / `RAG_CHAT_MODEL` / `RAG_RERANK_MODEL` | 可选，逻辑模型名，默认 `bge-m3` / `chat-default` / `rerank-default`，需与配置里的 `model_name` 一致。 |
 | `RAG_KB_DESCRIPTION` | 可选，知识库描述。 |
 | `RAG_COMPANY_ID` | 可选，写入块元数据 `company_id`。 |
 | `RAG_MAX_UPLOAD_MB` | 可选，单个上传文件上限，默认 `50`。 |
@@ -42,7 +89,7 @@ Orca worktree 没有 `data/`、`models/`，必须把 `RAG_DATA_DIR`、`RAG_MODEL
 
 ```bash
 uv sync --extra local
-uv run uvicorn rag_ingest.api:app --port 8000
+uv run uvicorn api.admin.app:app --port 8000
 # curl -s http://127.0.0.1:8000/health
 ```
 
@@ -69,7 +116,7 @@ uv run uvicorn rag_ingest.api:app --port 8000
 
 ## worker
 
-全局同一时刻只有一个 worker，进程为 `python -m rag_ingest.worker`，由 API 在触发处理后按需启动。它加载一次模型，循环处理所有 `queued` 文档，某份失败只标记该份并继续，处理完退出。互斥靠 PostgreSQL advisory lock（进程崩溃自动释放）。重新处理已有文档是「删旧写新」：先完成解析与向量化，再 `vector_store.delete(doc_id)` 并写入新块。向量化失败时旧块不受影响；删除与写入之间失败不做补偿，文档标记 `failed`，修复后重新处理即可。
+全局同一时刻只有一个 worker，进程为 `python -m worker.ingestion`，由 API 在触发处理后按需启动。它加载一次模型，循环处理所有 `queued` 文档，某份失败只标记该份并继续，处理完退出。互斥靠 PostgreSQL advisory lock（进程崩溃自动释放）。重新处理已有文档是「删旧写新」：先完成解析与向量化，再 `vector_store.delete(doc_id)` 并写入新块。向量化失败时旧块不受影响；删除与写入之间失败不做补偿，文档标记 `failed`，修复后重新处理即可。
 
 ## 复跑命令
 
@@ -91,7 +138,7 @@ R12 近义召回的查询与期望固定在 `tests/support/r12_queries.py`（先
 
 ## LlamaIndex 架构
 
-入库与检索都按 LlamaIndex 的标准组件组织（代码在 `src/rag_ingest/llama/`）：
+入库与检索都按 LlamaIndex 的标准组件组织（代码在 `src/rag_agent/rag/`）：
 
 | 环节 | 组件 |
 |---|---|

@@ -10,15 +10,15 @@ from fastapi.testclient import TestClient
 from llama_index.vector_stores.postgres import PGVectorStore
 from tests.support.fake_embedder import FakeEmbedder
 
-from rag_ingest.api import create_app
-from rag_ingest.config import Settings
-from rag_ingest.db.connect import connect
-from rag_ingest.db.migrate import migrate
-from rag_ingest.db.schema import drop_schema, vector_extension_installed
-from rag_ingest.jobs import run_worker
-from rag_ingest.llama.store import build_vector_store, close_vector_store
-from rag_ingest.storage import LocalStorage
-from rag_ingest.store.documents import DocumentStore
+from api.admin.app import create_app
+from rag_agent.config import Settings
+from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.migrate import migrate
+from rag_agent.infrastructure.db.schema import drop_schema, vector_extension_installed
+from rag_agent.infrastructure.storage import LocalStorage
+from rag_agent.knowledge.documents import DocumentStore
+from rag_agent.knowledge.jobs import run_worker
+from rag_agent.rag.adapters.vector_store import build_vector_store, close_vector_store
 
 TOKEN = "test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}

@@ -52,5 +52,11 @@ debug-paste.log
 data/
 models/
 
+# 例外：后端代码包 rag_agent.models（领域模型定义）不是权重目录，需要入库
+!backend/src/rag_agent/models/
+
+# 本机模型配置（可能含供应商地址与部署细节）；示例见 backend/model_config.example.yaml
+backend/model_config.yaml
+
 # 设计文档、盘点报告、临时虚拟环境与 HF/ModelScope 缓存，不入库
 .workdir/

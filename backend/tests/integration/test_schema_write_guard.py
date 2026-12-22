@@ -1,14 +1,14 @@
 import pytest
 
-from rag_ingest.config import ConfigError
-from rag_ingest.llama.store import build_vector_store
-from rag_ingest.store.documents import DocumentStore
+from rag_agent.config import ConfigError
+from rag_agent.knowledge.documents import DocumentStore
+from rag_agent.rag.adapters.vector_store import build_vector_store
 
 pytestmark = pytest.mark.integration
 
 
 def test_non_real_model_rejected_for_real_schema(database_url: str) -> None:
-    from rag_ingest.db.connect import connect
+    from rag_agent.infrastructure.db.connect import connect
 
     conn = connect(database_url)
     try:
@@ -19,7 +19,7 @@ def test_non_real_model_rejected_for_real_schema(database_url: str) -> None:
 
 
 def test_removed_fake_schema_not_writable(database_url: str) -> None:
-    from rag_ingest.db.connect import connect
+    from rag_agent.infrastructure.db.connect import connect
 
     conn = connect(database_url)
     try:

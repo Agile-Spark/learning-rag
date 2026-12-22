@@ -1,0 +1,38 @@
+# 模型配置示例：复制为 model_config.yaml（已被 git 忽略），再在 .env 里设置 RAG_MODEL_CONFIG=<绝对路径>。
+# 写法沿用 LiteLLM proxy 的 config.yaml，进程内由 litellm.Router 使用，详见 README「模型接入」。
+# 密钥用 os.environ/NAME 引用，实际的值放进 backend/.env（只会导出这里引用到的变量），不要写进本文件。
+
+model_list:
+  # 逻辑模型 chat-default：业务代码只认这个名字。同名的多个条目是多个部署，Router 在它们之间
+  # 负载均衡，失败时按 router_settings 重试或降级。
+  - model_name: chat-default
+    litellm_params:
+      model: deepseek/deepseek-chat
+      api_key: os.environ/DEEPSEEK_API_KEY
+  - model_name: chat-default
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+  # embedding：RAG_EMBEDDING_PROVIDER=litellm 时使用，必须是输出 1024 维的 BGE-M3。
+  # 下面假设本机有一个 OpenAI 兼容的 BGE-M3 服务（如 vLLM / TEI / Ollama）。
+  # 默认的 RAG_EMBEDDING_PROVIDER=local 在进程内跑 BGE-M3，这一项就不要写（同名会冲突）。
+  # - model_name: bge-m3
+  #   litellm_params:
+  #     model: openai/bge-m3
+  #     api_base: http://localhost:8080/v1
+  #     api_key: not-needed
+  #   model_info: {mode: embedding}
+
+  - model_name: rerank-default
+    litellm_params:
+      model: cohere/rerank-v3.5
+      api_key: os.environ/COHERE_API_KEY
+    model_info: {mode: rerank}
+
+# 可选，原样传给 litellm.Router：重试、超时、降级、路由策略等。
+router_settings:
+  num_retries: 2
+  timeout: 60
+  # fallbacks: [{"chat-default": ["chat-backup"]}]
+  # routing_strategy: simple-shuffle

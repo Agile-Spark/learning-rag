@@ -8,11 +8,11 @@ from tests.integration.conftest import InlineWorker
 from tests.support.fake_embedder import FakeEmbedder
 from tests.support.pdfs import ARTICLE_PAGES, GENERIC_PAGES, make_pdf
 
-from rag_ingest.config import Settings
-from rag_ingest.db.connect import connect
-from rag_ingest.db.migrate import advisory_key
-from rag_ingest.jobs import recover_stale
-from rag_ingest.store.documents import DocumentStore
+from rag_agent.config import Settings
+from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.migrate import advisory_key
+from rag_agent.knowledge.documents import DocumentStore
+from rag_agent.knowledge.jobs import recover_stale
 
 pytestmark = pytest.mark.integration
 
@@ -43,7 +43,7 @@ def _unique_article_pdf(tmp_path: Path, marker: str) -> bytes:
 
 
 def test_auth_required_except_health(kb_settings: Settings, worker: InlineWorker) -> None:
-    from rag_ingest.api import create_app
+    from api.admin.app import create_app
 
     app = create_app(kb_settings, spawn_worker=worker, embedder_factory=lambda _s: FakeEmbedder())
     with TestClient(app) as anonymous:
@@ -254,7 +254,7 @@ def test_stale_queued_documents_are_recovered(
 
 
 def test_worker_start_failure_rolls_back_queue(kb_settings: Settings, tmp_path: Path) -> None:
-    from rag_ingest.api import create_app
+    from api.admin.app import create_app
 
     def boom() -> None:
         raise OSError("no python")
@@ -272,7 +272,7 @@ def test_worker_start_failure_rolls_back_queue(kb_settings: Settings, tmp_path: 
 def test_startup_recovers_stale_and_migrates(
     kb_settings: Settings, worker: InlineWorker, tmp_path: Path
 ) -> None:
-    from rag_ingest.api import create_app
+    from api.admin.app import create_app
 
     worker.enabled = False
     app = create_app(kb_settings, spawn_worker=worker, embedder_factory=lambda _s: FakeEmbedder())

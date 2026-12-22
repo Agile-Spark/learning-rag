@@ -11,7 +11,7 @@ import statistics
 import pytest
 from tests.support.r12_queries import R12_CASES, TOP_K
 
-from rag_ingest.config import EMBEDDING_DIM
+from rag_agent.config import EMBEDDING_DIM
 
 pytestmark = pytest.mark.model
 
@@ -32,8 +32,8 @@ TOKEN_CEILING = TOKEN_LIMIT // 2
 def _service(embedder, real_store, real_vector_store, tokenizer: str):
     from contextlib import contextmanager
 
-    from rag_ingest.llama.embedding import LlamaEmbedding
-    from rag_ingest.llama.search import SearchService
+    from rag_agent.rag.adapters.embedding import LlamaEmbedding
+    from rag_agent.rag.retrieval.search import SearchService
 
     @contextmanager
     def docs():
@@ -66,7 +66,7 @@ def test_mps_and_cpu_output_same_dimension(settings, record) -> None:
     pytest.importorskip("sentence_transformers")
     if not torch.backends.mps.is_available():
         pytest.skip("本机 MPS 不可用")
-    from rag_ingest.embedders.local import BgeM3Embedder
+    from rag_agent.infrastructure.embedders.bge_m3 import BgeM3Embedder
 
     results: dict[str, list[list[float]]] = {}
     for device in ("mps", "cpu"):

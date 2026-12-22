@@ -3,11 +3,11 @@
 import importlib.util
 from pathlib import Path
 
-SRC = Path(__file__).resolve().parents[2] / "src" / "rag_ingest"
+SRC = Path(__file__).resolve().parents[2] / "src" / "rag_agent"
 
 
 def test_fake_module_not_in_runtime_package() -> None:
-    assert importlib.util.find_spec("rag_ingest.embedders.fake") is None
+    assert importlib.util.find_spec("rag_agent.infrastructure.embedders.fake") is None
     assert not (SRC / "embedders" / "fake.py").exists()
 
 
@@ -19,4 +19,4 @@ def test_runtime_source_does_not_mention_fake_embedder() -> None:
 
 
 def test_cli_removed() -> None:
-    assert importlib.util.find_spec("rag_ingest.cli") is None
+    assert importlib.util.find_spec("rag_agent.cli") is None
