@@ -4,27 +4,30 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 
-from rag_ingest.config import ConfigError, load_settings
+from rag_ingest.config import (
+    EMBEDDING_DIM,
+    LEGACY_FAKE_SCHEMA,
+    REAL_MODEL_NAME,
+    ConfigError,
+    Settings,
+    load_settings,
+)
 from rag_ingest.db.connect import connect
 from rag_ingest.db.schema import SchemaError, drop_schema, init_schema, schema_exists
+from rag_ingest.embedders.local import BgeM3Embedder
 from rag_ingest.identity import current_doc_key, internal_control_doc_key
 from rag_ingest.parse import parse_pdf
 from rag_ingest.pipeline import PipelineError, ingest
-from rag_ingest.schema_bind import assert_schema_binding
-from rag_ingest.store.pgvector import PgVectorStore
+from rag_ingest.protocols import EmbedderUnavailableError
+from rag_ingest.store.pgvector import PgVectorStore, StoreError
 
 
 def _store_from_settings():
     settings = load_settings()
-    assert_schema_binding(
-        settings.schema,
-        "fake",
-        1024,
-        settings.embed_backend,
-    )
     conn = connect(settings.database_url)
     return (
         settings,
@@ -32,11 +35,20 @@ def _store_from_settings():
         PgVectorStore(
             conn,
             settings.schema,
-            model_name="fake",
-            dim=1024,
-            backend=settings.embed_backend,
+            model_name=REAL_MODEL_NAME,
+            dim=EMBEDDING_DIM,
         ),
     )
+
+
+def _build_embedder(settings: Settings) -> BgeM3Embedder:
+    embedder = BgeM3Embedder(
+        settings.model_path,
+        device=settings.embed_device,
+        batch_size=settings.embed_batch_size,
+    )
+    embedder.check_available()
+    return embedder
 
 
 def cmd_init_db() -> int:
@@ -69,12 +81,45 @@ def cmd_status() -> int:
 def cmd_ingest(root: str | None) -> int:
     settings, conn, store = _store_from_settings()
     try:
+        embedder = _build_embedder(settings)
         init_schema(conn, settings.schema)
-        report = ingest(settings, store, root=root)
+        report = ingest(settings, store, root=root, embedder=embedder)
     finally:
         conn.close()
     print(json.dumps(report, ensure_ascii=False))
     return 0 if report["failed"]["count"] == 0 else 1
+
+
+def cmd_search(query: str, top_k: int) -> int:
+    """调试检索：只返回 top_k 块与分数，不做问答。"""
+    settings, conn, store = _store_from_settings()
+    try:
+        if not schema_exists(conn, settings.schema):
+            raise SchemaError(f"schema 不存在：{settings.schema}。请先运行 rag-ingest ingest。")
+        embedder = _build_embedder(settings)
+        hits = store.search(embedder.embed([query])[0], top_k)
+    finally:
+        conn.close()
+    payload = {
+        "query": query,
+        "schema": settings.schema,
+        "top_k": top_k,
+        "results": [
+            {
+                "rank": rank,
+                "score": round(float(hit["score"]), 4),
+                "doc_id": hit["doc_id"],
+                "title": hit["title"],
+                "article_no": hit["metadata"].get("article_no", ""),
+                "page": hit["metadata"].get("page"),
+                "chunk_id": hit["chunk_id"],
+                "text": hit["text"],
+            }
+            for rank, hit in enumerate(hits, start=1)
+        ],
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_parse(path_str: str) -> int:
@@ -115,9 +160,9 @@ def cmd_parse(path_str: str) -> int:
 
 def cmd_drop_schema(name: str) -> int:
     settings = load_settings()
-    if name != "ingest_fake_1024":
+    if name != LEGACY_FAKE_SCHEMA:
         raise ConfigError(
-            "drop-schema 目前只允许删除 ingest_fake_1024，且须在 M2 验收并报告之后执行。"
+            f"drop-schema 目前只允许删除 {LEGACY_FAKE_SCHEMA}，且须在 M2 验收并报告主人之后执行。"
         )
     print(
         json.dumps(
@@ -144,12 +189,16 @@ def build_parser() -> argparse.ArgumentParser:
     drop.add_argument("--name", required=True)
     parse = sub.add_parser("parse")
     parse.add_argument("--path", required=True)
+    search = sub.add_parser("search", help="调试检索：返回 top_k 块与分数，不做问答")
+    search.add_argument("query")
+    search.add_argument("--top-k", type=int, default=5)
     ingest_parser = sub.add_parser("ingest")
     ingest_parser.add_argument("--root", default=None)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(message)s")
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -161,11 +210,13 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_drop_schema(args.name)
         if args.command == "parse":
             return cmd_parse(args.path)
+        if args.command == "search":
+            return cmd_search(args.query, args.top_k)
         if args.command == "ingest":
             return cmd_ingest(args.root)
         parser.error(f"未知命令：{args.command}")
         return 2
-    except (ConfigError, SchemaError, PipelineError) as exc:
+    except (ConfigError, SchemaError, PipelineError, EmbedderUnavailableError, StoreError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

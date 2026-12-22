@@ -49,6 +49,6 @@ def temp_schema(database_url: str) -> Iterator[str]:
 def store(database_url: str, temp_schema: str) -> Iterator[PgVectorStore]:
     conn = connect(database_url)
     try:
-        yield PgVectorStore(conn, temp_schema, model_name="fake", dim=1024, backend="fake")
+        yield PgVectorStore(conn, temp_schema, model_name="fake", dim=1024)
     finally:
         conn.close()

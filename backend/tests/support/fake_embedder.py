@@ -1,11 +1,16 @@
-"""确定性 FakeEmbedder，仅用于测试和 dry-run。"""
+"""确定性 FakeEmbedder，仅作测试夹具，不属于运行时代码。
+
+按文本哈希生成 1024 维、L2 归一化的向量。测试中只能写入 ingest_test_* 临时 schema。
+"""
 
 from __future__ import annotations
 
 import hashlib
 import math
 
-from rag_ingest.config import EMBEDDING_DIM, FAKE_MODEL_NAME
+from rag_ingest.config import EMBEDDING_DIM
+
+FAKE_MODEL_NAME = "fake"
 
 
 class FakeEmbedder:

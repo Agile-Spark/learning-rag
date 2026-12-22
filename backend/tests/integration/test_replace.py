@@ -21,15 +21,15 @@ def _rewrite_pdf(path: Path) -> None:
     tmp.replace(path)
 
 
-def test_content_change_replaces_chunks(store, tmp_path: Path) -> None:
+def test_content_change_replaces_chunks(store, fake_embedder, tmp_path: Path) -> None:
     settings = load_settings()
     root, entries = copy_sample_tree(tmp_path, [("现行制度", "舆情管理办法.pdf")])
-    ingest(settings, store, root=str(root), entries=entries)
+    ingest(settings, store, root=str(root), entries=entries, embedder=fake_embedder)
     doc_id = f"002109:现行制度:舆情管理办法:{entries[0].date}"
     old_ids = store.list_chunk_ids(doc_id)
     old_hash = store.get_document(doc_id)["content_sha256"]
     _rewrite_pdf(root / "现行制度" / "舆情管理办法.pdf")
-    report = ingest(settings, store, root=str(root), entries=entries)
+    report = ingest(settings, store, root=str(root), entries=entries, embedder=fake_embedder)
     new_ids = store.list_chunk_ids(doc_id)
     new_hash = store.get_document(doc_id)["content_sha256"]
     assert report["success"]["count"] == 1
@@ -41,10 +41,10 @@ def test_content_change_replaces_chunks(store, tmp_path: Path) -> None:
     assert old_ids
 
 
-def test_replace_failure_rolls_back(store, tmp_path: Path) -> None:
+def test_replace_failure_rolls_back(store, fake_embedder, tmp_path: Path) -> None:
     settings = load_settings()
     root, entries = copy_sample_tree(tmp_path, [("现行制度", "舆情管理办法.pdf")])
-    ingest(settings, store, root=str(root), entries=entries)
+    ingest(settings, store, root=str(root), entries=entries, embedder=fake_embedder)
     doc_id = f"002109:现行制度:舆情管理办法:{entries[0].date}"
     old_ids = store.list_chunk_ids(doc_id)
     old_hash = store.get_document(doc_id)["content_sha256"]

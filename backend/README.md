@@ -1,6 +1,6 @@
 # rag-ingest 后端
 
-兴化 `xinghua-002109` 制度 PDF 落库管道。M1 使用 FakeEmbedder 写入 `ingest_fake_1024`，不加载 BGE-M3 权重。
+兴化 `xinghua-002109` 制度 PDF 落库管道。运行时 embedder 只有本地 BGE-M3，向量写入 `ingest_bge_m3_1024`。FakeEmbedder 只是测试夹具（`tests/support/`），不在运行时代码里。
 
 ## 安装
 
@@ -10,7 +10,7 @@
 uv sync
 ```
 
-默认 `uv sync` 不安装 torch / sentence-transformers。真实模型属于 M2：`uv sync --extra local`。
+默认 `uv sync` 不安装 torch / sentence-transformers，单元与集成测试用夹具即可跑。运行真实模型（`ingest`、`search`、`pytest -m model`）需要：`uv sync --extra local`。
 
 虚拟环境在 `backend/.venv`。不要在 `backend/` 内创建名为 `models/` 或 `env` 的目录或文件。
 
@@ -22,9 +22,11 @@ uv sync
 |---|---|
 | `DATABASE_URL` | 必填，无默认值。缺失即报错。 |
 | `RAG_DATA_DIR` | 必填，指向主检出 `data/`。路径不存在即报错。 |
-| `RAG_MODEL_CACHE` | 必填，指向主检出 `models/`。路径不存在即报错。M1 不加载权重。 |
-| `RAG_EMBED_BACKEND` | `fake` 或 `local`。M1 使用 `fake`。 |
-| `RAG_SCHEMA` | 与 embedder 绑定。M1 使用 `ingest_fake_1024`。FakeEmbedder 禁止写入 `ingest_bge_m3_1024`。 |
+| `RAG_MODEL_CACHE` | 必填，指向主检出 `models/`。BGE-M3 权重目录为 `$RAG_MODEL_CACHE/BAAI/bge-m3`，只从本地加载，不联网下载。路径不存在即报错。 |
+| `RAG_SCHEMA` | 可选。默认由模型名与维度推导为 `ingest_bge_m3_1024`。写入前校验模型名与维度；`ingest_fake_1024`（M1 遗留）不可写。 |
+| `RAG_EMBED_DEVICE` | 可选，`auto`、`mps` 或 `cpu`，默认 `auto`：优先 MPS，MPS 不可用或失败则回退 CPU 并在 stderr 日志说明。 |
+| `RAG_EMBED_BATCH_SIZE` | 可选，默认 `8`。实测 8/16/32：MPS 下 2440 块耗时 43.6/42.1/42.3 秒，进程峰值内存占用约 4.1/5.2/6.3 GB（含 MPS 统一内存），耗时几乎不变，故取最省内存的 8。 |
+| `RAG_EMBED_BACKEND` | 已移除。若仍被设置，只在日志里提示并忽略。 |
 | `RAG_ENV_FILE` | 可选。指向任意 `.env` 绝对路径，供 worktree 使用主检出里的文件。指向的文件不存在时清晰报错。默认的 `backend/.env` 不存在则静默跳过。 |
 
 本机开发示例（无密码；可写入被忽略的 `backend/.env`，或在命令行 export。已导出的变量不会被 `.env` 覆盖）：
@@ -33,8 +35,6 @@ uv sync
 export DATABASE_URL='postgresql:///enterprise-rag?host=/tmp'
 export RAG_DATA_DIR='/absolute/path/to/learning-rag/data'
 export RAG_MODEL_CACHE='/absolute/path/to/learning-rag/models'
-export RAG_EMBED_BACKEND=fake
-export RAG_SCHEMA=ingest_fake_1024
 ```
 
 Orca worktree 没有 `data/`、`models/`，必须把上述两个路径指到主检出。
@@ -64,4 +64,4 @@ uv run uvicorn rag_ingest.api:app --port 8000
 # 另开终端：curl -s http://127.0.0.1:8000/health
 ```
 
-集成测试只使用带随机后缀的临时 schema，结束后自动删除，不写入 `ingest_fake_1024`，不触碰 `ingest_bge_m3_1024`。连不上 PostgreSQL 或没有 `vector` 时，集成测试 skip。
+集成测试只使用带随机后缀的 `ingest_test_*` 临时 schema（通过夹具注入 FakeEmbedder），结束后自动删除，不写入 `ingest_fake_1024`，不触碰 `ingest_bge_m3_1024`。连不上 PostgreSQL 或没有 `vector` 时，集成测试 skip。

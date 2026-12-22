@@ -22,8 +22,8 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://example.invalid/db")
     monkeypatch.setenv("RAG_DATA_DIR", str(data_dir))
     monkeypatch.setenv("RAG_MODEL_CACHE", str(model_cache))
-    monkeypatch.setenv("RAG_EMBED_BACKEND", "fake")
-    monkeypatch.setenv("RAG_SCHEMA", "ingest_fake_1024")
+    for name in ("RAG_EMBED_BACKEND", "RAG_SCHEMA", "RAG_EMBED_DEVICE", "RAG_EMBED_BATCH_SIZE"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _write_fake_env(path: Path, tmp_path: Path, database_url: str) -> None:
@@ -37,8 +37,7 @@ def _write_fake_env(path: Path, tmp_path: Path, database_url: str) -> None:
                 f"DATABASE_URL={database_url}",
                 f"RAG_DATA_DIR={data_dir}",
                 f"RAG_MODEL_CACHE={model_cache}",
-                "RAG_EMBED_BACKEND=fake",
-                "RAG_SCHEMA=ingest_fake_1024",
+                "RAG_EMBED_DEVICE=cpu",
                 "",
             ]
         ),
@@ -77,8 +76,10 @@ def test_model_cache_not_found(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
 def test_load_settings_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _set_valid_env(monkeypatch, tmp_path)
     settings = load_settings()
-    assert settings.schema == "ingest_fake_1024"
-    assert settings.embed_backend == "fake"
+    assert settings.schema == "ingest_bge_m3_1024"
+    assert settings.embed_device == "auto"
+    assert settings.embed_batch_size == 8
+    assert settings.model_path == settings.model_cache / "BAAI" / "bge-m3"
     assert "example.invalid" in settings.database_url
 
 
@@ -106,13 +107,14 @@ def test_dotenv_used_when_env_absent(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         "DATABASE_URL",
         "RAG_DATA_DIR",
         "RAG_MODEL_CACHE",
-        "RAG_EMBED_BACKEND",
+        "RAG_EMBED_DEVICE",
         "RAG_SCHEMA",
     ):
         monkeypatch.delenv(name, raising=False)
     settings = load_settings()
     assert settings.database_url == "postgresql://from-file.invalid/db"
     assert settings.data_dir == (tmp_path / "data-from-file").resolve()
+    assert settings.embed_device == "cpu"
 
 
 def test_rag_env_file_missing_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -129,3 +131,48 @@ def test_default_env_file_missing_is_silent(
     _set_valid_env(monkeypatch, tmp_path)
     settings = load_settings()
     assert settings.database_url == "postgresql://example.invalid/db"
+
+
+def test_default_schema_derived_from_model_and_dim(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    assert load_settings().schema == "ingest_bge_m3_1024"
+
+
+def test_fake_schema_rejected_at_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RAG_SCHEMA", "ingest_fake_1024")
+    with pytest.raises(ConfigError, match="遗留"):
+        load_settings()
+
+
+def test_removed_embed_backend_is_ignored_with_warning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RAG_EMBED_BACKEND", "fake")
+    settings = load_settings()
+    assert settings.schema == "ingest_bge_m3_1024"
+    assert not hasattr(settings, "embed_backend")
+    assert "RAG_EMBED_BACKEND" in caplog.text
+
+
+def test_embed_device_values(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    for value in ("auto", "mps", "cpu", "MPS"):
+        monkeypatch.setenv("RAG_EMBED_DEVICE", value)
+        assert load_settings().embed_device == value.lower()
+    monkeypatch.setenv("RAG_EMBED_DEVICE", "cuda")
+    with pytest.raises(ConfigError, match="RAG_EMBED_DEVICE"):
+        load_settings()
+
+
+def test_embed_batch_size_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RAG_EMBED_BATCH_SIZE", "32")
+    assert load_settings().embed_batch_size == 32
+    for bad in ("0", "-1", "abc"):
+        monkeypatch.setenv("RAG_EMBED_BATCH_SIZE", bad)
+        with pytest.raises(ConfigError, match="RAG_EMBED_BATCH_SIZE"):
+            load_settings()

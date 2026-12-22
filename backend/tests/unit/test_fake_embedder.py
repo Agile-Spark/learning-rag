@@ -1,4 +1,4 @@
-from rag_ingest.embedders.fake import FakeEmbedder
+from tests.support.fake_embedder import FakeEmbedder
 
 
 def test_fake_embedder_deterministic_normalized_1024() -> None:
