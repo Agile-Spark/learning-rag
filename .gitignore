@@ -46,3 +46,11 @@ npm-debug.log*
 *.log
 debug-paste.log
 .Python
+
+# --- local materials & model weights ---
+# 本地资料与模型权重，不入库
+data/
+models/
+
+# 设计文档、盘点报告、临时虚拟环境与 HF/ModelScope 缓存，不入库
+.workdir/
