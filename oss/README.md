@@ -20,10 +20,12 @@ npm run build      # 产物在 dist/
 - `src/layouts/AdminLayout.tsx`：侧边栏 + 内容区布局
 - `src/routes.tsx`：菜单与路由共用的配置，新增页面在此加一项
 - `src/lib/api.ts`：对后端的唯一出口（带 admin token）；`src/lib/auth.tsx`：token 输入门
-- `src/pages/`：概览（只读设置与统计）、文档管理（上传、多选、批量处理、块预览、编辑、删除）、检索调试
+- `src/pages/`：概览（只读设置与统计）、文档管理（上传、多选、批量处理、块预览、编辑、删除）、检索调试、智能问答（`/chat`，fetch 解析 SSE：流式答案、引用来源、节点执行过程；会话 id 存 localStorage，刷新后从后端恢复历史）
 
 ## 联调
 
 后端在 `backend/` 下启动：`uv run uvicorn api.admin.app:app --port 8000`（需要 `backend/.env`，见其 README）。首次打开页面输入后端的 `RAG_ADMIN_TOKEN`，token 只存在浏览器 localStorage。
+
+智能问答需要后端配置 chat 模型（`backend/.env` 的 `RAG_MODEL_CONFIG`），否则 `/chat` 返回 503。
 
 「处理」由后端启动一个 worker 逐份处理，同一时刻全局只有一个；已有任务时再触发会提示 409。

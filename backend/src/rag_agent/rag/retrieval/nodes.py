@@ -11,16 +11,11 @@ from llama_index.core.vector_stores.utils import metadata_dict_to_node
 from llama_index.vector_stores.postgres import PGVectorStore
 from sqlalchemy import text
 
-_INIT_PROBE = "__init_probe__"
-
 
 def load_document_nodes(vector_store: PGVectorStore, doc_id: str) -> list[BaseNode]:
     """取某份文档的全部节点（无 embedding），按 chunk_index 排序。"""
-    engine = vector_store.client
-    if engine is None:
-        # PGVectorStore 惰性初始化（建表、建索引）；用一次不会命中任何行的查询触发。
-        vector_store.get_nodes(node_ids=[_INIT_PROBE])
-        engine = vector_store.client
+    engine = vector_store.client  # build_vector_store 已完成初始化
+    assert engine is not None
     quote = engine.dialect.identifier_preparer.quote
     table = f"{quote(vector_store.schema_name)}.{quote('data_' + vector_store.table_name)}"
     statement = text(

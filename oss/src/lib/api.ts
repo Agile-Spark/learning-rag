@@ -89,6 +89,79 @@ export interface SearchHit {
   metadata: Record<string, unknown>;
 }
 
+export interface Citation {
+  index: number;
+  chunk_id: string;
+  doc_id: string;
+  title: string;
+  category: string;
+  article_no: string;
+  page: number | null;
+  score: number;
+  text: string;
+}
+
+export interface TraceStep {
+  node: string;
+  status: "ok" | "degraded";
+  duration_ms: number;
+  summary: Record<string, unknown>;
+  reason?: string;
+}
+
+export interface ChatResponse {
+  answer: string;
+  citations: Citation[];
+  intent: string;
+  rewritten_query: string;
+  evidence_score: number;
+  evidence_sufficient: boolean;
+  validation: {
+    passed: boolean;
+    issues: string[];
+    warnings: string[];
+    fallback: boolean;
+  };
+  retry_count: number;
+  degraded: string[];
+}
+
+export interface ChatHistoryMessage {
+  role: "user" | "assistant";
+  content: string;
+  citations?: Citation[];
+  trace_id?: string;
+}
+
+export interface TraceRecord {
+  trace_id: string;
+  question: string;
+  intent: string | null;
+  status: "ok" | "error";
+  answer: string | null;
+  error: string | null;
+  steps: TraceStep[];
+  latency_ms: number;
+  created_at: string;
+}
+
+// POST /chat 的 SSE 事件，与 backend rag_agent.agent.runtime 保持一致
+export type ChatEvent =
+  | { event: "meta"; data: { request_id: string; session_id: string } }
+  | { event: "node"; data: TraceStep }
+  | { event: "token"; data: { text: string } }
+  | { event: "reset"; data: Record<string, never> }
+  | {
+      event: "done";
+      data: {
+        response: ChatResponse;
+        trace_id: string;
+        session_id: string;
+        latency_ms: number;
+      };
+    }
+  | { event: "error"; data: { code: string; message: string } };
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -102,7 +175,7 @@ export const setToken = (token: string) =>
   localStorage.setItem(TOKEN_KEY, token);
 export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function send(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${getToken()}`);
   if (init.body && !(init.body instanceof FormData))
@@ -129,10 +202,67 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     throw new ApiError(resp.status, detail);
   }
+  return resp;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const resp = await send(path, init);
   return resp.status === 204 ? (undefined as T) : ((await resp.json()) as T);
 }
 
+// 一个 SSE 帧：若干 "field: value" 行，以空行结束
+function parseFrame(frame: string): ChatEvent | null {
+  let event = "message";
+  const data: string[] = [];
+  for (const line of frame.split("\n")) {
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+  }
+  if (!data.length) return null;
+  try {
+    return { event, data: JSON.parse(data.join("\n")) } as ChatEvent;
+  } catch {
+    return null;
+  }
+}
+
+// fetch 而不是 EventSource：后者不能带 Authorization 头，也不能 POST
+async function chatStream(
+  body: { question: string; session_id?: string; category?: string },
+  onEvent: (event: ChatEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const resp = await send("/chat", {
+    method: "POST",
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!resp.body) throw new ApiError(0, "浏览器不支持流式响应。");
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, "\n");
+    let end = buffer.indexOf("\n\n");
+    while (end >= 0) {
+      const parsed = parseFrame(buffer.slice(0, end));
+      if (parsed) onEvent(parsed);
+      buffer = buffer.slice(end + 2);
+      end = buffer.indexOf("\n\n");
+    }
+    if (done) break;
+  }
+}
+
 export const api = {
+  chatStream,
+  chatHistory: (sessionId: string) =>
+    request<{ session_id: string; messages: ChatHistoryMessage[] }>(
+      `/chat/sessions/${sessionId}/messages`,
+    ),
+  chatTrace: (traceId: string) =>
+    request<TraceRecord>(`/chat/traces/${traceId}`),
   settings: () => request<KbSettings>("/settings"),
   documents: (params: { status?: string; page: number; pageSize: number }) => {
     const q = new URLSearchParams({

@@ -371,6 +371,20 @@ class DocumentStore:
         self.conn.rollback()
         return rows
 
+    def doc_ids_in_category(self, category: str) -> list[str]:
+        """某个类别下已入库（ok 且有块）的文档 id，用于检索时按类别过滤。"""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                sql.SQL(
+                    "SELECT doc_id FROM {}.documents "
+                    "WHERE status = 'ok' AND chunk_count > 0 AND category = %s ORDER BY doc_id"
+                ).format(self._schema),
+                (category,),
+            )
+            rows = [row[0] for row in cur.fetchall()]
+        self.conn.rollback()
+        return rows
+
     def corpus_version(self) -> tuple[int, str]:
         """已入库语料的版本：(块数合计, 最近更新时间)。入库、删除、改标题任一发生都会变。"""
         with self.conn.cursor() as cur:

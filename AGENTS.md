@@ -6,7 +6,7 @@ learning-rag：RAG 学习工作区。当前主线是「知识库管理后台」�
 
 - `backend/`：**后端项目根**（uv，Python 3.12，ruff 配置在 `pyproject.toml`）
   - `src/api/admin/`：管理后台 FastAPI 应用（`app.py` 装配、`deps.py` 依赖、`routers/` 按领域拆分）；`src/worker/ingestion/`：入库 worker。两者是应用层，只依赖 `rag_agent`，新增应用/worker 就在 `api/`、`worker/` 下加子包
-  - `src/rag_agent/`：领域库。`rag/`（ingestion 入库、retrieval 检索、adapters 适配 LlamaIndex、generation 占位）、`model_gateway/`（Chat / Embedding / Reranker 统一入口，LiteLLM）、`models/`（领域模型，注意不是权重目录）、`knowledge/`（documents 表与入库任务）、`document/`、`infrastructure/`（db 迁移在 `infrastructure/db/migrate.py`）、`config/`、`observability/`；`agent/`、`evaluation/` 暂为占位；`tests/` 含 unit / integration / model
+  - `src/rag_agent/`：领域库。`rag/`（ingestion 入库、retrieval 检索、adapters 适配 LlamaIndex、generation 上下文/提示词/校验）、`model_gateway/`（Chat / Embedding / Reranker 统一入口，LiteLLM）、`models/`（领域模型，注意不是权重目录）、`knowledge/`（documents 表与入库任务）、`document/`、`infrastructure/`（db 迁移在 `infrastructure/db/migrate.py`）、`config/`、`observability/`；`agent/`（LangGraph 问答 Agent，`tools/` 占位）、`evaluation/` 暂为占位；`tests/` 含 unit / integration / model
 - `oss/`：管理后台前端，Vite + React + TS + Tailwind + HeroUI，npm；`/api` 代理到 `localhost:8000` 并去掉前缀
 - `frontend/`：早期的前端脚手架，与 `oss/` 独立
 
@@ -31,6 +31,10 @@ npm run dev # /api 代理到 localhost:8000
 - 数据库由人创建并装好 `vector` 扩展，程序只检查不创建；库内表结构在启动时自动迁移。运行时 schema 固定 `ingest_bge_m3_1024`，测试只用 `ingest_test_*` 临时 schema。
 - 模型调用统一经 `model_gateway`，底层是进程内的 LiteLLM SDK（`litellm.Router`，配置见 `backend/model_config.example.yaml`，用 `RAG_MODEL_CONFIG` 指定）。embedding 默认进程内 BGE-M3（`RAG_EMBEDDING_PROVIDER=local`），改成 `litellm` 后经 Router 调用，且必须是 BGE-M3 / 1024 维（维度不符直接报错）。Chat / Reranker 只能走 LiteLLM。LiteLLM 部分只离线测过（chat 用 `mock_response`），没连过真实供应商。
 - `rag_agent/models/` 是代码包，`.gitignore` 对它做了放行；权重目录是仓库根的 `/models/`，不要把权重放进 `backend/`。
+- 问答走 `POST /chat`（SSE），图在 `rag_agent/agent/graphs/rag_qa.py`；需要在 `.env` 配 `RAG_MODEL_CONFIG`（chat 模型，`RAG_CHAT_MODEL` 对应 `model_name`），否则 503。会话记忆用 LangGraph Postgres checkpointer，`checkpoints*` 表和 `agent_traces`（迁移 v3）都在业务 schema 里，对话测试数据也会写进去。
+- LangSmith 追踪默认关闭，`.env` 里设 `LANGSMITH_TRACING=true` + `LANGSMITH_API_KEY` 开启（`observability/langsmith.py`，由 `AgentRuntime.create` 调用）；开启后问题与原文会发往 LangSmith。
+- `uv sync` 不带 `--extra local` 会把 torch / transformers / sentence-transformers 从 `backend/.venv` 卸掉，跑真实 BGE-M3 的服务会起不来；改依赖后要用 `uv sync --extra local`。
+- `build_vector_store` 在构造时就初始化 `PGVectorStore`（建表、建索引）：它的惰性初始化不是线程安全的，Agent 的向量路与 BM25 路并行时会撞车，不要改回惰性。
 - 全局只有一个 worker（`python -m worker.ingestion`，由 API 按需拉起）；已有任务时触发返回 409，不排队。
 - 向量与检索走 LlamaIndex（`src/rag_agent/rag/`）：向量表 `{schema}.data_chunks` 由 `PGVectorStore` 自己建，`documents` 表由 `DocumentStore` 管；标题/类别只存 `documents`，检索时回填。迁移 v2 会删旧 `chunks` 表并把文档重置为 `pending`，需重新处理。
 - 换行 LF/CRLF 混用：编辑时保持原文件换行，避免整文件 diff。

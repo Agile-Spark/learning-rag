@@ -37,6 +37,7 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "RAG_MODEL_CONFIG",
         "RAG_EMBEDDING_MODEL",
         "RAG_CHAT_MODEL",
+        "RAG_REWRITE_MODEL",
         "RAG_RERANK_MODEL",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -278,6 +279,15 @@ def test_model_settings_are_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     assert settings.embedding_provider == "litellm"
     assert settings.model_config_path == config
     assert settings.chat_model == "chat-main"
+
+
+def test_rewrite_model_defaults_to_following_the_chat_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    assert load_settings().rewrite_model == ""
+    monkeypatch.setenv("RAG_REWRITE_MODEL", "  rewrite-fast ")
+    assert load_settings().rewrite_model == "rewrite-fast"
 
 
 def test_litellm_provider_requires_model_config(

@@ -1,6 +1,7 @@
 """运行配置。对外只暴露 settings 里的公开名字，其余实现细节留在 settings.py。"""
 
 from rag_agent.config.settings import (
+    DEFAULT_AGENT_EVIDENCE_THRESHOLD,
     DEFAULT_CHAT_MODEL,
     DEFAULT_EMBED_BATCH_SIZE,
     DEFAULT_EMBED_DEVICE,
@@ -28,6 +29,7 @@ __all__ = [
     "DEFAULT_EMBED_DEVICE",
     "DEFAULT_MAX_UPLOAD_MB",
     "DEFAULT_RERANK_MODEL",
+    "DEFAULT_AGENT_EVIDENCE_THRESHOLD",
     "EMBEDDING_DIM",
     "EMBEDDING_PROVIDERS",
     "EMBED_DEVICES",

@@ -25,15 +25,15 @@ src/
 │       ├── app.py         # create_app / lifespan / /health，装配路由
 │       ├── deps.py        # 依赖注入：配置、鉴权、数据库、向量库、存储、检索服务
 │       ├── workers.py     # 拉起 worker 子进程
-│       └── routers/       # 按业务领域拆分：knowledge_base / documents / search
+│       └── routers/       # 按业务领域拆分：knowledge_base / documents / search / chat
 ├── worker/                # 应用层·后台进程：每个子包是一个独立入口
 │   └── ingestion/         # 文档入库：python -m worker.ingestion
 └── rag_agent/             # 领域库（api / worker 都只依赖它）
-    ├── agent/                 # nodes / graphs / routers / tools（占位，LangGraph 预留）
+    ├── agent/                 # LangGraph 问答 Agent：state / deps / tracing / nodes / routers / graphs / runtime（tools 占位）
     ├── rag/
     │   ├── ingestion/         # PDF 读取、清洗、切分、NodeParser、入库流程
     │   ├── retrieval/         # BM25、分词、检索器、RRF 融合、SearchService
-    │   ├── generation/        # 占位
+    │   ├── generation/        # 上下文组装、提示词、答案校验
     │   └── adapters/          # 接入 LlamaIndex：embedding、PGVectorStore 工厂
     ├── model_gateway/         # 模型接入（LiteLLM SDK）：client / chat / embedding / reranker / registry / routing / exceptions
     ├── models/                # 领域模型：schemas.py（页、块、Chat / Rerank 响应）、capabilities.py（能力与逻辑模型）
@@ -41,7 +41,7 @@ src/
     ├── document/              # 上传校验、文档 id
     ├── infrastructure/        # db（连接、迁移）、文件存储、schema 绑定、本地 BGE-M3
     ├── evaluation/            # 占位
-    ├── observability/         # 日志初始化
+    ├── observability/         # 日志初始化、Agent 执行轨迹（traces）
     └── config/                # 配置加载
 ```
 
@@ -74,6 +74,9 @@ src/
 | `RAG_ADMIN_TOKEN` | 必填，管理后台共享 token。除 `/health` 外所有接口需请求头 `Authorization: Bearer <token>`。 |
 | `RAG_EMBEDDING_PROVIDER` | 可选，`local`（默认，进程内 BGE-M3）或 `litellm`（经 Router，必须同时配置 `RAG_MODEL_CONFIG`）。 |
 | `RAG_MODEL_CONFIG` | 可选，LiteLLM 模型配置 YAML 的绝对路径（见 `model_config.example.yaml`）。使用 Chat / Reranker 或 `litellm` embedding 时必填。 |
+| `RAG_AGENT_RERANK` | 可选，`true` 时问答流程在融合后调用 Reranker 重排，默认 `false`；需要 `RAG_MODEL_CONFIG` 里有 rerank 模型，失败时自动降级为不重排。 |
+| `RAG_AGENT_EVIDENCE_THRESHOLD` | 可选，证据充分的阈值（0–1），默认 `0.6`：取 top_k 命中里最高的向量余弦相似度，低于它就不生成、直接答「知识库里没有足够依据」。 |
+| `RAG_REWRITE_MODEL` | 可选，问题改写单独使用的逻辑模型；不设则沿用 `RAG_CHAT_MODEL`。名字要在 `model_config.yaml` 里注册，写错时 `/chat` 返回 503。适合给改写配一个更快、不带思考过程的模型，见下文「改写模型」。 |
 | `RAG_EMBEDDING_MODEL` / `RAG_CHAT_MODEL` / `RAG_RERANK_MODEL` | 可选，逻辑模型名，默认 `bge-m3` / `chat-default` / `rerank-default`，需与配置里的 `model_name` 一致。 |
 | `RAG_KB_DESCRIPTION` | 可选，知识库描述。 |
 | `RAG_COMPANY_ID` | 可选，写入块元数据 `company_id`。 |
@@ -112,7 +115,57 @@ uv run uvicorn api.admin.app:app --port 8000
 | `GET /documents/{id}/chunks` | 块预览，分页。 |
 | `POST /search` | 调试检索：只返回 top_k 块、分数、元数据，不做问答。请求体 `mode`：`vector`（默认）、`bm25`、`hybrid`（向量 + BM25，RRF 融合）。 |
 
+| `POST /chat` | 智能问答，SSE 流式（`text/event-stream`）。请求体 `{"question", "session_id"?, "category"?}`；不传 `session_id` 则新建会话，同一 `session_id` 多轮共享历史。事件：`meta`（request_id、session_id）、`node`（每个节点的状态、耗时、摘要）、`token`（答案增量）、`reset`（重新生成，清掉草稿）、`done`（最终 `response`、`trace_id`、耗时）、`error`（`code`、`message`）。需要 `RAG_MODEL_CONFIG` 里配置 chat 模型，未配置返回 503。 |
+| `GET /chat/sessions/{session_id}/messages` | 会话历史（用户与助手消息，助手消息带引用与 `trace_id`）。 |
+| `GET /chat/traces/{trace_id}` | 一次问答的执行轨迹（各节点耗时与摘要，成功与失败都会落库）。 |
+
 文档状态：`pending`（已上传）→ `queued` → `processing` → `ok` / `failed`。
+
+## 问答 Agent（LangGraph）
+
+`rag_agent/agent/` 用 LangGraph 编排 15 个节点，图定义在 `graphs/rag_qa.py`：
+
+```
+initialize → classify_intent → [chitchat / out_of_scope → generate_answer]
+           → rewrite_query → plan_query → ┬ dense_retrieval  ┬→ fusion → rerank
+                                          └ sparse_retrieval ┘
+           → evaluate_retrieval → assemble_context → generate_answer → validate_answer
+           → quality_gate → format_response → persist_trace
+```
+
+- 节点按状态字段传递数据（`agent/state.py`），向量路与 BM25 路并行；节点实现在 `nodes/`，分支判断在 `routers/`。
+- 会话记忆用 LangGraph 的 Postgres checkpointer，按 `session_id`（thread）保存；`checkpoints*` 表建在业务 schema（`ingest_bge_m3_1024`）里，由 `PostgresSaver.setup()` 创建。执行轨迹存 `agent_traces` 表（迁移 v3）。
+- 证据不足（最高向量相似度低于 `RAG_AGENT_EVIDENCE_THRESHOLD`）：若改写过问题，先回到 `plan_query` 用原问题、更大的召回量重试一次；仍不足则不调用模型，直接拒答。
+- 答案校验：必须有引用、引用编号必须存在于上下文；不通过则带反馈重新生成一次，仍不通过则退化为原文摘录。
+- 降级：意图识别、问题改写、重排、轨迹落库失败不会中断问答，只在轨迹里标 `degraded`；生成失败才返回 `error` 事件并保存失败轨迹。
+- 引用里的 `score` 是 RRF 融合分数（重排只调整顺序，不改写它），不是相似度；证据评估用的是向量余弦相似度。
+
+### 改写模型
+
+改写（`rewrite_query`）只在有对话历史时才调用模型，输出很短，用不着最强的模型。想让它更快，可以在 `model_config.yaml` 里另注册一个逻辑模型，再用 `RAG_REWRITE_MODEL` 指向它。例如对带思考过程的 deepseek，注册一个同一部署、关闭思考的变体：
+
+```yaml
+- model_name: rewrite-fast
+  litellm_params:
+    model: openai/deepseek-v4.1-flash-1017
+    api_base: https://…/v1
+    api_key: os.environ/DEEPSEEK_API_KEY
+    extra_body: {thinking: {type: disabled}}   # 关闭思考，改写约 0.8s
+```
+```
+RAG_REWRITE_MODEL=rewrite-fast
+```
+
+聊天模型、分类、作答不受影响，仍用 `RAG_CHAT_MODEL`。注意 `extra_body` 是 DeepSeek 的参数，不要加到同名里还有 OpenAI 部署的逻辑模型上。
+
+## LangSmith 追踪（可选）
+
+默认关闭。在 `backend/.env` 里设置 `LANGSMITH_TRACING=true` 和 `LANGSMITH_API_KEY` 即可开启（项目名默认 `learning-rag`，用 `LANGSMITH_PROJECT` 改；私有部署用 `LANGSMITH_ENDPOINT`），重启后端生效。已在进程环境里的同名变量优先于 `.env`。
+
+- 每次 `/chat` 是一条 `rag_qa` 运行，15 个节点是它的子运行；聊天与重排调用（走的是 LiteLLM，不是 LangChain）被包成 `llm` / `tool` 子运行，带输入输出、耗时、token 用量。
+- 运行的 metadata 带 `session_id`、`request_id`、`user_id`、`category`：同一会话的多轮会归成 LangSmith 的一个 Thread；`request_id` 与 `agent_traces.request_id` 对得上，可以从本地轨迹找到 LangSmith 里的那次运行。
+- 开启后问题、检索原文、答案都会发往 LangSmith；只想保留结构和耗时就设 `LANGSMITH_HIDE_INPUTS=true`、`LANGSMITH_HIDE_OUTPUTS=true`。
+- 开了追踪却没有 API key 时自动关闭并在日志里告警；上报失败只会打日志，不影响问答。本地 `agent_traces` 照常写，两者互不依赖。
 
 ## worker
 

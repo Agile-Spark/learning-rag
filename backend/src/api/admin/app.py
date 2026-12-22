@@ -12,15 +12,24 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from api.admin.deps import default_embedder
+from api.admin.deps import (
+    default_agent,
+    default_chat,
+    default_embedder,
+    default_reranker,
+    default_rewrite_chat,
+)
 from api.admin.routers import router
 from api.admin.workers import spawn_ingestion_worker
+from rag_agent.agent.deps import AgentDeps, RerankClient
+from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, Settings, load_settings
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.infrastructure.db.migrate import migrate
 from rag_agent.infrastructure.storage import Storage
 from rag_agent.knowledge import jobs
 from rag_agent.knowledge.documents import DocumentStore
+from rag_agent.model_gateway.chat import ChatClient
 from rag_agent.model_gateway.embedding import Embedder
 from rag_agent.rag.adapters.vector_store import build_vector_store
 
@@ -31,6 +40,10 @@ def create_app(
     spawn_worker: Callable[[], None] | None = None,
     embedder_factory: Callable[[Settings], Embedder] | None = None,
     storage: Storage | None = None,
+    chat_factory: Callable[[Settings], ChatClient] | None = None,
+    rewrite_chat_factory: Callable[[Settings], ChatClient] | None = None,
+    reranker_factory: Callable[[Settings], RerankClient] | None = None,
+    agent_factory: Callable[[AgentDeps], AgentRuntime] | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -54,6 +67,8 @@ def create_app(
         try:
             yield
         finally:
+            if app.state.agent is not None:
+                app.state.agent.close()
             await vector_store.close()
 
     app = FastAPI(title="rag-kb-admin", lifespan=lifespan)
@@ -66,6 +81,12 @@ def create_app(
     app.state.vector_store = None
     app.state.search = None
     app.state.search_lock = threading.Lock()
+    app.state.chat_factory = chat_factory or default_chat
+    app.state.rewrite_chat_factory = rewrite_chat_factory or default_rewrite_chat
+    app.state.reranker_factory = reranker_factory or default_reranker
+    app.state.agent_factory = agent_factory or default_agent
+    app.state.agent = None
+    app.state.agent_lock = threading.Lock()
 
     @app.get("/health")
     def health() -> dict[str, str]:

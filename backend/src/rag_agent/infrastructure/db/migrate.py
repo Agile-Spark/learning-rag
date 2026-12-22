@@ -106,10 +106,41 @@ def _v2_llamaindex_vector_table(cur: Cursor, schema: str) -> None:
     )
 
 
+def _v3_agent_traces(cur: Cursor, schema: str) -> None:
+    """Agent 每次请求的执行轨迹：各节点耗时与摘要，供排查与评估。"""
+    ident = sql.Identifier(schema)
+    cur.execute(
+        sql.SQL(
+            """
+            CREATE TABLE {}.agent_traces (
+                trace_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                question TEXT NOT NULL,
+                intent TEXT,
+                status TEXT NOT NULL CHECK (status IN ('ok', 'error')),
+                answer TEXT,
+                error TEXT,
+                steps JSONB NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        ).format(ident)
+    )
+    cur.execute(
+        sql.SQL("CREATE INDEX {} ON {}.agent_traces (session_id, created_at)").format(
+            sql.Identifier(f"{schema}_agent_traces_session_idx"), ident
+        )
+    )
+
+
 # (版本号, 说明, 执行函数)。只追加，不修改已发布的版本。
 MIGRATIONS: list[tuple[int, str, Callable[[Cursor, str], None]]] = [
     (1, "documents 与 chunks", _v1_documents_and_chunks),
     (2, "向量表交给 LlamaIndex，documents 增加 chunk_count", _v2_llamaindex_vector_table),
+    (3, "agent_traces：Agent 执行轨迹", _v3_agent_traces),
 ]
 
 

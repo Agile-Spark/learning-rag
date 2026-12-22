@@ -28,6 +28,8 @@ DEFAULT_EMBEDDING_PROVIDER = "local"
 DEFAULT_EMBEDDING_MODEL = "bge-m3"
 DEFAULT_CHAT_MODEL = "chat-default"
 DEFAULT_RERANK_MODEL = "rerank-default"
+# Agent：检索证据达到这个分数才认为「有依据」，否则拒答。分数含义见 agent/nodes/evaluate.py。
+DEFAULT_AGENT_EVIDENCE_THRESHOLD = 0.6
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +57,10 @@ class Settings:
     model_config_path: Path | None = None
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
     chat_model: str = DEFAULT_CHAT_MODEL
+    rewrite_model: str = ""  # 问题改写单独用的逻辑模型；空表示沿用 chat_model
     rerank_model: str = DEFAULT_RERANK_MODEL
+    agent_rerank: bool = False
+    agent_evidence_threshold: float = DEFAULT_AGENT_EVIDENCE_THRESHOLD
 
     @property
     def upload_dir(self) -> Path:
@@ -93,7 +98,10 @@ class _EnvValues(BaseSettings):
     rag_model_config: str | None = None
     rag_embedding_model: str | None = None
     rag_chat_model: str | None = None
+    rag_rewrite_model: str | None = None
     rag_rerank_model: str | None = None
+    rag_agent_rerank: str | None = None
+    rag_agent_evidence_threshold: str | None = None
     # 已移除的选项：仍被设置时只警告，不生效。
     rag_embed_backend: str | None = None
     rag_schema: str | None = None
@@ -156,6 +164,28 @@ def _positive_int(name: str, text: str, default: int) -> int:
         raise ConfigError(f"{name} 必须是正整数，收到 {text}。") from None
     if number < 1:
         raise ConfigError(f"{name} 必须是正整数，收到 {number}。")
+    return number
+
+
+def _bool(name: str, text: str, default: bool) -> bool:
+    text = text.strip().lower()
+    if not text:
+        return default
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} 只能是 true / false，收到 {text}。")
+
+
+def _unit_float(name: str, text: str, default: float) -> float:
+    text = text.strip()
+    try:
+        number = float(text) if text else default
+    except ValueError:
+        raise ConfigError(f"{name} 必须是 0 到 1 之间的数，收到 {text}。") from None
+    if not 0 <= number <= 1:
+        raise ConfigError(f"{name} 必须是 0 到 1 之间的数，收到 {number}。")
     return number
 
 
@@ -227,5 +257,12 @@ def load_settings() -> Settings:
         model_config_path=model_config_path,
         embedding_model=(values.rag_embedding_model or "").strip() or DEFAULT_EMBEDDING_MODEL,
         chat_model=(values.rag_chat_model or "").strip() or DEFAULT_CHAT_MODEL,
+        rewrite_model=(values.rag_rewrite_model or "").strip(),
         rerank_model=(values.rag_rerank_model or "").strip() or DEFAULT_RERANK_MODEL,
+        agent_rerank=_bool("RAG_AGENT_RERANK", values.rag_agent_rerank or "", False),
+        agent_evidence_threshold=_unit_float(
+            "RAG_AGENT_EVIDENCE_THRESHOLD",
+            values.rag_agent_evidence_threshold or "",
+            DEFAULT_AGENT_EVIDENCE_THRESHOLD,
+        ),
     )

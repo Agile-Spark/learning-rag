@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -31,6 +31,30 @@ from rag_agent.rag.retrieval.tokenizer import DEFAULT_TOKENIZER, get_tokenizer
 DocStoreFactory = Callable[[], AbstractContextManager[DocumentStore]]
 
 RRF_K = 60.0  # RRF 论文推荐值，对离群名次的抑制强度
+
+# 每一路的名次与原始分数：key 是检索路的下标，value 是 (名次, 原始分数)
+Routes = dict[int, tuple[int, float]]
+
+
+def rrf_merge(
+    ranked: Mapping[int, Sequence[tuple[str, float]]],
+) -> list[tuple[str, float, Routes]]:
+    """倒数排名融合（RRF）的纯函数实现。
+
+    ranked 的 key 是检索路的下标，value 是该路 (id, 原始分数) 列表（顺序无关，内部按分数降序重排）。
+    按 id 合并；名次从 1 开始，分数 1/(k+名次)；返回 (id, 融合分数, 各路名次与分数)，
+    融合分数相同按 id 排，保证结果稳定。
+    """
+    fused: dict[str, float] = {}
+    routes: dict[str, Routes] = {}
+    for route, items in ranked.items():
+        for rank, (item_id, score) in enumerate(
+            sorted(items, key=lambda pair: pair[1], reverse=True), start=1
+        ):
+            fused[item_id] = fused.get(item_id, 0.0) + 1.0 / (RRF_K + rank)
+            routes.setdefault(item_id, {}).setdefault(route, (rank, float(score)))
+    ordered_ids = sorted(fused, key=lambda item_id: (-fused[item_id], item_id))
+    return [(item_id, fused[item_id], routes[item_id]) for item_id in ordered_ids]
 
 
 class Bm25Corpus:
@@ -102,7 +126,7 @@ class RoutedNodeWithScore(NodeWithScore):
     routes 的 key 是检索器在融合器里的下标，value 是 (名次, 原始分数)；没命中的那一路不出现。
     """
 
-    routes: dict[int, tuple[int, float]] = Field(default_factory=dict)
+    routes: Routes = Field(default_factory=dict)
 
 
 class RrfFusionRetriever(QueryFusionRetriever):
@@ -116,24 +140,17 @@ class RrfFusionRetriever(QueryFusionRetriever):
     def _reciprocal_rerank_fusion(
         self, results: dict[tuple[str, int], list[NodeWithScore]]
     ) -> list[NodeWithScore]:
-        fused: dict[str, float] = {}
         best: dict[str, NodeWithScore] = {}
-        routes: dict[str, dict[int, tuple[int, float]]] = {}
+        ranked: dict[int, list[tuple[str, float]]] = {}
         for (_, retriever_index), nodes_with_scores in results.items():
-            ordered = sorted(nodes_with_scores, key=lambda item: item.score or 0.0, reverse=True)
-            for rank, item in enumerate(ordered, start=1):
-                node_id = item.node.node_id
-                best.setdefault(node_id, item)
-                fused[node_id] = fused.get(node_id, 0.0) + 1.0 / (RRF_K + rank)
-                routes.setdefault(node_id, {}).setdefault(
-                    retriever_index, (rank, float(item.score or 0.0))
+            for item in nodes_with_scores:
+                best.setdefault(item.node.node_id, item)
+                ranked.setdefault(retriever_index, []).append(
+                    (item.node.node_id, float(item.score or 0.0))
                 )
-        ordered_ids = sorted(fused, key=lambda node_id: (-fused[node_id], node_id))
         return [
-            RoutedNodeWithScore(
-                node=best[node_id].node, score=fused[node_id], routes=routes[node_id]
-            )
-            for node_id in ordered_ids
+            RoutedNodeWithScore(node=best[node_id].node, score=score, routes=routes)
+            for node_id, score, routes in rrf_merge(ranked)
         ]
 
 

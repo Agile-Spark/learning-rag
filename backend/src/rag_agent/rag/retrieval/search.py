@@ -26,6 +26,7 @@ from rag_agent.rag.retrieval.retrievers import (
     RrfFusionRetriever,
     ZhBm25Retriever,
     hydrate_node,
+    rrf_merge,
 )
 
 SEARCH_MODES = ("vector", "bm25", "hybrid")
@@ -63,6 +64,37 @@ def _hit(
     }
 
 
+def fuse_hits(
+    dense: list[dict[str, Any]], sparse: list[dict[str, Any]], top_k: int
+) -> list[dict[str, Any]]:
+    """把向量路与 BM25 路的命中按 RRF 融合（与 hybrid 模式同一套规则），取前 top_k。
+
+    输入是 SearchService.dense / sparse 返回的命中；结果里 score 是 RRF 分数，
+    vector_* / bm25_* 保留各路自己的名次与分数。
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    for hit in [*dense, *sparse]:
+        by_id.setdefault(hit["chunk_id"], hit)
+    ranked = {
+        0: [(hit["chunk_id"], hit["vector_score"]) for hit in dense],
+        1: [(hit["chunk_id"], hit["bm25_score"]) for hit in sparse],
+    }
+    fused: list[dict[str, Any]] = []
+    for chunk_id, score, routes in rrf_merge(ranked)[:top_k]:
+        vector, bm25 = routes.get(0), routes.get(1)
+        fused.append(
+            {
+                **by_id[chunk_id],
+                "score": score,
+                "vector_rank": vector[0] if vector else None,
+                "vector_score": vector[1] if vector else None,
+                "bm25_rank": bm25[0] if bm25 else None,
+                "bm25_score": bm25[1] if bm25 else None,
+            }
+        )
+    return fused
+
+
 class SearchService:
     def __init__(
         self,
@@ -82,23 +114,31 @@ class SearchService:
         )
         return index.as_retriever(similarity_top_k=top_k)
 
+    def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        """只走向量路。命中带 vector_rank / vector_score。"""
+        nodes = self._hydrate.postprocess_nodes(self._vector_retriever(top_k).retrieve(query))
+        return [
+            _hit(item, vector=(rank, float(item.score or 0.0)), bm25=None)
+            for rank, item in enumerate(nodes, start=1)
+        ]
+
+    def sparse(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        """只走 BM25 路。命中带 bm25_rank / bm25_score。"""
+        nodes = self._hydrate.postprocess_nodes(
+            ZhBm25Retriever(self._corpus, top_k).retrieve(query)
+        )
+        return [
+            _hit(item, vector=None, bm25=(rank, float(item.score or 0.0)))
+            for rank, item in enumerate(nodes, start=1)
+        ]
+
     def search(self, query: str, top_k: int, mode: str) -> list[dict[str, Any]]:
         if mode not in SEARCH_MODES:
             raise ValueError(f"mode 只能是 {'、'.join(SEARCH_MODES)}，收到 {mode}。")
         if mode == "vector":
-            nodes = self._hydrate.postprocess_nodes(self._vector_retriever(top_k).retrieve(query))
-            return [
-                _hit(item, vector=(rank, float(item.score or 0.0)), bm25=None)
-                for rank, item in enumerate(nodes, start=1)
-            ]
+            return self.dense(query, top_k)
         if mode == "bm25":
-            nodes = self._hydrate.postprocess_nodes(
-                ZhBm25Retriever(self._corpus, top_k).retrieve(query)
-            )
-            return [
-                _hit(item, vector=None, bm25=(rank, float(item.score or 0.0)))
-                for rank, item in enumerate(nodes, start=1)
-            ]
+            return self.sparse(query, top_k)
 
         n = candidate_count(top_k)
         fusion = RrfFusionRetriever(
