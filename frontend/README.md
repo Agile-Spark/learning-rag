@@ -1,19 +1,31 @@
 # frontend
 
-React 19 + TypeScript + Vite + Tailwind CSS v4 + HeroUI v3 的最小前端。包管理器：**npm**（锁文件 `package-lock.json`）。
+RAG 项目的管理后台前端：React 19 + TypeScript + Vite + Tailwind CSS v4 + HeroUI v3 + React Router 7。包管理器：**npm**。
 
 ```bash
 cd frontend
 npm install
 npm run dev        # http://localhost:5173 ，/api/* 代理到 http://localhost:8000
-npm run lint       # ESLint
-npm run typecheck  # tsc -b --noEmit
-npm run build      # tsc -b && vite build，产物在 dist/
+npm run lint
+npm run typecheck
+npm run build      # 产物在 dist/
 ```
 
-首页会请求 `/api/health`（由 Vite 代理到 `backend/` 的 FastAPI `/health`），因此联调时需要先启动后端：
+## 约定
 
-```bash
-cd backend
-uv run uvicorn app.main:app --reload --port 8000
-```
+- 图标统一使用 [`@gravity-ui/icons`](https://github.com/gravity-ui/icons)，按需具名导入（如 `import { Copy } from "@gravity-ui/icons"`），不要再手写内联 SVG。
+
+## 结构
+
+- `src/layouts/AdminLayout.tsx`：侧边栏 + 内容区布局
+- `src/routes.tsx`：菜单与路由共用的配置，新增页面在此加一项
+- `src/lib/api.ts`：对后端的唯一出口（带 admin token）；`src/lib/auth.tsx`：token 输入门
+- `src/pages/`：概览（只读设置与统计）、文档管理（上传、多选、批量处理、块预览、编辑、删除）、检索调试、智能问答（`/chat`，fetch 解析 SSE：流式答案、引用来源、节点执行过程；会话 id 存 localStorage，刷新后从后端恢复历史）
+
+## 联调
+
+后端在 `backend/` 下启动：`uv run uvicorn api.admin.app:app --port 8000`（需要 `backend/.env`，见其 README）。首次打开页面输入后端的 `RAG_ADMIN_TOKEN`，token 只存在浏览器 localStorage。
+
+智能问答需要后端配置 chat 模型（`backend/.env` 的 `RAG_MODEL_CONFIG`），否则 `/chat` 返回 503。
+
+「处理」由后端启动一个 worker 逐份处理，同一时刻全局只有一个；已有任务时再触发会提示 409。

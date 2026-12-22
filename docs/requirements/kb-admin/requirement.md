@@ -4,11 +4,11 @@
 
 ## 背景
 
-现状见 [ingest-xinghua](../ingest-xinghua/requirement.md)：摄取只能通过 CLI 触发，按 `manifest.json` 整批处理；API 只有 `/health`。`oss/` 已有管理后台前端骨架。
+现状见 [ingest-xinghua](../ingest-xinghua/requirement.md)：摄取只能通过 CLI 触发，按 `manifest.json` 整批处理；API 只有 `/health`。`frontend/` 已有管理后台前端骨架。
 
 ## 目标
 
-1. 摄取的触发入口从 CLI 迁到 **oss 管理后台**，oss 通过 backend HTTP API 操作。
+1. 摄取的触发入口从 CLI 迁到 **前端管理后台**，前端通过 backend HTTP API 操作。
 2. 在后台对知识库里的**文档做增删改查**，并**手动触发**一份或多份文档的处理。
 
 ## 非目标
@@ -23,13 +23,13 @@
 
 - 系统只服务**一个知识库**，对应**一个 PostgreSQL 数据库**，由人预先创建；系统只负责库内 DDL。没有 `kb_id`。
 - 标识：`doc_id`（文档）→ `chunk_id`（块）。
-- 「oss」指仓库内 `oss/` 管理后台前端，不是对象存储。
+- 「前端」指仓库内 `frontend/` 管理后台（原 `oss/`），不是对象存储。
 
 ## 方案
 
 ```mermaid
 flowchart LR
-    OSS[oss 后台] -->|HTTP /api| API[backend API]
+    OSS[前端后台] -->|HTTP /api| API[backend API]
     API -->|上传| FS[data/ 文件]
     API -->|点「处理」选中 N 份：无任务在跑才启动| W[一个 worker：逐份循环]
     API -->|有任务在跑| E[409 报错提示]
@@ -53,7 +53,7 @@ flowchart LR
 
 ### 2. 触发与互斥
 
-- 触发只有一种：人在后台选中一份或多份文档，点「处理」（首次处理和重新处理是同一个动作）。上传本身只保存文件，不自动处理。批量选择、「全选」等逻辑在 oss 前端；后端接口接收一组 `doc_id`。
+- 触发只有一种：人在后台选中一份或多份文档，点「处理」（首次处理和重新处理是同一个动作）。上传本身只保存文件，不自动处理。批量选择、「全选」等逻辑在 frontend 前端；后端接口接收一组 `doc_id`。
 - **同一时刻只允许一个 worker 在执行**。触发时若已有 worker 在跑，直接返回 409 并提示「已有任务在执行」，不排队。
 - 一次触发里的文档按顺序逐份处理；**某份失败只标记该份 `failed` 并继续下一份**，不中断整批。
 - 判断「是否在执行」靠 PostgreSQL advisory lock：worker 进程持有，进程崩溃时自动释放，不会留下「永远执行中」的状态。
@@ -90,7 +90,7 @@ flowchart LR
 
 除 `/health` 外都要 admin token（Q6）。
 
-### 6. oss 页面
+### 6. 前端页面
 
 知识库概览（只读）、文档列表（多选、上传、状态、处理按钮、块预览、删除）、调试检索。有 `queued` / `processing` 的文档时轮询状态，并显示整体进度（已完成 / 选中总数）。
 
@@ -107,7 +107,7 @@ flowchart LR
 - `doc_id` 不再由 manifest 字段拼接，改为上传时生成；元数据里依赖 manifest 的字段（披露日、`source_url`）改为可选。
 - `COMPANY_ID` 改为环境变量 `RAG_COMPANY_ID`，`COMPANY_DIR`、`ALLOWED_KINDS` 去掉；新环境变量写入 `backend/.env.example`。
 - 数据：`ingest_bge_m3_1024`、`ingest_fake_1024` 全部清理后重建（Q10）；`drop-schema`、`LEGACY_FAKE_SCHEMA` 相关逻辑去掉。
-- 新增正式 FastAPI 应用；修正 `oss/README.md`、`AGENTS.md` 里指向不存在的 `app.main:app`、`libs/` 的旧描述。
+- 新增正式 FastAPI 应用；修正 `frontend/README.md`、`AGENTS.md` 里指向不存在的 `app.main:app`、`libs/` 的旧描述。
 - 新增安全面：token 鉴权、上传大小限制、文件名清洗、路径穿越防护。
 
 ## 授权边界

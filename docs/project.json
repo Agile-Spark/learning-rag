@@ -1,7 +1,7 @@
 {
-  "project": "learning-rag",
+  "project": "nexa-agent",
   "purpose": "RAG 学习工作区",
-  "github": "Agile-Spark/learning-rag",
+  "github": "Agile-Spark/nexa-agent",
   "playbook": null,
   "docsRoot": "docs",
   "requirementsRoot": "docs/requirements",

@@ -1,6 +1,6 @@
 # rag-agent 后端
 
-知识库管理后台的后端：PDF 上传、解析、切分、向量化并写入 PostgreSQL + pgvector，并预留 Agent 与 LiteLLM 模型接入。一个数据库就是一个知识库；所有操作经 HTTP 接口，由 `oss/` 管理后台触发，没有 CLI。向量固定是 BGE-M3 / 1024 维，写入 `ingest_bge_m3_1024`（embedding 默认进程内本地模型，也可以经 LiteLLM 调用，见「模型接入」）。FakeEmbedder 只是测试夹具（`tests/support/`），不在运行时代码里。
+知识库管理后台的后端：PDF 上传、解析、切分、向量化并写入 PostgreSQL + pgvector，并预留 Agent 与 LiteLLM 模型接入。一个数据库就是一个知识库；所有操作经 HTTP 接口，由 `frontend/` 管理后台触发，没有 CLI。向量固定是 BGE-M3 / 1024 维，写入 `ingest_bge_m3_1024`（embedding 默认进程内本地模型，也可以经 LiteLLM 调用，见「模型接入」）。FakeEmbedder 只是测试夹具（`tests/support/`），不在运行时代码里。
 
 需求与决策见 `docs/requirements/kb-admin/`。
 
@@ -21,7 +21,7 @@ uv sync
 ```
 src/
 ├── api/                   # 应用层·HTTP：每个子包是一个独立的 FastAPI 应用
-│   └── admin/             # 知识库管理后台（给 oss 用）：uvicorn api.admin.app:app
+│   └── admin/             # 知识库管理后台（给 frontend 用）：uvicorn api.admin.app:app
 │       ├── app.py         # create_app / lifespan / /health，装配路由
 │       ├── deps.py        # 依赖注入：配置、鉴权、数据库、向量库、存储、检索服务
 │       ├── workers.py     # 拉起 worker 子进程
@@ -98,7 +98,7 @@ uv run uvicorn api.admin.app:app --port 8000
 
 启动时自动执行库内迁移（`ingest_bge_m3_1024.documents` / `chunks` / `schema_migrations`），可重复启动；若该 schema 里是旧版结构会报错并要求先清理。启动时还会把上次 worker 异常中断遗留的 `queued` / `processing` 文档置为 `failed`。
 
-前端 `oss/` 的 Vite 代理把 `/api` 转发到 8000 并去掉前缀；接口同时挂在根路径和 `/api` 下。
+前端 `frontend/` 的 Vite 代理把 `/api` 转发到 8000 并去掉前缀；接口同时挂在根路径和 `/api` 下。
 
 ## 接口
 
@@ -160,7 +160,7 @@ RAG_REWRITE_MODEL=rewrite-fast
 
 ## LangSmith 追踪（可选）
 
-默认关闭。在 `backend/.env` 里设置 `LANGSMITH_TRACING=true` 和 `LANGSMITH_API_KEY` 即可开启（项目名默认 `learning-rag`，用 `LANGSMITH_PROJECT` 改；私有部署用 `LANGSMITH_ENDPOINT`），重启后端生效。已在进程环境里的同名变量优先于 `.env`。
+默认关闭。在 `backend/.env` 里设置 `LANGSMITH_TRACING=true` 和 `LANGSMITH_API_KEY` 即可开启（项目名默认 `nexa-agent`，用 `LANGSMITH_PROJECT` 改；私有部署用 `LANGSMITH_ENDPOINT`），重启后端生效。已在进程环境里的同名变量优先于 `.env`。
 
 - 每次 `/chat` 是一条 `rag_qa` 运行，15 个节点是它的子运行；聊天与重排调用（走的是 LiteLLM，不是 LangChain）被包成 `llm` / `tool` 子运行，带输入输出、耗时、token 用量。
 - 运行的 metadata 带 `session_id`、`request_id`、`user_id`、`category`：同一会话的多轮会归成 LangSmith 的一个 Thread；`request_id` 与 `agent_traces.request_id` 对得上，可以从本地轨迹找到 LangSmith 里的那次运行。

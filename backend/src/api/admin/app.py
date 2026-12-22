@@ -1,6 +1,6 @@
 """知识库管理后台 FastAPI 应用：uvicorn api.admin.app:app。
 
-oss 前端的 Vite 代理会去掉 /api 前缀，所以同一组路由同时挂在根路径和 /api 下。
+frontend 前端的 Vite 代理会去掉 /api 前缀，所以同一组路由同时挂在根路径和 /api 下。
 除 /health 外，所有接口都要 admin token（Authorization: Bearer <token>）。
 """
 

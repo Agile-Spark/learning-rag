@@ -1,11 +1,13 @@
-# learning-rag
+# nexa-agent
+
+An extensible enterprise AI Agent framework.
 
 RAG 学习工作区：Python 后端（共享库 + 多个 RAG 示例 + FastAPI）与 React 前端。
 
 ## 目录结构
 
 ```
-learning-rag/
+nexa-agent/
 ├── backend/                     # Python 后端（uv 项目，Python 3.12）
 │   ├── app/                     # FastAPI 应用（/health、/providers、/render、/parse-json）
 │   ├── tests/                   # pytest 冒烟测试（离线、无需密钥）

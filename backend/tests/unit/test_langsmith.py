@@ -46,7 +46,7 @@ def test_disabled_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 def test_enabled_from_env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _env_file(tmp_path, monkeypatch, "LANGSMITH_TRACING=true\nLANGSMITH_API_KEY=lsv2_x\n")
     assert configure_langsmith() is True
-    assert os.environ["LANGSMITH_PROJECT"] == "learning-rag"  # 默认项目名
+    assert os.environ["LANGSMITH_PROJECT"] == "nexa-agent"  # 默认项目名
 
 
 def test_process_env_wins_over_env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

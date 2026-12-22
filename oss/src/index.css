@@ -1,5 +1,0 @@
-/* Tailwind CSS v4 必须在最前 */
-@import "tailwindcss";
-
-/* HeroUI v3 样式必须在 Tailwind 之后 */
-@import "@heroui/styles";

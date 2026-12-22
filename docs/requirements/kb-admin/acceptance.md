@@ -64,7 +64,7 @@
 - 清理后库中不遗留这两个 schema 的任何数据；应用启动的 DDL 能在清理后的库上重新建表。
 - `drop-schema`、`LEGACY_FAKE_SCHEMA` 相关代码与测试已一并移除。
 
-## K10 oss 页面
+## K10 前端页面
 
 - 概览（只读）、文档列表（多选、上传、状态、处理、块预览、删除）、调试检索可用。
 - 有 `queued` / `processing` 文档时轮询状态，并显示整体进度（已完成 / 选中总数）。
@@ -77,7 +77,7 @@
 - 单元测试不依赖模型和库；集成测试只用临时 schema 并自动清理；FakeEmbedder 仍只在测试目录。
 - 覆盖：上传校验与去重、互斥 409、批量中途失败继续、崩溃恢复、替换失败回滚、`generic` 切分、鉴权、DDL 幂等。
 - 无硬编码连接串、密钥、路径；`DATABASE_URL` 缺失即清晰报错。
-- `oss/README.md`、`AGENTS.md` 里过时的启动命令与目录描述已修正。
+- `frontend/README.md`、`AGENTS.md` 里过时的启动命令与目录描述已修正。
 
 ## 实现后补充
 
@@ -87,7 +87,7 @@
 
 - 后端：`uv run ruff check .`、`uv run ruff format --check .` 通过；`DATABASE_URL` 与 `RAG_DATA_DIR` 已设置时 `uv run pytest` 共 79 通过、3 跳过（跳过项为 `tests/unit/test_pdf_loader.py` 里依赖真实资料目录的用例，设置 `RAG_DATA_DIR` 后 `tests/unit` 55 全部通过）、5 个 `model` 标记用例默认不跑。
 - 新增集成测试（临时 `ingest_test_*` schema，自动清理）：`test_kb_api.py`（鉴权、上传校验与去重、批量处理只起一个 worker、409 互斥、批内失败继续、缺文件失败、重新处理替换块、崩溃恢复、worker 启动失败回滚、启动恢复、删除规则、改元数据、检索、设置）、`test_migrate.py`（迁移幂等、并发启动串行、旧结构拒绝、缺 `vector` 报错）、替换失败回滚（库层）。
-- oss：`npm run lint`、`npm run typecheck`、`npm run build` 通过。
+- frontend：`npm run lint`、`npm run typecheck`、`npm run build` 通过。
 - CLI（`cli.py`、`pipeline.py`、`manifest.py`、`report.py`、`001_init.sql`）已删除，`pyproject.toml` 去掉 `rag-ingest` 脚本；`vector` 扩展只检查（`tests/unit/test_no_create_extension.py` 覆盖）。
 
 **K9 清理与 K3 重建（真实库 `enterprise-rag`，真实 BGE-M3）**

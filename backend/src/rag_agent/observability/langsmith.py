@@ -35,7 +35,7 @@ ENV_NAMES = (
     "LANGSMITH_HIDE_INPUTS",
     "LANGSMITH_HIDE_OUTPUTS",
 )
-DEFAULT_PROJECT = "learning-rag"
+DEFAULT_PROJECT = "nexa-agent"
 _TRUE = {"1", "true", "yes", "on"}
 
 

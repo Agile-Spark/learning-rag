@@ -1,14 +1,13 @@
 # AGENTS.md
 
-learning-rag：RAG 学习工作区。当前主线是「知识库管理后台」：`backend/`（FastAPI + pgvector）+ `oss/`（React 管理后台）。详细说明见各目录 README，这里只写容易踩坑的事。需求与决策见 `docs/requirements/kb-admin/`。
+nexa-agent：An extensible enterprise AI Agent framework（RAG 学习工作区）。当前主线是「知识库管理后台」：`backend/`（FastAPI + pgvector）+ `frontend/`（React 管理后台）。详细说明见各目录 README，这里只写容易踩坑的事。需求与决策见 `docs/requirements/kb-admin/`。
 
 ## 结构
 
 - `backend/`：**后端项目根**（uv，Python 3.12，ruff 配置在 `pyproject.toml`）
   - `src/api/admin/`：管理后台 FastAPI 应用（`app.py` 装配、`deps.py` 依赖、`routers/` 按领域拆分）；`src/worker/ingestion/`：入库 worker。两者是应用层，只依赖 `rag_agent`，新增应用/worker 就在 `api/`、`worker/` 下加子包
   - `src/rag_agent/`：领域库。`rag/`（ingestion 入库、retrieval 检索、adapters 适配 LlamaIndex、generation 上下文/提示词/校验）、`model_gateway/`（Chat / Embedding / Reranker 统一入口，LiteLLM）、`models/`（领域模型，注意不是权重目录）、`knowledge/`（documents 表与入库任务）、`document/`、`infrastructure/`（db 迁移在 `infrastructure/db/migrate.py`）、`config/`、`observability/`；`agent/`（LangGraph 问答 Agent，`tools/` 占位）、`evaluation/` 暂为占位；`tests/` 含 unit / integration / model
-- `oss/`：管理后台前端，Vite + React + TS + Tailwind + HeroUI，npm；`/api` 代理到 `localhost:8000` 并去掉前缀
-- `frontend/`：早期的前端脚手架，与 `oss/` 独立
+- `frontend/`：管理后台前端，Vite + React + TS + Tailwind + HeroUI，npm；`/api` 代理到 `localhost:8000` 并去掉前缀
 
 ## 命令（均已实测可跑）
 
@@ -18,7 +17,7 @@ uv sync && uv run ruff check . && uv run ruff format --check . && uv run pytest
 uv sync --extra local   # 真实 BGE-M3（worker、/search、pytest -m model）才需要
 uv run uvicorn api.admin.app:app --port 8000
 
-# 管理后台：在 oss/ 下
+# 管理后台：在 frontend/ 下
 npm ci && npm run lint && npm run typecheck && npm run build
 npm run dev # /api 代理到 localhost:8000
 ```
