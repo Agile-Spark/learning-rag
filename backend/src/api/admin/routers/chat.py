@@ -9,8 +9,8 @@ import json
 from collections.abc import Iterator
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Path, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from api.admin.deps import AgentDep, get_settings
@@ -54,9 +54,24 @@ def chat(body: ChatRequest, agent: AgentDep) -> StreamingResponse:
     )
 
 
+@router.get("/chat/sessions")
+def list_sessions(
+    request: Request, limit: Annotated[int, Query(ge=1, le=500)] = 100
+) -> dict[str, Any]:
+    settings = get_settings(request)
+    sessions = TraceStore(settings.database_url, settings.schema).list_sessions(limit)
+    return {"sessions": sessions}
+
+
 @router.get("/chat/sessions/{session_id}/messages")
 def session_messages(session_id: SessionIdPath, agent: AgentDep) -> dict[str, Any]:
     return {"session_id": session_id, "messages": agent.history(session_id)}
+
+
+@router.delete("/chat/sessions/{session_id}", status_code=204)
+def delete_session(session_id: SessionIdPath, agent: AgentDep) -> Response:
+    agent.delete_session(session_id)
+    return Response(status_code=204)
 
 
 @router.get("/chat/traces/{trace_id}")

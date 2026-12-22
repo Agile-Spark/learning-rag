@@ -2,85 +2,283 @@
 
 An extensible enterprise AI Agent framework.
 
-RAG 学习工作区：Python 后端（共享库 + 多个 RAG 示例 + FastAPI）与 React 前端。
+nexa-agent 是一个面向企业制度、年报等 PDF 资料的 **RAG 知识库问答系统**，同时也是一个 RAG / Agent 的学习工作区。当前主线由三部分组成：
+
+- **知识库管理后台**：上传 PDF，经解析、清洗、切分、向量化后写入 PostgreSQL + pgvector；提供文档管理、检索调试。
+- **问答 Agent**：基于 LangGraph 的 15 节点问答图，混合检索（向量 + BM25）、可选重排、证据评估、答案校验，流式输出带引用的答案。
+- **评测与观测**：本地执行轨迹（`agent_traces`）、可选 LangSmith 追踪，以及基于 LangSmith 数据集的批量评测。
+
+> 如何在本机把项目跑起来：见 **[开发指南（docs/development.md）](docs/development.md)**。
+
+## 核心能力
+
+| 能力 | 说明 |
+|---|---|
+| 文档入库 | PDF → 清洗 → 按「第X条 / 一、/ 通用」自动选择切分策略 → BGE-M3（1024 维）向量化 → pgvector |
+| 混合检索 | 向量检索 + 中文 BM25，RRF 融合，可选 Reranker 重排 |
+| 问答 Agent | 意图识别、问题改写、检索计划、证据评估、引用校验、失败重试与降级，多轮会话记忆 |
+| 模型接入 | `model_gateway` 统一 Chat / Embedding / Reranker，底层为进程内 LiteLLM Router，可配多部署、重试、降级 |
+| 可观测 | 每次问答的节点轨迹落库，LangSmith 可选追踪 |
+| 评测 | 100 条问答测试集，规则评估器 + LLM 裁判，结果见下文「评测结果」 |
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    User([用户 / 管理员]) --> FE
+
+    subgraph FE["frontend · React 管理后台"]
+        direction TB
+        P1[智能问答]
+        P2[文档管理]
+        P3[检索调试]
+        P4[概览]
+    end
+
+    FE -- "HTTP / SSE · Bearer Token<br/>(/api 由 Vite 代理)" --> API
+
+    subgraph APP["应用层 backend/src"]
+        direction TB
+        API["api.admin<br/>FastAPI"]
+        WK["worker.ingestion<br/>文档入库进程"]
+        EV["worker.evaluation<br/>LangSmith 评测"]
+    end
+
+    API -- "按需拉起<br/>(全局仅 1 个)" --> WK
+
+    subgraph LIB["领域库 rag_agent"]
+        direction TB
+        AG["agent<br/>LangGraph 问答图"]
+        RAG["rag<br/>ingestion · retrieval · generation"]
+        KN["knowledge<br/>documents 表 · 入库任务"]
+        MG["model_gateway<br/>Chat · Embedding · Reranker"]
+        INF["infrastructure<br/>db · 存储 · 本地 BGE-M3"]
+        OBS["observability<br/>traces · LangSmith"]
+    end
+
+    API --> AG
+    API --> RAG
+    WK --> KN
+    WK --> RAG
+    EV --> AG
+    AG --> RAG
+    AG --> MG
+    AG --> OBS
+    RAG --> MG
+    RAG --> INF
+    KN --> INF
+
+    subgraph EXT["外部依赖"]
+        direction TB
+        PG[("PostgreSQL + pgvector<br/>schema: ingest_bge_m3_1024")]
+        FS[/"data/uploads<br/>原始 PDF"/]
+        BGE[["本地 BGE-M3 权重<br/>models/BAAI/bge-m3"]]
+        LLM{{"LLM / Rerank 供应商<br/>DeepSeek · 百炼 · OpenAI …"}}
+        LS{{"LangSmith（可选）"}}
+    end
+
+    INF --> PG
+    INF --> FS
+    INF --> BGE
+    MG -- "LiteLLM Router" --> LLM
+    OBS --> LS
+    AG -. "checkpointer / traces" .-> PG
+```
+
+分层约定：
+
+- `api/`、`worker/` 是应用层，只依赖领域库 `rag_agent`；新增应用或 worker 就在对应目录下加子包。
+- `rag_agent` 内部依赖方向：`knowledge → rag → model_gateway / infrastructure → models / config`。
+- 所有模型调用都经 `model_gateway`；业务代码只认**逻辑模型名**（如 `chat-default`），具体供应商由 `model_config.yaml` 决定。
+
+### 数据存储
+
+同一个 PostgreSQL 库就是一个知识库，业务表都在固定 schema `ingest_bge_m3_1024` 内，启动时自动迁移：
+
+| 对象 | 用途 |
+|---|---|
+| `documents` | 文档元数据、状态机（`pending → queued → processing → ok / failed`）、标题与类别 |
+| `data_chunks` | 向量表，由 LlamaIndex `PGVectorStore` 创建，HNSW 余弦索引 |
+| `agent_traces` | 每次问答的节点执行轨迹（耗时、摘要、降级标记） |
+| `checkpoints*` | LangGraph Postgres checkpointer，按 `session_id` 保存多轮会话 |
+| `schema_migrations` | 迁移版本 |
+
+## 文档入库流程
+
+在管理后台上传 PDF 后，点击「处理」，由 API 按需拉起 **唯一的** 入库 worker（PostgreSQL advisory lock 互斥，已有任务时返回 409）。
+
+```mermaid
+flowchart LR
+    U[上传 PDF] --> V{"校验<br/>PDF 魔数 / 大小 / SHA256 去重"}
+    V -- 重复 --> X409[409]
+    V -- 通过 --> D[("documents<br/>status = pending")]
+    D --> T["点击「处理」<br/>status = queued"]
+    T --> W[worker 启动<br/>加载一次 BGE-M3]
+    W --> R["PdfReader<br/>每页一个 Document"]
+    R --> C["PageCleaner<br/>清洗 / 跨页处理"]
+    C --> S["LegalNodeParser<br/>articles · sections · generic"]
+    S --> E["BGE-M3 向量化<br/>1024 维"]
+    E --> VS[("data_chunks<br/>pgvector + HNSW")]
+    VS --> OK["status = ok"]
+    R & C & S & E -. 失败 .-> F["status = failed<br/>继续处理下一份"]
+```
+
+## Agent 流程
+
+问答走 `POST /chat`（SSE 流式），图定义在 `backend/src/rag_agent/agent/graphs/rag_qa.py`，节点实现在 `agent/nodes/`，分支判断在 `agent/routers/`。
+
+```mermaid
+flowchart TD
+    Q([问题]) --> init[initialize<br/>重置本次请求状态]
+    init --> intent{classify_intent<br/>意图识别}
+
+    intent -- "chitchat / out_of_scope" --> gen
+    intent -- "knowledge_qa" --> rewrite[rewrite_query<br/>结合历史改写问题]
+    rewrite --> plan[plan_query<br/>检索计划：top_k / 候选数 / 过滤]
+
+    plan --> dense[dense_retrieval<br/>向量检索]
+    plan --> sparse[sparse_retrieval<br/>BM25 检索]
+    dense --> fusion[fusion<br/>RRF 融合]
+    sparse --> fusion
+    fusion --> rerank[rerank<br/>可选 Reranker 重排]
+    rerank --> eval{evaluate_retrieval<br/>最高向量相似度 ≥ 阈值？}
+
+    eval -- "不足 且 改写过<br/>(仅 1 次)" --> plan
+    eval -- "充足 / 仍不足" --> ctx[assemble_context<br/>组装上下文与引用]
+    ctx --> gen[generate_answer<br/>流式生成答案]
+
+    gen --> validate[validate_answer<br/>必须有引用 · 引用编号存在]
+    validate --> gate{quality_gate}
+    gate -- "未通过 (仅重试 1 次)<br/>带反馈重新生成" --> gen
+    gate -- "仍未通过" --> fb[退化为条文原文摘录]
+    gate -- 通过 --> fmt
+    fb --> fmt[format_response<br/>组装最终响应]
+    fmt --> persist[persist_trace<br/>轨迹落库]
+    persist --> Z([done])
+```
+
+要点：
+
+- **并行检索**：向量路与 BM25 路在 `plan_query` 之后并行执行，都完成后才融合。
+- **证据不足拒答**：证据评估用的是 top_k 内最高**向量余弦相似度**（阈值 `RAG_AGENT_EVIDENCE_THRESHOLD`，默认 0.6）。若改写过问题，先回到 `plan_query` 用原问题、更大的召回量重试一次；仍不足则不调用模型，直接答「知识库里没有足够依据」。
+- **答案校验**：必须有引用，且引用编号存在于上下文；失败时带反馈重新生成一次，仍失败则退化为原文摘录，不输出未经校验的回答。
+- **降级而不中断**：意图识别、问题改写、重排、轨迹落库失败只在轨迹里标 `degraded`；只有生成失败才返回 `error` 事件。
+- **会话记忆**：LangGraph Postgres checkpointer 按 `session_id` 保存历史，最近 8 条消息（4 轮）会进入提示词。
+- 引用里的 `score` 是 RRF 融合分，不是相似度。
+
+### SSE 事件时序
+
+```mermaid
+sequenceDiagram
+    participant FE as 前端
+    participant API as POST /chat
+    participant G as LangGraph
+    FE->>API: question, session_id?, category?
+    API-->>FE: meta (request_id, session_id)
+    API->>G: stream
+    loop 每个节点
+        G-->>API: 节点完成
+        API-->>FE: node (状态 / 耗时 / 摘要)
+    end
+    G-->>API: 答案增量
+    API-->>FE: token（可多次）
+    opt 校验失败重新生成
+        API-->>FE: reset（清掉草稿）
+    end
+    API-->>FE: done (response, trace_id, 耗时)
+    Note over API,FE: 失败时发送 error (code, message)
+```
+
+## 评测结果
+
+`worker.evaluation` 直接在进程内构造与 `/chat` 同一张图，用 LangSmith 数据集 `kb_qa_testset_100`（本地副本：`dataset/kb_qa_testset_100.csv`，100 条）批量评测。评估器：`answered` / `has_citation` / `validation_passed` 为规则检查，`correctness` 由 LLM 裁判对照参考答案打 0~1 分。
+
+2026-12-22 一次完整实验（100 / 100）：
+
+| 指标 | 结果 |
+|---|---|
+| answered | 1.00 |
+| correctness | 0.95 |
+| has_citation | 0.97 |
+| validation_passed | 1.00 |
+| 延迟 P50 / P99 | 3.71s / 16.95s |
+
+![LangSmith 评测实验](public/judge/langsmith-experiment-20261222.png)
+
+> 该结果对应当时的模型与参数配置（`metadata` 已写入实验：聊天模型、改写模型、是否重排），换模型或参数后需重新评测。
 
 ## 目录结构
 
 ```
 nexa-agent/
-├── backend/                     # Python 后端（uv 项目，Python 3.12）
-│   ├── app/                     # FastAPI 应用（/health、/providers、/render、/parse-json）
-│   ├── tests/                   # pytest 冒烟测试（离线、无需密钥）
-│   ├── libs/                    # 共享库：provider（DeepSeek/千问）、format（Jinja2 模板）、helpers（JSON 解析）
+├── backend/                      # Python 后端（uv 项目，Python 3.12）
 │   ├── src/
-│   │   ├── rag_embedding/       # 知识库问题生成 / 对话沉淀 / 健康度检查 / 版本对比
-│   │   ├── rag_recall/          # PDF 问答、多查询召回、BM25+向量混合检索与重排
-│   │   ├── rag_rerank/          # 本地 BGE Reranker / GTE-Qwen2 示例
-│   │   └── rag_enterprise_knowledge/  # 企业年报 RAG 流水线（CLI + Streamlit），含示例数据
-│   ├── pyproject.toml / uv.lock / .python-version / .env.example
-│   └── README.md
-├── frontend/                    # React 19 + TypeScript + Vite + Tailwind v4 + HeroUI v3（npm）
-├── .cursor/hooks/               # Cursor 钩子：编辑后记录文件、结束时对改动的 Python 文件跑 ruff
+│   │   ├── api/admin/            # 管理后台 FastAPI 应用：app / deps / workers / routers
+│   │   ├── worker/
+│   │   │   ├── ingestion/        # 文档入库 worker：python -m worker.ingestion
+│   │   │   └── evaluation/       # LangSmith 评测：python -m worker.evaluation
+│   │   └── rag_agent/            # 领域库
+│   │       ├── agent/            # LangGraph 问答 Agent（graphs / nodes / routers / state / runtime）
+│   │       ├── rag/              # ingestion · retrieval · generation · adapters（LlamaIndex）
+│   │       ├── model_gateway/    # Chat / Embedding / Reranker 统一入口（LiteLLM）
+│   │       ├── models/           # 领域模型（注意：不是模型权重目录）
+│   │       ├── knowledge/        # documents 表与入库任务
+│   │       ├── document/         # 上传校验、文档 id
+│   │       ├── infrastructure/   # 数据库迁移、文件存储、本地 BGE-M3
+│   │       ├── observability/    # 日志、执行轨迹、LangSmith
+│   │       ├── config/           # 配置加载
+│   │       └── evaluation/       # 占位
+│   ├── tests/                    # unit / integration / model
+│   ├── .env.example              # 环境变量示例
+│   ├── model_config.example.yaml # 模型接入配置示例
+│   └── README.md                 # 后端详细说明（环境变量、接口、检索、模型接入）
+├── frontend/                     # React 19 + TS + Vite + Tailwind v4 + HeroUI v3（npm）
+├── dataset/                      # 评测数据集（kb_qa_testset_100.csv）
+├── docs/                         # 需求与决策（requirements/）、开发指南（development.md）
+├── public/judge/                 # 评测结果截图
+├── data/                         # 本地资料与上传文件（不入库）
+├── models/                       # 本地模型权重（不入库）
+├── .cursor/hooks/                # Cursor 钩子：编辑后记录文件、结束时对改动的 Python 文件跑 ruff
+├── AGENTS.md                     # 协作约定与易踩的坑
 ├── LICENSE
 └── README.md
 ```
 
-各子项目的详细说明见对应目录下的 `README.md`。
+## 技术栈
+
+| 层 | 技术 |
+|---|---|
+| 前端 | React 19、TypeScript、Vite、Tailwind CSS v4、HeroUI v3、React Router 7 |
+| 后端 | Python 3.12、FastAPI、uv、psycopg 3 |
+| Agent | LangGraph（编排 + Postgres checkpointer） |
+| RAG | LlamaIndex（读取 / 切分 / 检索 / 融合）、pgvector、jieba / bigram BM25 |
+| 模型 | BGE-M3（本地 embedding）、LiteLLM Router（Chat / Rerank，DeepSeek、百炼等） |
+| 观测评测 | LangSmith（可选）、`agent_traces` |
 
 ## 快速开始
 
-### 后端（backend/）
+完整步骤（环境要求、数据库准备、模型权重、环境变量、启动、测试、评测、常见问题）见 **[docs/development.md](docs/development.md)**。最短路径：
 
 ```bash
+# 1. 后端（backend/ 下）：先按开发指南准备好 PostgreSQL、BGE-M3 权重、backend/.env、model_config.yaml
 cd backend
-uv sync                                   # 安装依赖（含 dev 组：pytest、httpx、ruff）
-cp .env.example .env                      # 填入 DEEPSEEK_API_KEY / DASHSCOPE_API_KEY（.env 已被 gitignore）
-uv run uvicorn app.main:app --reload --port 8000   # FastAPI，文档见 http://localhost:8000/docs
-uv run pytest                             # 冒烟测试
-uv run ruff check . && uv run ruff format --check .
-```
+uv sync --extra local
+uv run uvicorn api.admin.app:app --port 8000
 
-### 前端（frontend/，包管理器：npm）
-
-```bash
+# 2. 前端（frontend/ 下，另开终端）
 cd frontend
-npm install
-npm run dev          # http://localhost:5173 ，/api/* 代理到 localhost:8000
-npm run lint
-npm run typecheck
-npm run build
+npm ci
+npm run dev      # http://localhost:5173 ，/api 代理到 localhost:8000
 ```
 
-### Streamlit（企业年报问答，原样保留）
+首次打开页面输入 `backend/.env` 里的 `RAG_ADMIN_TOKEN`。
 
-```bash
-cd backend/src/rag_enterprise_knowledge
-uv run streamlit run app/streamlit_ui.py   # 问答需要 DASHSCOPE_API_KEY 等密钥
-uv run python cli.py --help
-```
+## 更多文档
 
-### 各示例（均在 `backend/` 下执行；需要对应密钥的示例见各子项目 README）
-
-```bash
-uv run python src/rag_embedding/versioning/main.py      # 本地 embedding，无需密钥（首次会联网下载模型）
-uv run python src/rag_embedding/conversation/main.py    # 需要 DEEPSEEK_API_KEY
-uv run python src/rag_embedding/question_gen/main.py
-uv run python src/rag_embedding/health/main.py
-uv run python src/rag_recall/basic/main.py              # 需要 DEEPSEEK_API_KEY
-uv run python src/rag_recall/multi_query/main.py
-uv run python src/rag_recall/hybrid/main.py
-uv run python src/rag_recall/hybrid/main_rerank.py      # 另需本地 BGE reranker 模型
-uv run python src/rag_rerank/bge_reranker.py            # 写死 /root/autodl-tmp，本机需先改路径
-```
-
-## 已知问题（仅记录，尚未处理）
-
-- `rag_enterprise_knowledge/core` 仍直接读取 `OPENAI_API_KEY` / `GEMINI_API_KEY` / `JINA_API_KEY`，没有使用 `libs.provider`。
-- 多个示例入口硬编码模型名 `deepseek-v4-1-flash-economy-261017`，与 `libs.provider` 默认的 `deepseek-chat` 不一致，可用性未验证。
-- `rag_rerank/*.py` 写死 `/root/autodl-tmp/models`，`rag_recall` 的重排依赖本地模型目录（已被 gitignore）。
-- 未配置 mypy / pyright；临时运行会有大量类型噪音（缺标注、无 stub 的第三方库、`sys.path` 动态 import）。
-- 仓库内多数 Python/配置文件使用 CRLF 换行，少数为 LF，目前保持原样。
-
-## License
-
-[MIT](LICENSE) © 2026 Agile-Spark
+| 文档 | 内容 |
+|---|---|
+| [docs/development.md](docs/development.md) | 开发指南：环境、运行步骤、测试、评测、排错 |
+| [backend/README.md](backend/README.md) | 后端：环境变量、HTTP 接口、检索方式、模型接入、worker、LangSmith |
+| [frontend/README.md](frontend/README.md) | 前端：结构、约定、联调 |
+| [docs/requirements/](docs/requirements/README.md) | 需求、决策、验收记录 |
+| [AGENTS.md](AGENTS.md) | 协作约定与易踩的坑 |

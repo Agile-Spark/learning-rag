@@ -1,4 +1,4 @@
-import { Button, Card, Chip, Input } from "@heroui/react";
+import { Button, Card, Chip, Input, ListBox, Select } from "@heroui/react";
 import { useRef, useState } from "react";
 
 import {
@@ -224,23 +224,38 @@ export default function DocumentsPage() {
           </div>
           <div className="flex items-center gap-2 text-sm">
             <span className="opacity-60">状态筛选</span>
-            <select
+            <Select
               aria-label="状态筛选"
-              className="rounded-lg border border-black/15 bg-transparent px-2 py-1 dark:border-white/20"
-              value={status}
-              onChange={(e) => {
-                setStatus(e.target.value);
+              className="w-40"
+              value={status || "all"}
+              onChange={(key) => {
+                const k = String(key);
+                setStatus(k === "all" ? "" : k);
                 setPage(1);
               }}
             >
-              <option value="">全部</option>
-              {(Object.keys(STATUS_LABEL) as DocStatus[]).map((s) => (
-                <option key={s} value={s}>
-                  {STATUS_LABEL[s]}
-                  {data ? `（${data.status_counts[s] ?? 0}）` : ""}
-                </option>
-              ))}
-            </select>
+              <Select.Trigger>
+                <Select.Value />
+                <Select.Indicator />
+              </Select.Trigger>
+              <Select.Popover>
+                <ListBox>
+                  <ListBox.Item id="all" textValue="全部">
+                    全部
+                    <ListBox.ItemIndicator />
+                  </ListBox.Item>
+                  {(Object.keys(STATUS_LABEL) as DocStatus[]).map((s) => {
+                    const label = `${STATUS_LABEL[s]}${data ? `（${data.status_counts[s] ?? 0}）` : ""}`;
+                    return (
+                      <ListBox.Item key={s} id={s} textValue={label}>
+                        {label}
+                        <ListBox.ItemIndicator />
+                      </ListBox.Item>
+                    );
+                  })}
+                </ListBox>
+              </Select.Popover>
+            </Select>
           </div>
           {notice && (
             <p

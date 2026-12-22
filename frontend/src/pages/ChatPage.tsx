@@ -1,5 +1,6 @@
-import { Button, Card, Chip, EmptyState, Input, Spinner, TextArea } from "@heroui/react";
+import { Button, Chip, Input, Spinner, TextArea } from "@heroui/react";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate, useParams } from "react-router";
 
 import {
   api,
@@ -8,8 +9,7 @@ import {
   type Citation,
   type TraceStep,
 } from "../lib/api";
-
-const SESSION_KEY = "rag_chat_session";
+import { useChatContext } from "../lib/chatContext";
 
 const NODE_LABEL: Record<string, string> = {
   initialize: "初始化",
@@ -152,7 +152,7 @@ function AssistantBubble({ message }: { message: ChatMessage }) {
   const waiting = message.status === "streaming" && !message.content;
   const last = message.steps[message.steps.length - 1];
   return (
-    <div className="max-w-[85%] rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
+    <div className="w-full min-w-0 py-1">
       {waiting ? (
         <div className="flex items-center gap-2 text-sm opacity-70">
           <Spinner size="sm" />
@@ -217,12 +217,21 @@ function AssistantBubble({ message }: { message: ChatMessage }) {
 }
 
 export default function ChatPage() {
+  const { sessionId } = useParams();
+  const navigate = useNavigate();
+  const { touchSession, refreshSessions } = useChatContext();
+
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [category, setCategory] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const sessionRef = useRef(localStorage.getItem(SESSION_KEY) ?? "");
+  // 当前对话的会话 id；空表示还没发过消息的新对话
+  const sessionRef = useRef("");
+  // 在本页通过发送消息新建的会话：消息已在内存里，URL 随之变化时不用再从服务端加载
+  const localSessionRef = useRef("");
+  const questionRef = useRef("");
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -230,35 +239,51 @@ export default function ChatPage() {
     bottomRef.current?.scrollIntoView({ block: "end" });
   }, [messages]);
 
+  // URL 里的会话变化（点侧边栏、新对话、浏览器前进后退）时切换对话内容
   useEffect(() => {
-    const controller = new AbortController();
-    const sessionId = sessionRef.current;
-    if (sessionId) {
-      api
-        .chatHistory(sessionId)
-        .then((res) => {
-          if (controller.signal.aborted) return;
-          setMessages(
-            res.messages.map((m) => ({
-              id: newId(),
-              role: m.role,
-              content: m.content,
-              status: "done",
-              citations: m.citations ?? [],
-              steps: [],
-              traceId: m.trace_id ?? "",
-            })),
-          );
-        })
-        .catch((e) => {
-          if (!controller.signal.aborted) setError(errorText(e));
-        });
+    if (sessionId && sessionId === localSessionRef.current) {
+      sessionRef.current = sessionId;
+      return;
     }
-    return () => {
-      controller.abort();
-      abortRef.current?.abort();
-    };
-  }, []);
+    abortRef.current?.abort();
+    abortRef.current = null;
+    sessionRef.current = sessionId ?? "";
+    localSessionRef.current = "";
+    setBusy(false);
+    setError(null);
+    setMessages([]);
+    if (!sessionId) {
+      setLoadingHistory(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLoadingHistory(true);
+    api
+      .chatHistory(sessionId)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setMessages(
+          res.messages.map((m) => ({
+            id: newId(),
+            role: m.role,
+            content: m.content,
+            status: "done",
+            citations: m.citations ?? [],
+            steps: [],
+            traceId: m.trace_id ?? "",
+          })),
+        );
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(errorText(e));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingHistory(false);
+      });
+    return () => controller.abort();
+  }, [sessionId]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const patchLast = useCallback((patch: (m: ChatMessage) => Partial<ChatMessage>) => {
     setMessages((prev) => {
@@ -272,8 +297,12 @@ export default function ChatPage() {
     (ev: ChatEvent) => {
       switch (ev.event) {
         case "meta":
-          sessionRef.current = ev.data.session_id;
-          localStorage.setItem(SESSION_KEY, ev.data.session_id);
+          if (sessionRef.current !== ev.data.session_id) {
+            sessionRef.current = ev.data.session_id;
+            localSessionRef.current = ev.data.session_id;
+            navigate(`/chat/${ev.data.session_id}`);
+          }
+          touchSession(ev.data.session_id, questionRef.current);
           break;
         case "node":
           patchLast((m) => ({ steps: [...m.steps, ev.data] }));
@@ -300,12 +329,13 @@ export default function ChatPage() {
           break;
       }
     },
-    [patchLast],
+    [patchLast, navigate, touchSession],
   );
 
   const send = async () => {
     const question = input.trim();
     if (!question || busy) return;
+    questionRef.current = question;
     setInput("");
     setError(null);
     setBusy(true);
@@ -350,90 +380,109 @@ export default function ChatPage() {
       if (controller.signal.aborted) return;
       patchLast(() => ({ status: "error", error: errorText(e) }));
     } finally {
-      if (abortRef.current === controller) abortRef.current = null;
-      setBusy(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setBusy(false);
+        refreshSessions();
+      }
     }
   };
 
-  const reset = () => {
+  const stop = () => {
     abortRef.current?.abort();
     abortRef.current = null;
-    sessionRef.current = "";
-    localStorage.removeItem(SESSION_KEY);
-    setMessages([]);
-    setError(null);
     setBusy(false);
+    patchLast((m) =>
+      m.status === "streaming"
+        ? { status: "done", content: m.content || "（已停止生成）" }
+        : {},
+    );
+    refreshSessions();
   };
 
-  return (
-    <Card className="flex h-full min-h-0 flex-col">
-      <Card.Header className="shrink-0">
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <Card.Title>智能问答</Card.Title>
-            <Card.Description>
-              基于知识库回答，答案附带引用来源；同一会话支持多轮追问。
-            </Card.Description>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <Input
-              aria-label="限定类别"
-              placeholder="限定类别（可选）"
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-            />
-            <Button variant="secondary" onPress={reset}>
-              新对话
-            </Button>
-          </div>
-        </div>
-      </Card.Header>
-      <Card.Content className="min-h-0 flex-1 overflow-y-auto">
-        {messages.length === 0 ? (
-          <EmptyState className="py-16 text-sm opacity-60">
-            输入问题开始对话，例如“员工迟到怎么处理？”。
-          </EmptyState>
-        ) : (
-          <div className="flex flex-col gap-4">
-            {messages.map((m) =>
-              m.role === "user" ? (
-                <div key={m.id} className="flex justify-end">
-                  <div className="max-w-[85%] rounded-2xl bg-blue-600 px-4 py-2.5 text-sm whitespace-pre-wrap text-white">
-                    {m.content}
-                  </div>
-                </div>
-              ) : (
-                <div key={m.id} className="flex justify-start">
-                  <AssistantBubble message={m} />
-                </div>
-              ),
-            )}
-            <div ref={bottomRef} />
-          </div>
-        )}
-      </Card.Content>
-      <Card.Footer className="shrink-0 flex-col items-stretch gap-2">
-        {error && <p className="text-sm text-red-600">{error}</p>}
-        <div className="flex items-end gap-2">
-          <TextArea
-            fullWidth
-            rows={2}
-            aria-label="问题"
-            placeholder="输入问题（Enter 发送，Shift + Enter 换行）"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-          />
-          <Button isDisabled={busy || !input.trim()} onPress={() => void send()}>
-            {busy ? "回答中…" : "发送"}
+  const composer = (
+    <div className="rounded-3xl border border-black/10 bg-white p-3 shadow-sm dark:border-white/15 dark:bg-white/5">
+      <TextArea
+        fullWidth
+        rows={2}
+        aria-label="问题"
+        placeholder="输入问题（Enter 发送，Shift + Enter 换行）"
+        value={input}
+        onChange={(e) => setInput(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            void send();
+          }
+        }}
+      />
+      <div className="mt-2 flex items-center justify-between gap-2">
+        <Input
+          aria-label="限定类别"
+          placeholder="限定类别（可选）"
+          className="w-48"
+          value={category}
+          onChange={(e) => setCategory(e.target.value)}
+        />
+        {busy ? (
+          <Button variant="secondary" onPress={stop}>
+            停止
           </Button>
+        ) : (
+          <Button isDisabled={!input.trim()} onPress={() => void send()}>
+            发送
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+
+  const errorLine = error && <p className="mb-2 text-sm text-red-600">{error}</p>;
+
+  if (messages.length === 0 && !loadingHistory) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center px-4">
+        <div className="w-full max-w-3xl">
+          <h1 className="mb-6 text-center text-2xl font-semibold">有什么可以帮你的？</h1>
+          <p className="mb-6 text-center text-sm opacity-60">
+            基于知识库回答，答案附带引用来源；同一会话支持多轮追问，例如“员工迟到怎么处理？”。
+          </p>
+          {errorLine}
+          {composer}
         </div>
-      </Card.Footer>
-    </Card>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 pt-14 pb-6">
+          {loadingHistory && (
+            <div className="flex justify-center py-16">
+              <Spinner />
+            </div>
+          )}
+          {messages.map((m) =>
+            m.role === "user" ? (
+              <div key={m.id} className="flex justify-end">
+                <div className="max-w-[85%] rounded-3xl bg-black/[0.06] px-4 py-2.5 text-sm whitespace-pre-wrap dark:bg-white/10">
+                  {m.content}
+                </div>
+              </div>
+            ) : (
+              <AssistantBubble key={m.id} message={m} />
+            ),
+          )}
+          <div ref={bottomRef} />
+        </div>
+      </div>
+      <div className="shrink-0 px-4 pb-4">
+        <div className="mx-auto w-full max-w-3xl">
+          {errorLine}
+          {composer}
+        </div>
+      </div>
+    </div>
   );
 }

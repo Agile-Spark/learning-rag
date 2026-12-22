@@ -75,6 +75,7 @@ class AgentRuntime:
         self._deps = deps
         self._pool = pool
         self._tracing = False
+        self._checkpointer = checkpointer
         self._graph: CompiledStateGraph = build_rag_graph(deps, checkpointer)
 
     @classmethod
@@ -204,6 +205,12 @@ class AgentRuntime:
             logger.exception("失败轨迹落库失败 request_id=%s", request_id)
 
     # ---- 会话历史 ----
+
+    def delete_session(self, session_id: str) -> None:
+        """删除会话：checkpointer 里的对话状态与执行轨迹。先删对话，失败时会话仍在列表里可重试。"""
+        self._checkpointer.delete_thread(session_id)
+        if self._deps.traces is not None:
+            self._deps.traces.delete_session(session_id)
 
     def history(self, session_id: str) -> list[dict[str, Any]]:
         """某个会话已完成的消息（用户与助手），按时间顺序。"""

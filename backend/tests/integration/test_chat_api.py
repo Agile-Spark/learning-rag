@@ -81,6 +81,7 @@ def _ask(client: TestClient, question: str, **extra: Any) -> list[dict[str, Any]
 def test_chat_requires_token(chat_client: TestClient) -> None:
     anonymous = TestClient(chat_client.app)  # 不带默认的 Authorization 头
     assert anonymous.post("/chat", json={"question": "x"}).status_code == 401
+    assert anonymous.get("/chat/sessions").status_code == 401
     assert anonymous.get("/chat/sessions/abcdefgh/messages").status_code == 401
     assert anonymous.get("/chat/traces/" + "0" * 32).status_code == 401
 
@@ -168,6 +169,43 @@ def test_session_history_survives_app_restart(
         assert chat.complete_calls[-1][1].content == question
         assert len(second.get("/chat/sessions/session-restart-1/messages").json()["messages"]) == 4
         assert second.get("/chat/sessions/never-used-1/messages").json()["messages"] == []
+
+
+def test_session_list_orders_by_recent_activity(chat_client: TestClient, tmp_path: Path) -> None:
+    assert chat_client.get("/chat/sessions").json() == {"sessions": []}
+    doc_id = _ingest(chat_client, tmp_path)
+    question = _chunk_text(chat_client, doc_id)
+    _ask(chat_client, question, session_id="session-list-a1")
+    _ask(chat_client, "你好", session_id="session-list-b1")
+    _ask(chat_client, "再问一次", session_id="session-list-a1")
+
+    sessions = chat_client.get("/chat/sessions").json()["sessions"]
+    assert [s["session_id"] for s in sessions] == ["session-list-a1", "session-list-b1"]
+    assert sessions[0]["title"] == question and sessions[0]["turns"] == 2
+    assert sessions[1]["title"] == "你好" and sessions[1]["turns"] == 1
+    assert chat_client.get("/chat/sessions?limit=1").json()["sessions"][0]["turns"] == 2
+    assert chat_client.get("/chat/sessions?limit=0").status_code == 422
+
+
+def test_delete_session_removes_history_and_traces_only_for_that_session(
+    chat_client: TestClient, kb_settings: Settings, tmp_path: Path
+) -> None:
+    doc_id = _ingest(chat_client, tmp_path)
+    question = _chunk_text(chat_client, doc_id)
+    first = _ask(chat_client, question, session_id="session-del-a1")[-1]["data"]
+    _ask(chat_client, "你好", session_id="session-del-b1")
+
+    assert chat_client.delete("/chat/sessions/session-del-a1").status_code == 204
+    assert chat_client.get("/chat/sessions/session-del-a1/messages").json()["messages"] == []
+    assert chat_client.get(f"/chat/traces/{first['trace_id']}").status_code == 404
+    sessions = chat_client.get("/chat/sessions").json()["sessions"]
+    assert [s["session_id"] for s in sessions] == ["session-del-b1"]
+    assert len(chat_client.get("/chat/sessions/session-del-b1/messages").json()["messages"]) == 2
+
+    # 幂等：不存在的会话也返回 204；非法 id 为 422；需要 token
+    assert chat_client.delete("/chat/sessions/session-del-a1").status_code == 204
+    assert chat_client.delete("/chat/sessions/bad id").status_code == 422
+    assert TestClient(chat_client.app).delete("/chat/sessions/session-del-b1").status_code == 401
 
 
 def test_checkpoint_tables_live_in_the_business_schema(

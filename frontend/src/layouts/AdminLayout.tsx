@@ -9,11 +9,10 @@ export default function AdminLayout() {
       <aside className="w-56 shrink-0 overflow-y-auto border-r border-black/10 p-4 dark:border-white/10">
         <div className="mb-6 px-2 text-lg font-semibold">RAG 管理后台</div>
         <nav className="flex flex-col gap-1">
-          {routes.map((r) => (
+          {[{ path: "/chat", label: "智能问答" }, ...routes].map((r) => (
             <NavLink
               key={r.path}
               to={r.path}
-              end={r.path === "/"}
               className={({ isActive }) =>
                 `rounded-lg px-3 py-2 text-sm transition-colors ${
                   isActive

@@ -133,6 +133,14 @@ export interface ChatHistoryMessage {
   trace_id?: string;
 }
 
+export interface ChatSessionItem {
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  turns: number;
+}
+
 export interface TraceRecord {
   trace_id: string;
   question: string;
@@ -257,6 +265,10 @@ async function chatStream(
 
 export const api = {
   chatStream,
+  chatSessions: () =>
+    request<{ sessions: ChatSessionItem[] }>("/chat/sessions"),
+  deleteChatSession: (sessionId: string) =>
+    request<void>(`/chat/sessions/${sessionId}`, { method: "DELETE" }),
   chatHistory: (sessionId: string) =>
     request<{ session_id: string; messages: ChatHistoryMessage[] }>(
       `/chat/sessions/${sessionId}/messages`,

@@ -48,6 +48,38 @@ class TraceStore:
                 ),
             )
 
+    def list_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
+        """按最近活跃时间倒序列出会话；标题取会话里第一个问题（与 ChatGPT 的会话列表同理）。"""
+        with connect(self._database_url) as conn:
+            rows = conn.execute(
+                sql.SQL(
+                    "SELECT session_id, (array_agg(question ORDER BY created_at ASC))[1], "
+                    "MIN(created_at), MAX(created_at), COUNT(*) "
+                    "FROM {}.agent_traces GROUP BY session_id "
+                    "ORDER BY MAX(created_at) DESC LIMIT %s"
+                ).format(self._schema),
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "session_id": session_id,
+                "title": title,
+                "created_at": created.isoformat(),
+                "updated_at": updated.isoformat(),
+                "turns": turns,
+            }
+            for session_id, title, created, updated, turns in rows
+        ]
+
+    def delete_session(self, session_id: str) -> int:
+        """删除某个会话的全部轨迹，返回删除条数。"""
+        with connect(self._database_url) as conn:
+            cur = conn.execute(
+                sql.SQL("DELETE FROM {}.agent_traces WHERE session_id = %s").format(self._schema),
+                (session_id,),
+            )
+            return cur.rowcount
+
     def get(self, trace_id: str) -> dict[str, Any] | None:
         with connect(self._database_url) as conn:
             row = conn.execute(
