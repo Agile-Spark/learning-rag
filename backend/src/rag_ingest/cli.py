@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from rag_ingest.config import ConfigError, load_settings
 from rag_ingest.db.connect import connect
 from rag_ingest.db.schema import SchemaError, drop_schema, init_schema, schema_exists
+from rag_ingest.identity import current_doc_key, internal_control_doc_key
+from rag_ingest.parse import parse_pdf
 from rag_ingest.schema_bind import assert_schema_binding
 from rag_ingest.store.pgvector import PgVectorStore
 
@@ -62,6 +65,42 @@ def cmd_status() -> int:
     return 0
 
 
+def cmd_parse(path_str: str) -> int:
+    settings = load_settings()
+    path = Path(path_str)
+    if not path.is_file():
+        raise ConfigError(f"找不到 PDF：{path}")
+    kind = path.parent.name
+    if kind not in {"现行制度", "内控与评价报告"}:
+        raise ConfigError("parse 需要位于 现行制度/ 或 内控与评价报告/ 下的 PDF。")
+    if kind == "现行制度":
+        doc_key = current_doc_key(path.name)
+        version_date = "unknown"
+    else:
+        version_date = path.name[:10] if len(path.name) >= 10 else "unknown"
+        doc_key = internal_control_doc_key(path.name, path.stem, version_date)
+    chunks, ocr_needed, digest = parse_pdf(
+        path,
+        kind=kind,
+        title=path.stem,
+        version_date=version_date,
+        doc_key=doc_key,
+        source_path=str(path.relative_to(settings.company_root))
+        if settings.company_root in path.parents
+        else path.name,
+    )
+    payload = {
+        "path": str(path),
+        "chunks": len(chunks),
+        "ocr_needed": ocr_needed,
+        "content_sha256": digest,
+        "sample_metadata": chunks[0].metadata if chunks else {},
+        "max_chunk_chars": max((len(chunk.text) for chunk in chunks), default=0),
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_drop_schema(name: str) -> int:
     settings = load_settings()
     if name != "ingest_fake_1024":
@@ -91,6 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status")
     drop = sub.add_parser("drop-schema")
     drop.add_argument("--name", required=True)
+    parse = sub.add_parser("parse")
+    parse.add_argument("--path", required=True)
     return parser
 
 
@@ -104,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status()
         if args.command == "drop-schema":
             return cmd_drop_schema(args.name)
+        if args.command == "parse":
+            return cmd_parse(args.path)
         parser.error(f"未知命令：{args.command}")
         return 2
     except (ConfigError, SchemaError) as exc:
