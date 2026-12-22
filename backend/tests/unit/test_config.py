@@ -140,11 +140,18 @@ def test_default_schema_derived_from_model_and_dim(
     assert load_settings().schema == "ingest_bge_m3_1024"
 
 
-def test_fake_schema_rejected_at_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("value", ["ingest_fake_1024", "ingest_test_abc", "anything"])
+def test_removed_rag_schema_is_ignored_with_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    value: str,
+) -> None:
     _set_valid_env(monkeypatch, tmp_path)
-    monkeypatch.setenv("RAG_SCHEMA", "ingest_fake_1024")
-    with pytest.raises(ConfigError, match="遗留"):
-        load_settings()
+    monkeypatch.setenv("RAG_SCHEMA", value)
+    settings = load_settings()
+    assert settings.schema == "ingest_bge_m3_1024"
+    assert "RAG_SCHEMA" in caplog.text
 
 
 def test_removed_embed_backend_is_ignored_with_warning(

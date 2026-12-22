@@ -68,11 +68,11 @@ class _EnvValues(BaseSettings):
     database_url: str | None = None
     rag_data_dir: str | None = None
     rag_model_cache: str | None = None
-    rag_schema: str | None = None
     rag_embed_device: str | None = None
     rag_embed_batch_size: str | None = None
-    # 已移除的选项：M2 起运行时只有 BGE-M3。仍被设置时给出提示，不生效。
+    # 已移除的选项：M2 起运行时只有 BGE-M3，schema 由模型名与维度推导。仍被设置时只警告，不生效。
     rag_embed_backend: str | None = None
+    rag_schema: str | None = None
 
 
 def backend_dir() -> Path:
@@ -133,9 +133,11 @@ def load_settings() -> Settings:
         logger.warning(
             "RAG_EMBED_BACKEND 已移除，M2 起运行时只使用 %s，该变量被忽略。", REAL_MODEL_NAME
         )
+    if (values.rag_schema or "").strip():
+        logger.warning("RAG_SCHEMA 已移除，运行时 schema 固定由模型名与维度推导，该变量被忽略。")
     from rag_ingest.schema_bind import assert_schema_binding, default_schema
 
-    schema = (values.rag_schema or "").strip() or default_schema(REAL_MODEL_NAME, EMBEDDING_DIM)
+    schema = default_schema(REAL_MODEL_NAME, EMBEDDING_DIM)
     assert_schema_binding(schema, REAL_MODEL_NAME, EMBEDDING_DIM)
     device = (values.rag_embed_device or "").strip().lower() or DEFAULT_EMBED_DEVICE
     if device not in EMBED_DEVICES:

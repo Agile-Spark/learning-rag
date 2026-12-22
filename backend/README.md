@@ -23,7 +23,7 @@ uv sync
 | `DATABASE_URL` | 必填，无默认值。缺失即报错。 |
 | `RAG_DATA_DIR` | 必填，指向主检出 `data/`。路径不存在即报错。 |
 | `RAG_MODEL_CACHE` | 必填，指向主检出 `models/`。BGE-M3 权重目录为 `$RAG_MODEL_CACHE/BAAI/bge-m3`，只从本地加载，不联网下载。路径不存在即报错。 |
-| `RAG_SCHEMA` | 可选。默认由模型名与维度推导为 `ingest_bge_m3_1024`。写入前校验模型名与维度；`ingest_fake_1024`（M1 遗留）不可写。 |
+| `RAG_SCHEMA` | 已移除。运行时 schema 固定由 `BAAI/bge-m3` 与 1024 推导为 `ingest_bge_m3_1024`，不能覆盖；若仍被设置，只在日志里警告并忽略。测试需要临时 schema 时由夹具显式传入，不经运行时配置。写入前仍校验模型名与维度；`ingest_fake_1024`（M1 遗留）不可写，也不接入导入路径。 |
 | `RAG_EMBED_DEVICE` | 可选，`auto`、`mps` 或 `cpu`，默认 `auto`：优先 MPS，MPS 不可用或失败则回退 CPU 并在 stderr 日志说明。 |
 | `RAG_EMBED_BATCH_SIZE` | 可选，默认 `8`。实测 8/16/32：MPS 下 2440 块耗时 43.6/42.1/42.3 秒，进程峰值内存占用约 4.1/5.2/6.3 GB（含 MPS 统一内存），耗时几乎不变，故取最省内存的 8。 |
 | `RAG_EMBED_BACKEND` | 已移除。若仍被设置，只在日志里提示并忽略。 |
