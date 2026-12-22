@@ -65,9 +65,7 @@ class PipelineConfig:
         # self.parsed_reports_path = self.debug_data_path / self.parsed_reports_dirname
         # self.parsed_reports_debug_path = self.debug_data_path / self.parsed_reports_debug_dirname
         # self.merged_reports_path = self.debug_data_path / self.merged_reports_dirname
-        self.reports_markdown_path = (
-            self.debug_data_path / self.reports_markdown_dirname
-        )
+        self.reports_markdown_path = self.debug_data_path / self.reports_markdown_dirname
 
 
 @dataclass
@@ -95,7 +93,7 @@ class Pipeline:
         subset_name: str = "subset.csv",
         questions_file_name: str = "questions.json",
         pdf_reports_dir_name: str = "pdf_reports",
-        run_config: RunConfig = RunConfig(),
+        run_config: RunConfig = RunConfig(),  # noqa: B008  保持原有默认值语义
     ):
         """初始化 RAG 主流程并准备路径与问题数据。
 
@@ -149,7 +147,7 @@ class Pipeline:
 
         if json_path.exists() and not csv_path.exists():
             try:
-                with open(json_path, "r") as f:
+                with open(json_path) as f:
                     data = json.load(f)
 
                 df = pd.DataFrame(data)
@@ -256,9 +254,7 @@ class Pipeline:
         bm25_ingestor.process_reports(input_dir, output_file)
         print(f"BM25 database created at {output_file}")
 
-    def parse_pdf_reports(
-        self, parallel: bool = True, chunk_size: int = 2, max_workers: int = 10
-    ):
+    def parse_pdf_reports(self, parallel: bool = True, chunk_size: int = 2, max_workers: int = 10):
         """解析 PDF 报告，可按配置走并行流程。
 
         参数:
@@ -270,9 +266,7 @@ class Pipeline:
             无
         """
         if parallel:
-            self.parse_pdf_reports_parallel(
-                chunk_size=chunk_size, max_workers=max_workers
-            )
+            self.parse_pdf_reports_parallel(chunk_size=chunk_size, max_workers=max_workers)
 
     def process_parsed_reports(self):
         """对已解析报告执行分块并创建向量库。"""

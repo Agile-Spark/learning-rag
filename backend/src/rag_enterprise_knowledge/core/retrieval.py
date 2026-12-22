@@ -51,7 +51,7 @@ class BM25Retriever:
         """
         document_path = None
         for path in self.documents_dir.glob("*.json"):
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 doc = json.load(f)
                 if doc["metainfo"]["company_name"] == company_name:
                     document_path = path
@@ -137,9 +137,7 @@ class VectorRetriever:
         """
         load_dotenv()
         if self.embedding_provider == "openai":
-            llm = OpenAI(
-                api_key=os.getenv("OPENAI_API_KEY"), timeout=None, max_retries=2
-            )
+            llm = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=None, max_retries=2)
             return llm
         elif self.embedding_provider == "dashscope":
             import dashscope
@@ -159,9 +157,7 @@ class VectorRetriever:
             浮点数嵌入向量列表
         """
         if self.embedding_provider == "openai":
-            embedding = self.llm.embeddings.create(
-                input=text, model="text-embedding-3-large"
-            )
+            embedding = self.llm.embeddings.create(input=text, model="text-embedding-3-large")
             return embedding.data[0].embedding
         elif self.embedding_provider == "dashscope":
             import dashscope
@@ -176,10 +172,7 @@ class VectorRetriever:
                     )
                 return emb["embedding"]
             elif "output" in rsp and "embedding" in rsp["output"]:
-                if (
-                    rsp["output"]["embedding"] is None
-                    or len(rsp["output"]["embedding"]) == 0
-                ):
+                if rsp["output"]["embedding"] is None or len(rsp["output"]["embedding"]) == 0:
                     raise RuntimeError("DashScope返回的embedding为空")
                 return rsp["output"]["embedding"]
             else:
@@ -214,16 +207,14 @@ class VectorRetriever:
         all_documents_paths = list(self.documents_dir.glob("*.json"))
         for document_path in all_documents_paths:
             try:
-                with open(document_path, "r", encoding="utf-8") as f:
+                with open(document_path, encoding="utf-8") as f:
                     document = json.load(f)
             except Exception as e:
                 _log.error(f"Error loading JSON from {document_path.name}: {e}")
                 continue
             sha1 = document.get("metainfo", {}).get("sha1", None)
             if not sha1:
-                _log.warning(
-                    f"No sha1 found in metainfo for document {document_path.name}"
-                )
+                _log.warning(f"No sha1 found in metainfo for document {document_path.name}")
                 continue
             faiss_path = self.vector_db_dir / f"{sha1}.faiss"
             if not faiss_path.exists():
@@ -252,9 +243,7 @@ class VectorRetriever:
             四舍五入到 4 位小数的相似度标量
         """
         llm = VectorRetriever.set_up_llm()
-        embeddings = llm.embeddings.create(
-            input=[str1, str2], model="text-embedding-3-large"
-        )
+        embeddings = llm.embeddings.create(input=[str1, str2], model="text-embedding-3-large")
         embedding1 = embeddings.data[0].embedding
         embedding2 = embeddings.data[1].embedding
         similarity_score = np.dot(embedding1, embedding2) / (
@@ -287,9 +276,9 @@ class VectorRetriever:
         for report in self.all_dbs:
             document = report.get("document", {})
             metainfo = document.get("metainfo", {})
-            if metainfo.get(
-                "company_name"
-            ) == company_name or company_name in metainfo.get("file_name", ""):
+            if metainfo.get("company_name") == company_name or company_name in metainfo.get(
+                "file_name", ""
+            ):
                 target_report = report
                 break
         if target_report is None:
@@ -311,7 +300,7 @@ class VectorRetriever:
         distances, indices = vector_db.search(x=embedding_array, k=actual_top_n)
         retrieval_results = []
         seen_pages = set()
-        for distance, index in zip(distances[0], indices[0]):
+        for distance, index in zip(distances[0], indices[0], strict=False):
             distance = round(float(distance), 4)
             chunk = chunks[index]
             parent_page = None

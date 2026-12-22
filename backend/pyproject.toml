@@ -72,14 +72,17 @@ select = ["E", "F", "I", "UP", "B"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-# 示例入口需先改 sys.path 再本地 import
-"src/rag_recall/**/main*.py" = ["E402"]
+# 示例入口需先改 sys.path（或先下载模型）再本地 import，属于有意为之
+"src/rag_recall/**/*.py" = ["E402"]
 "src/rag_embedding/**/main.py" = ["E402"]
+"src/rag_rerank/*.py" = ["E402"]
+"src/rag_enterprise_knowledge/app/streamlit_ui.py" = ["E402"]
 
 [dependency-groups]
 dev = [
     "httpx>=0.27.2",
     "pytest>=9.2.0",
+    "ruff>=0.17.8",
 ]
 
 [tool.pytest.ini_options]

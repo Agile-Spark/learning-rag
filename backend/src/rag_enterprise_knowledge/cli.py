@@ -24,9 +24,7 @@ def download_models():
     default=True,
     help="Run parsing in parallel or sequential mode",
 )
-@click.option(
-    "--chunk-size", default=2, help="Number of PDFs to process in each worker"
-)
+@click.option("--chunk-size", default=2, help="Number of PDFs to process in each worker")
 @click.option("--max-workers", default=10, help="Number of parallel worker processes")
 def parse_pdfs(parallel, chunk_size, max_workers):
     """解析工作目录下的 PDF 年报报告。
@@ -45,15 +43,11 @@ def parse_pdfs(parallel, chunk_size, max_workers):
     click.echo(
         f"Parsing PDFs (parallel={parallel}, chunk_size={chunk_size}, max_workers={max_workers})"
     )
-    pipeline.parse_pdf_reports(
-        parallel=parallel, chunk_size=chunk_size, max_workers=max_workers
-    )
+    pipeline.parse_pdf_reports(parallel=parallel, chunk_size=chunk_size, max_workers=max_workers)
 
 
 @cli.command()
-@click.option(
-    "--max-workers", default=10, help="Number of workers for table serialization"
-)
+@click.option("--max-workers", default=10, help="Number of workers for table serialization")
 def serialize_tables(max_workers):
     """对已解析报告中的表格进行序列化处理。
 

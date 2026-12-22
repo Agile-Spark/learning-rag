@@ -103,9 +103,7 @@ class MultiQueryChatPDF:
         variants = [q.strip() for q in response.strip().split("\n") if q.strip()]
         return [query] + variants[:num_queries]
 
-    def multi_query_search(
-        self, query: str, *, k: int = 4, num_queries: int = 3
-    ) -> list[Document]:
+    def multi_query_search(self, query: str, *, k: int = 4, num_queries: int = 3) -> list[Document]:
         """对多条查询变体分别检索并合并去重。
 
         参数:

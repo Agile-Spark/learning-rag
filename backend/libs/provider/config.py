@@ -115,9 +115,7 @@ def get_api_key(config: ProviderConfig) -> str:
         if value and value.strip():
             return value.strip()
     names = " / ".join(config.api_key_envs)
-    raise ValueError(
-        f"未找到 {config.name} 的 API Key，请在 .env 中设置其一: {names}"
-    )
+    raise ValueError(f"未找到 {config.name} 的 API Key，请在 .env 中设置其一: {names}")
 
 
 def get_base_url(config: ProviderConfig, override: str | None = None) -> str:

@@ -22,8 +22,7 @@ from core.api_request_parallel_processor import process_api_requests_from_file
 
 class BaseOpenaiProcessor:
     def __init__(self):
-        """初始化 OpenAI 客户端与默认模型配置。
-        """
+        """初始化 OpenAI 客户端与默认模型配置。"""
         self.llm = self.set_up_llm()
         self.default_model = "gpt-4o-2024-08-06"
 
@@ -118,8 +117,7 @@ class BaseOpenaiProcessor:
 
 class BaseIBMAPIProcessor:
     def __init__(self):
-        """初始化 IBM RAG API 的令牌与默认模型。
-        """
+        """初始化 IBM RAG API 的令牌与默认模型。"""
         load_dotenv()
         self.api_token = os.getenv("IBM_API_KEY")
         self.base_url = "https://rag.timetoact.at/ibm"
@@ -252,9 +250,7 @@ class BaseIBMAPIProcessor:
             self.response_data = {
                 "model": completion.get("model_id"),
                 "input_tokens": completion.get("results")[0].get("input_token_count"),
-                "output_tokens": completion.get("results")[0].get(
-                    "generated_token_count"
-                ),
+                "output_tokens": completion.get("results")[0].get("generated_token_count"),
             }
             print(self.response_data)
             if is_structured and response_format is not None:
@@ -274,9 +270,7 @@ class BaseIBMAPIProcessor:
                         repaired_json = repair_json(reparsed)
                         reparsed_dict = json.loads(repaired_json)
                         try:
-                            validated_data = response_format.model_validate(
-                                reparsed_dict
-                            )
+                            validated_data = response_format.model_validate(reparsed_dict)
                             print("Reparsing successful!")
                             content = validated_data.model_dump()
                             return content
@@ -320,8 +314,7 @@ class BaseIBMAPIProcessor:
 
 class BaseGeminiProcessor:
     def __init__(self):
-        """初始化 Gemini SDK 与默认模型。
-        """
+        """初始化 Gemini SDK 与默认模型。"""
         self.llm = self._set_up_llm()
         self.default_model = "gemini-2.0-flash-001"
 
@@ -340,8 +333,7 @@ class BaseGeminiProcessor:
         return genai
 
     def list_available_models(self) -> None:
-        """打印支持文本生成的 Gemini 模型及 token 限额。
-        """
+        """打印支持文本生成的 Gemini 模型及 token 限额。"""
         print("Available models for text generation:")
         for model in self.llm.list_models():
             if "generateContent" in model.supported_generation_methods:
@@ -380,9 +372,7 @@ class BaseGeminiProcessor:
             Gemini API 的生成响应对象
         """
         try:
-            return model.generate_content(
-                human_content, generation_config=generation_config
-            )
+            return model.generate_content(human_content, generation_config=generation_config)
         except Exception as e:
             if getattr(e, "_attempt_number", 0) == 3:
                 print(f"\nRetry failed. Error: {e!s}\n")
@@ -484,9 +474,7 @@ class BaseGeminiProcessor:
         )
 
         try:
-            response = self._generate_with_retry(
-                model_instance, prompt, generation_config
-            )
+            response = self._generate_with_retry(model_instance, prompt, generation_config)
 
             self.response_data = {
                 "model": response.model_version,
@@ -500,13 +488,11 @@ class BaseGeminiProcessor:
 
             return response.text
         except Exception as e:
-            raise Exception(f"API request failed after retries: {e!s}")
+            raise Exception(f"API request failed after retries: {e!s}") from e
 
 
 class APIProcessor:
-    def __init__(
-        self, provider: Literal["openai", "ibm", "gemini", "dashscope"] = "dashscope"
-    ):
+    def __init__(self, provider: Literal["openai", "ibm", "gemini", "dashscope"] = "dashscope"):
         """按提供方选择底层 LLM 处理器。
 
         参数:
@@ -576,9 +562,7 @@ class APIProcessor:
         返回:
             含 step_by_step_analysis 与 final_answer 等的字典
         """
-        system_prompt, response_format, user_prompt = self._build_rag_context_prompts(
-            schema
-        )
+        system_prompt, response_format, user_prompt = self._build_rag_context_prompts(schema)
 
         answer_dict = self.processor.send_message(
             model=model,
@@ -590,10 +574,7 @@ class APIProcessor:
         self.response_data = self.processor.response_data
 
         # DashScope 等返回可能缺少 step_by_step_analysis，需兜底为统一字段
-        if (
-            not isinstance(answer_dict, dict)
-            or "step_by_step_analysis" not in answer_dict
-        ):
+        if not isinstance(answer_dict, dict) or "step_by_step_analysis" not in answer_dict:
             if isinstance(answer_dict, dict) and "final_answer" in answer_dict:
                 final_answer_content = answer_dict.get("final_answer", "N/A")
 
@@ -605,20 +586,14 @@ class APIProcessor:
                         answer_dict = structured_data
                     except json.JSONDecodeError:
                         answer_dict = {
-                            "step_by_step_analysis": answer_dict.get(
-                                "step_by_step_analysis", ""
-                            ),
-                            "reasoning_summary": answer_dict.get(
-                                "reasoning_summary", ""
-                            ),
+                            "step_by_step_analysis": answer_dict.get("step_by_step_analysis", ""),
+                            "reasoning_summary": answer_dict.get("reasoning_summary", ""),
                             "relevant_pages": answer_dict.get("relevant_pages", []),
                             "final_answer": answer_dict.get("final_answer", "N/A"),
                         }
                 else:
                     answer_dict = {
-                        "step_by_step_analysis": answer_dict.get(
-                            "step_by_step_analysis", ""
-                        ),
+                        "step_by_step_analysis": answer_dict.get("step_by_step_analysis", ""),
                         "reasoning_summary": answer_dict.get("reasoning_summary", ""),
                         "relevant_pages": answer_dict.get("relevant_pages", []),
                         "final_answer": answer_dict.get("final_answer", "N/A"),
@@ -641,9 +616,7 @@ class APIProcessor:
         返回:
             (system_prompt, response_format, user_prompt) 三元组
         """
-        use_schema_prompt = (
-            True if self.provider == "ibm" or self.provider == "gemini" else False
-        )
+        use_schema_prompt = True if self.provider == "ibm" or self.provider == "gemini" else False
 
         if schema == "name":
             system_prompt = (
@@ -826,7 +799,7 @@ class AsyncOpenaiProcessor:
             last_count = 0
             while True:
                 try:
-                    with open(save_filepath, "r") as f:
+                    with open(save_filepath) as f:
                         current_count = sum(1 for _ in f)
                         if current_count > last_count:
                             if progress_callback:
@@ -865,7 +838,7 @@ class AsyncOpenaiProcessor:
 
         await process_with_progress()
 
-        with open(save_filepath, "r") as f:
+        with open(save_filepath) as f:
             validated_data_list = []
             results = []
             for line_number, line in enumerate(f, start=1):
@@ -873,9 +846,7 @@ class AsyncOpenaiProcessor:
                 try:
                     result = json.loads(raw_line)
                 except json.JSONDecodeError:
-                    print(
-                        f"[ERROR] Line {line_number}: Failed to load JSON from line: {raw_line}"
-                    )
+                    print(f"[ERROR] Line {line_number}: Failed to load JSON from line: {raw_line}")
                     continue
 
                 finish_reason = result[1]["choices"][0].get("finish_reason", "")
@@ -889,9 +860,7 @@ class AsyncOpenaiProcessor:
                     answer_parsed = json.loads(answer_content)
                     answer = response_format(**answer_parsed).model_dump()
                 except Exception as e:
-                    print(
-                        f"[ERROR] Line {line_number}: Failed to parse answer JSON. Error: {e}."
-                    )
+                    print(f"[ERROR] Line {line_number}: Failed to parse answer JSON. Error: {e}.")
                     answer = ""
 
                 results.append(
@@ -913,7 +882,7 @@ class AsyncOpenaiProcessor:
         if not preserve_results:
             os.remove(save_filepath)
         else:
-            with open(save_filepath, "r") as f:
+            with open(save_filepath) as f:
                 results = [json.loads(line) for line in f]
 
             sorted_results = sorted(results, key=lambda x: x[2]["original_index"])
@@ -928,8 +897,7 @@ class AsyncOpenaiProcessor:
 
 class BaseDashscopeProcessor:
     def __init__(self):
-        """从环境变量加载 DashScope API Key 并设置默认模型。
-        """
+        """从环境变量加载 DashScope API Key 并设置默认模型。"""
         dashscope.api_key = os.getenv("DASHSCOPE_API_KEY")
         self.default_model = "qwen-turbo-latest"
 

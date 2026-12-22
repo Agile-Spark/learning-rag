@@ -44,7 +44,7 @@ class BM25Ingestor:
         all_report_paths = list(all_reports_dir.glob("*.json"))
 
         for report_path in tqdm(all_report_paths, desc="Processing reports for BM25"):
-            with open(report_path, "r", encoding="utf-8") as f:
+            with open(report_path, encoding="utf-8") as f:
                 report_data = json.load(f)
 
             text_chunks = [chunk["text"] for chunk in report_data["content"]["chunks"]]
@@ -98,18 +98,12 @@ class VectorDBIngestor:
         LOG_FILE = "embedding_error.log"
         for i in range(0, len(text_chunks), MAX_BATCH_SIZE):
             batch = text_chunks[i : i + MAX_BATCH_SIZE]
-            resp = TextEmbedding.call(
-                model=TextEmbedding.Models.text_embedding_v1, input=batch
-            )
+            resp = TextEmbedding.call(model=TextEmbedding.Models.text_embedding_v1, input=batch)
             if "output" in resp and "embeddings" in resp["output"]:
                 print("11111111")
                 for emb in resp["output"]["embeddings"]:
                     if emb["embedding"] is None or len(emb["embedding"]) == 0:
-                        error_text = (
-                            batch[emb.text_index]
-                            if hasattr(emb, "text_index")
-                            else None
-                        )
+                        error_text = batch[emb.text_index] if hasattr(emb, "text_index") else None
                         with open(LOG_FILE, "a", encoding="utf-8") as f:
                             f.write(
                                 f"DashScope返回的embedding为空，text_index={getattr(emb, 'text_index', None)}，文本内容如下：\n{error_text}\n{'-' * 60}\n"
@@ -119,10 +113,7 @@ class VectorDBIngestor:
                         )
                     embeddings.append(emb["embedding"])
             elif "output" in resp and "embedding" in resp["output"]:
-                if (
-                    resp["output"]["embedding"] is None
-                    or len(resp["output"]["embedding"]) == 0
-                ):
+                if resp["output"]["embedding"] is None or len(resp["output"]["embedding"]) == 0:
                     print("22222222")
                     with open(LOG_FILE, "a", encoding="utf-8") as f:
                         f.write(
@@ -130,9 +121,7 @@ class VectorDBIngestor:
                                 batch[0] if batch else None, "-" * 60
                             )
                         )
-                    raise RuntimeError(
-                        f"DashScope返回的embedding为空，文本内容已写入 {LOG_FILE}"
-                    )
+                    raise RuntimeError(f"DashScope返回的embedding为空，文本内容已写入 {LOG_FILE}")
                 embeddings.append(resp.output.embedding)
             else:
                 print("33333333")
@@ -184,14 +173,12 @@ class VectorDBIngestor:
         output_dir.mkdir(parents=True, exist_ok=True)
 
         for report_path in tqdm(all_report_paths, desc="Processing reports for FAISS"):
-            with open(report_path, "r", encoding="utf-8") as f:
+            with open(report_path, encoding="utf-8") as f:
                 report_data = json.load(f)
             index = self._process_report(report_data)
             sha1 = report_data["metainfo"].get("sha1", "")
             if not sha1:
-                raise ValueError(
-                    f"分块报告 {report_path} 缺少 sha1 字段，无法保存 faiss 文件！"
-                )
+                raise ValueError(f"分块报告 {report_path} 缺少 sha1 字段，无法保存 faiss 文件！")
             faiss_file_path = output_dir / f"{sha1}.faiss"
             faiss.write_index(index, str(faiss_file_path))
 

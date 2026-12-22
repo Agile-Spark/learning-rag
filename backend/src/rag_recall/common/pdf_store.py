@@ -34,9 +34,7 @@ def extract_text_with_page_numbers(pdf: PdfReader) -> tuple[str, list[int]]:
     return text, char_page_mapping
 
 
-def _build_page_info(
-    text: str, chunks: list[str], char_page_mapping: list[int]
-) -> dict[str, int]:
+def _build_page_info(text: str, chunks: list[str], char_page_mapping: list[int]) -> dict[str, int]:
     """为每个 chunk 推断归属页码（取块内出现最多的页）。"""
     page_info: dict[str, int] = {}
     current_pos = 0
@@ -168,9 +166,7 @@ class PDFKnowledgeStore:
                 pickle.dump(chunks, f)
             print(f"chunks 已保存到: {path / 'chunks.pkl'}")
 
-    def load(
-        self, load_path: str | Path, *, load_chunks: bool = False
-    ) -> tuple[FAISS, list[str]]:
+    def load(self, load_path: str | Path, *, load_chunks: bool = False) -> tuple[FAISS, list[str]]:
         """从磁盘加载向量库与页码信息。
 
         参数:

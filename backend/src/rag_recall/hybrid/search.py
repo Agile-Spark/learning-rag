@@ -70,19 +70,13 @@ class HybridRetriever:
         max_bm25 = max(bm25_scores) if max(bm25_scores) > 0 else 1
         bm25_scores_normalized = [s / max_bm25 for s in bm25_scores]
 
-        vector_results = self.vectorstore.similarity_search_with_score(
-            query, k=len(self.chunks)
-        )
+        vector_results = self.vectorstore.similarity_search_with_score(query, k=len(self.chunks))
         vector_scores: dict[int, float] = {}
-        max_distance = (
-            max(score for _, score in vector_results) if vector_results else 1
-        )
+        max_distance = max(score for _, score in vector_results) if vector_results else 1
         for doc, distance in vector_results:
             idx = self.chunk_to_idx.get(doc.page_content)
             if idx is not None:
-                vector_scores[idx] = (
-                    1 - (distance / max_distance) if max_distance > 0 else 0
-                )
+                vector_scores[idx] = 1 - (distance / max_distance) if max_distance > 0 else 0
 
         hybrid_scores = []
         for idx in range(len(self.chunks)):

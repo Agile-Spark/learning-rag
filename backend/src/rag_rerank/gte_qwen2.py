@@ -2,9 +2,7 @@
 
 from modelscope import snapshot_download
 
-model_dir = snapshot_download(
-    "iic/gte_Qwen2-1.5B-instruct", cache_dir="/root/autodl-tmp/models"
-)
+model_dir = snapshot_download("iic/gte_Qwen2-1.5B-instruct", cache_dir="/root/autodl-tmp/models")
 
 from sentence_transformers import SentenceTransformer
 

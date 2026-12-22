@@ -157,10 +157,7 @@ class LLMReranker:
             含 block_rankings 列表的字典，或与块数对应的评分结构
         """
         formatted_blocks = "\n\n---\n\n".join(
-            [
-                f'Block {i + 1}:\n\n"""\n{text}\n"""'
-                for i, text in enumerate(retrieved_documents)
-            ]
+            [f'Block {i + 1}:\n\n"""\n{text}\n"""' for i, text in enumerate(retrieved_documents)]
         )
         user_prompt = (
             f'Here is the query: "{query}"\n\n'
@@ -205,8 +202,7 @@ class LLMReranker:
                 content = rsp["output"]["choices"][0]["message"]["content"]
                 return {
                     "block_rankings": [
-                        {"relevance_score": 0.0, "reasoning": content}
-                        for _ in retrieved_documents
+                        {"relevance_score": 0.0, "reasoning": content} for _ in retrieved_documents
                     ]
                 }
             else:
@@ -254,8 +250,7 @@ class LLMReranker:
                 doc_with_score = doc.copy()
                 doc_with_score["relevance_score"] = ranking["relevance_score"]
                 doc_with_score["combined_score"] = round(
-                    llm_weight * ranking["relevance_score"]
-                    + vector_weight * doc["distance"],
+                    llm_weight * ranking["relevance_score"] + vector_weight * doc["distance"],
                     4,
                 )
                 return doc_with_score
@@ -286,9 +281,7 @@ class LLMReranker:
                     )
                     for i in range(len(block_rankings), len(batch)):
                         doc = batch[i]
-                        print(
-                            f"Missing ranking for document on page {doc.get('page', 'unknown')}:"
-                        )
+                        print(f"Missing ranking for document on page {doc.get('page', 'unknown')}:")
                         print(f"Text preview: {doc['text'][:100]}...\n")
 
                     for _ in range(len(batch) - len(block_rankings)):
@@ -299,12 +292,11 @@ class LLMReranker:
                             }
                         )
 
-                for doc, rank in zip(batch, block_rankings):
+                for doc, rank in zip(batch, block_rankings, strict=False):
                     doc_with_score = doc.copy()
                     doc_with_score["relevance_score"] = rank["relevance_score"]
                     doc_with_score["combined_score"] = round(
-                        llm_weight * rank["relevance_score"]
-                        + vector_weight * doc["distance"],
+                        llm_weight * rank["relevance_score"] + vector_weight * doc["distance"],
                         4,
                     )
                     results.append(doc_with_score)

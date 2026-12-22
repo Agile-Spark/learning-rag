@@ -11,9 +11,7 @@ import numpy as np
 from libs.provider import LLMProvider, create_provider
 
 # 网关无 embedding 通道时的本地默认模型（中英多语，体积较小）
-_DEFAULT_LOCAL_EMBEDDING_MODEL = (
-    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-)
+_DEFAULT_LOCAL_EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 
 class _LocalEmbedder:
@@ -63,9 +61,7 @@ class KnowledgeBaseVersionManager:
 
         provider_name = provider if isinstance(provider, str) else provider.name
         if isinstance(provider, str) and provider.lower() == "local":
-            self._local_embedder = _LocalEmbedder(
-                embedding_model or _DEFAULT_LOCAL_EMBEDDING_MODEL
-            )
+            self._local_embedder = _LocalEmbedder(embedding_model or _DEFAULT_LOCAL_EMBEDDING_MODEL)
             self.embedding_model = self._local_embedder.model_name
             self.embedding_dim = self._local_embedder.embedding_dim
         else:
@@ -191,16 +187,12 @@ class KnowledgeBaseVersionManager:
             含 total_chunks、total_content_length、average_chunk_length 的字典
         """
         total_chunks = len(knowledge_base)
-        total_content_length = sum(
-            len(chunk.get("content", "")) for chunk in knowledge_base
-        )
+        total_content_length = sum(len(chunk.get("content", "")) for chunk in knowledge_base)
 
         return {
             "total_chunks": total_chunks,
             "total_content_length": total_content_length,
-            "average_chunk_length": total_content_length / total_chunks
-            if total_chunks > 0
-            else 0,
+            "average_chunk_length": total_content_length / total_chunks if total_chunks > 0 else 0,
         }
 
     def compare_versions(self, version1_name, version2_name):
@@ -227,9 +219,7 @@ class KnowledgeBaseVersionManager:
             "version2": version2_name,
             "comparison_date": datetime.now().isoformat(),
             "changes": self.detect_changes(kb1, kb2),
-            "statistics_comparison": self.compare_statistics(
-                v1["statistics"], v2["statistics"]
-            ),
+            "statistics_comparison": self.compare_statistics(v1["statistics"], v2["statistics"]),
         }
 
         return comparison
@@ -307,16 +297,12 @@ class KnowledgeBaseVersionManager:
                         "version1": stats1[key],
                         "version2": stats2[key],
                         "difference": stats2[key] - stats1[key],
-                        "percentage_change": (
-                            (stats2[key] - stats1[key]) / stats1[key] * 100
-                        )
+                        "percentage_change": ((stats2[key] - stats1[key]) / stats1[key] * 100)
                         if stats1[key] != 0
                         else 0,
                     }
                 elif isinstance(stats1[key], dict):
-                    comparison[key] = self.compare_dict_statistics(
-                        stats1[key], stats2[key]
-                    )
+                    comparison[key] = self.compare_dict_statistics(stats1[key], stats2[key])
 
         return comparison
 
@@ -379,9 +365,7 @@ class KnowledgeBaseVersionManager:
             response_time = (end_time - start_time).total_seconds()
             response_times.append(response_time)
 
-            is_correct = self.evaluate_retrieval_quality(
-                query, retrieved_chunks, expected_answer
-            )
+            is_correct = self.evaluate_retrieval_quality(query, retrieved_chunks, expected_answer)
             if is_correct:
                 correct_answers += 1
 
@@ -395,9 +379,7 @@ class KnowledgeBaseVersionManager:
             )
 
         accuracy = correct_answers / total_queries if total_queries > 0 else 0
-        avg_response_time = (
-            sum(response_times) / len(response_times) if response_times else 0
-        )
+        avg_response_time = sum(response_times) / len(response_times) if response_times else 0
 
         performance_metrics["overall_metrics"] = {
             "accuracy": accuracy,
@@ -433,15 +415,12 @@ class KnowledgeBaseVersionManager:
         relevant_chunks = []
         for i, doc_id in enumerate(indices[0]):
             if doc_id != -1:  # faiss 返回 -1 表示未命中
-                match = next(
-                    (item for item in metadata_store if item["id"] == doc_id), None
-                )
+                match = next((item for item in metadata_store if item["id"] == doc_id), None)
                 if match:
                     chunk = {
                         "id": match["chunk_id"],
                         "content": match["content"],
-                        "similarity_score": 1.0
-                        / (1.0 + distances[0][i]),  # L2 距离转相似度
+                        "similarity_score": 1.0 / (1.0 + distances[0][i]),  # L2 距离转相似度
                     }
                     relevant_chunks.append(chunk)
 
@@ -560,9 +539,7 @@ class KnowledgeBaseVersionManager:
             expected_answer = query_info.get("expected_answer", "")
 
             retrieved_chunks = self.retrieve_relevant_chunks(query, version_name)
-            is_passed = self.evaluate_retrieval_quality(
-                query, retrieved_chunks, expected_answer
-            )
+            is_passed = self.evaluate_retrieval_quality(query, retrieved_chunks, expected_answer)
 
             if is_passed:
                 passed_tests += 1
@@ -576,8 +553,6 @@ class KnowledgeBaseVersionManager:
                 }
             )
 
-        regression_results["pass_rate"] = (
-            passed_tests / total_tests if total_tests > 0 else 0
-        )
+        regression_results["pass_rate"] = passed_tests / total_tests if total_tests > 0 else 0
 
         return regression_results

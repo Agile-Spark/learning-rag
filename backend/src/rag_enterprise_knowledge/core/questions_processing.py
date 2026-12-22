@@ -71,9 +71,7 @@ class QuestionsProcessor:
         self.detail_counter = 0
         self._lock = threading.Lock()
 
-    def _load_questions(
-        self, questions_file_path: str | Path | None
-    ) -> list[dict[str, str]]:
+    def _load_questions(self, questions_file_path: str | Path | None) -> list[dict[str, str]]:
         """从 JSON 文件加载问题列表。
 
         参数:
@@ -84,7 +82,7 @@ class QuestionsProcessor:
         """
         if questions_file_path is None:
             return []
-        with open(questions_file_path, "r", encoding="utf-8") as file:
+        with open(questions_file_path, encoding="utf-8") as file:
             return json.load(file)
 
     def _format_retrieval_results(self, retrieval_results) -> str:
@@ -103,9 +101,7 @@ class QuestionsProcessor:
         for result in retrieval_results:
             page_number = result["page"]
             text = result["text"]
-            context_parts.append(
-                f'Text retrieved from page {page_number}: \n"""\n{text}\n"""'
-            )
+            context_parts.append(f'Text retrieved from page {page_number}: \n"""\n{text}\n"""')
 
         return "\n\n---\n\n".join(context_parts)
 
@@ -130,9 +126,7 @@ class QuestionsProcessor:
             print("警告：subset.csv 不是 utf-8 编码，自动尝试 gbk 编码...")
             self.companies_df = pd.read_csv(self.subset_path, encoding="gbk")
 
-        matching_rows = self.companies_df[
-            self.companies_df["company_name"] == company_name
-        ]
+        matching_rows = self.companies_df[self.companies_df["company_name"] == company_name]
         if matching_rows.empty:
             company_sha1 = ""
         else:
@@ -187,16 +181,12 @@ class QuestionsProcessor:
                         break
 
         if len(validated_pages) > max_pages:
-            print(
-                f"Trimming references from {len(validated_pages)} to {max_pages} pages"
-            )
+            print(f"Trimming references from {len(validated_pages)} to {max_pages} pages")
             validated_pages = validated_pages[:max_pages]
 
         return validated_pages
 
-    def get_answer_for_company(
-        self, company_name: str, question: str, schema: str
-    ) -> dict:
+    def get_answer_for_company(self, company_name: str, question: str, schema: str) -> dict:
         """针对单个公司检索上下文并调用 LLM 生成答案。
 
         参数:
@@ -250,9 +240,7 @@ class QuestionsProcessor:
             pages = answer_dict.get("relevant_pages", [])
             validated_pages = self._validate_page_references(pages, retrieval_results)
             answer_dict["relevant_pages"] = validated_pages
-            answer_dict["references"] = self._extract_references(
-                validated_pages, company_name
-            )
+            answer_dict["references"] = self._extract_references(validated_pages, company_name)
         print(f"[计时] [get_answer_for_company] 总耗时: {t6 - t0:.2f} 秒")
         return answer_dict
 
@@ -267,9 +255,7 @@ class QuestionsProcessor:
         """
         if not hasattr(self, "companies_df"):
             if self.subset_path is None:
-                raise ValueError(
-                    "subset_path must be provided to use subset extraction"
-                )
+                raise ValueError("subset_path must be provided to use subset extraction")
             # 优先尝试 utf-8，失败则尝试 gbk
             try:
                 self.companies_df = pd.read_csv(self.subset_path, encoding="utf-8")
@@ -278,9 +264,7 @@ class QuestionsProcessor:
                 self.companies_df = pd.read_csv(self.subset_path, encoding="gbk")
 
         found_companies = []
-        company_names = sorted(
-            self.companies_df["company_name"].unique(), key=len, reverse=True
-        )
+        company_names = sorted(self.companies_df["company_name"].unique(), key=len, reverse=True)
 
         for company in company_names:
             if company in question_text:
@@ -314,9 +298,7 @@ class QuestionsProcessor:
             )
             return answer_dict
         else:
-            return self.process_comparative_question(
-                question, extracted_companies, schema
-            )
+            return self.process_comparative_question(question, extracted_companies, schema)
 
     def _create_answer_detail_ref(self, answer_dict: dict, question_index: int) -> str:
         """写入答案详情并返回 JSON 引用路径。
@@ -362,12 +344,8 @@ class QuestionsProcessor:
         if print_stats:
             print("\nFinal Processing Statistics:")
             print(f"Total questions: {total_questions}")
-            print(
-                f"Errors: {error_count} ({(error_count / total_questions) * 100:.1f}%)"
-            )
-            print(
-                f"N/A answers: {na_count} ({(na_count / total_questions) * 100:.1f}%)"
-            )
+            print(f"Errors: {error_count} ({(error_count / total_questions) * 100:.1f}%)")
+            print(f"N/A answers: {na_count} ({(na_count / total_questions) * 100:.1f}%)")
             print(
                 f"Successfully answered: {success_count} ({(success_count / total_questions) * 100:.1f}%)\n"
             )
@@ -398,17 +376,13 @@ class QuestionsProcessor:
             含 questions、answer_details、statistics 的结果字典
         """
         total_questions = len(questions_list)
-        questions_with_index = [
-            {**q, "_question_index": i} for i, q in enumerate(questions_list)
-        ]
+        questions_with_index = [{**q, "_question_index": i} for i, q in enumerate(questions_list)]
         self.answer_details = [None] * total_questions
         processed_questions = []
         parallel_threads = self.parallel_requests
 
         if parallel_threads <= 1:
-            for question_data in tqdm(
-                questions_with_index, desc="Processing questions"
-            ):
+            for question_data in tqdm(questions_with_index, desc="Processing questions"):
                 processed_question = self._process_single_question(question_data)
                 processed_questions.append(processed_question)
                 if output_path:
@@ -425,9 +399,7 @@ class QuestionsProcessor:
                     with concurrent.futures.ThreadPoolExecutor(
                         max_workers=parallel_threads
                     ) as executor:
-                        batch_results = list(
-                            executor.map(self._process_single_question, batch)
-                        )
+                        batch_results = list(executor.map(self._process_single_question, batch))
                     processed_questions.extend(batch_results)
 
                     if output_path:
@@ -510,9 +482,7 @@ class QuestionsProcessor:
                     "answer_details": {"$ref": detail_ref},
                 }
         except Exception as err:
-            return self._handle_processing_error(
-                question_text, schema, err, question_index
-            )
+            return self._handle_processing_error(question_text, schema, err, question_index)
 
     def _handle_processing_error(
         self, question_text: str, schema: str, err: Exception, question_index: int
@@ -561,9 +531,7 @@ class QuestionsProcessor:
                 "answer_details": {"$ref": error_ref},
             }
 
-    def _post_process_submission_answers(
-        self, processed_questions: list[dict]
-    ) -> list[dict]:
+    def _post_process_submission_answers(self, processed_questions: list[dict]) -> list[dict]:
         """将内部结果转换为比赛提交所需的答案格式。
 
         参数:
@@ -577,24 +545,15 @@ class QuestionsProcessor:
         for q in processed_questions:
             question_text = q.get("question_text") or q.get("question")
             kind = q.get("kind") or q.get("schema")
-            value = (
-                "N/A"
-                if "error" in q
-                else (q.get("value") if "value" in q else q.get("answer"))
-            )
+            value = "N/A" if "error" in q else (q.get("value") if "value" in q else q.get("answer"))
             references = q.get("references", [])
 
             answer_details_ref = q.get("answer_details", {}).get("$ref", "")
             step_by_step_analysis = None
-            if answer_details_ref and answer_details_ref.startswith(
-                "#/answer_details/"
-            ):
+            if answer_details_ref and answer_details_ref.startswith("#/answer_details/"):
                 try:
                     index = int(answer_details_ref.split("/")[-1])
-                    if (
-                        0 <= index < len(self.answer_details)
-                        and self.answer_details[index]
-                    ):
+                    if 0 <= index < len(self.answer_details) and self.answer_details[index]:
                         step_by_step_analysis = self.answer_details[index].get(
                             "step_by_step_analysis"
                         )
@@ -651,16 +610,12 @@ class QuestionsProcessor:
                 "statistics": statistics,
             }
             output_file = Path(output_path)
-            debug_file = output_file.with_name(
-                output_file.stem + "_debug" + output_file.suffix
-            )
+            debug_file = output_file.with_name(output_file.stem + "_debug" + output_file.suffix)
             with open(debug_file, "w", encoding="utf-8") as file:
                 json.dump(result, file, ensure_ascii=False, indent=2)
 
             if submission_file:
-                submission_answers = self._post_process_submission_answers(
-                    processed_questions
-                )
+                submission_answers = self._post_process_submission_answers(processed_questions)
                 submission = {
                     "answers": submission_answers,
                     "details": pipeline_details,
@@ -723,9 +678,7 @@ class QuestionsProcessor:
             """
             sub_question = rephrased_questions.get(company)
             if not sub_question:
-                raise ValueError(
-                    f"Could not generate sub-question for company: {company}"
-                )
+                raise ValueError(f"Could not generate sub-question for company: {company}")
 
             answer_dict = self.get_answer_for_company(
                 company_name=company, question=sub_question, schema="number"
@@ -734,8 +687,7 @@ class QuestionsProcessor:
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
             future_to_company = {
-                executor.submit(process_company_question, company): company
-                for company in companies
+                executor.submit(process_company_question, company): company for company in companies
             }
 
             for future in concurrent.futures.as_completed(future_to_company):
@@ -801,9 +753,7 @@ class QuestionsProcessor:
         else:
             print("[计时] [单问] 开始多公司比较 ...")
             t2 = time.time()
-            answer_dict = self.process_comparative_question(
-                question, extracted_companies, kind
-            )
+            answer_dict = self.process_comparative_question(question, extracted_companies, kind)
             t3 = time.time()
             print(f"[计时] [单问] 多公司比较耗时: {t3 - t2:.2f} 秒")
             print(f"[计时] [单问] 总耗时: {t3 - t0:.2f} 秒")

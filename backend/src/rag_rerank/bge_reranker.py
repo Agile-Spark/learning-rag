@@ -2,15 +2,11 @@
 
 from modelscope import snapshot_download
 
-model_dir = snapshot_download(
-    "BAAI/bge-reranker-large", cache_dir="/root/autodl-tmp/models"
-)
+model_dir = snapshot_download("BAAI/bge-reranker-large", cache_dir="/root/autodl-tmp/models")
 
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-tokenizer = AutoTokenizer.from_pretrained(
-    "/root/autodl-tmp/models/BAAI/bge-reranker-large"
-)
+tokenizer = AutoTokenizer.from_pretrained("/root/autodl-tmp/models/BAAI/bge-reranker-large")
 model = AutoModelForSequenceClassification.from_pretrained(
     "/root/autodl-tmp/models/BAAI/bge-reranker-large"
 )

@@ -92,7 +92,7 @@ class PDFParser:
 
         metadata_lookup = {}
 
-        with open(csv_path, "r", encoding="utf-8") as csvfile:
+        with open(csv_path, encoding="utf-8") as csvfile:
             reader = csv.DictReader(csvfile)
             for row in reader:
                 company_name = row.get("company_name", row.get("name", "")).strip('"')
@@ -132,9 +132,7 @@ class PDFParser:
 
         return DocumentConverter(format_options=format_options)
 
-    def convert_documents(
-        self, input_doc_paths: list[Path]
-    ) -> Iterable[ConversionResult]:
+    def convert_documents(self, input_doc_paths: list[Path]) -> Iterable[ConversionResult]:
         """批量将 PDF 路径交给 Docling 执行格式转换。
 
         参数:
@@ -217,9 +215,7 @@ class PDFParser:
         normalized_data["content"] = new_content
         return normalized_data
 
-    def parse_and_export(
-        self, input_doc_paths: list[Path] = None, doc_dir: Path = None
-    ):
+    def parse_and_export(self, input_doc_paths: list[Path] = None, doc_dir: Path = None):
         """顺序转换 PDF 并导出 JSON，若有失败则抛出 RuntimeError。
 
         参数:
@@ -241,9 +237,7 @@ class PDFParser:
         elapsed_time = time.time() - start_time
 
         if failure_count > 0:
-            error_message = (
-                f"Failed converting {failure_count} out of {total_docs} documents."
-            )
+            error_message = f"Failed converting {failure_count} out of {total_docs} documents."
             failed_docs = "Paths of failed docs:\n" + "\n".join(
                 str(path) for path in input_doc_paths
             )
@@ -290,10 +284,7 @@ class PDFParser:
         if chunk_size is None:
             chunk_size = max(1, total_pdfs // optimal_workers)
 
-        chunks = [
-            input_doc_paths[i : i + chunk_size]
-            for i in range(0, total_pdfs, chunk_size)
-        ]
+        chunks = [input_doc_paths[i : i + chunk_size] for i in range(0, total_pdfs, chunk_size)]
 
         start_time = time.time()
         processed_count = 0
@@ -359,9 +350,7 @@ class JsonReportProcessor:
         assembled_report = {}
         assembled_report["metainfo"] = self.assemble_metainfo(data)
         assembled_report["content"] = self.assemble_content(data)
-        assembled_report["tables"] = self.assemble_tables(
-            conv_result.document.tables, data
-        )
+        assembled_report["tables"] = self.assemble_tables(conv_result.document.tables, data)
         assembled_report["pictures"] = self.assemble_pictures(data)
         self.debug_data(data)
         return assembled_report
@@ -529,9 +518,7 @@ class JsonReportProcessor:
                             pages[page_num] = {
                                 "page": page_num,
                                 "content": [],
-                                "page_dimensions": table_item["prov"][0].get(
-                                    "bbox", {}
-                                ),
+                                "page_dimensions": table_item["prov"][0].get("bbox", {}),
                             }
 
                         pages[page_num]["content"].append(content_item)
@@ -547,9 +534,7 @@ class JsonReportProcessor:
                             pages[page_num] = {
                                 "page": page_num,
                                 "content": [],
-                                "page_dimensions": picture_item["prov"][0].get(
-                                    "bbox", {}
-                                ),
+                                "page_dimensions": picture_item["prov"][0].get("bbox", {}),
                             }
 
                         pages[page_num]["content"].append(content_item)
@@ -618,9 +603,7 @@ class JsonReportProcessor:
 
         if len(table_data) > 1 and len(table_data[0]) > 0:
             try:
-                md_table = tabulate(
-                    table_data[1:], headers=table_data[0], tablefmt="github"
-                )
+                md_table = tabulate(table_data[1:], headers=table_data[0], tablefmt="github")
             except ValueError:
                 md_table = tabulate(
                     table_data[1:],
@@ -643,7 +626,7 @@ class JsonReportProcessor:
             图片信息字典列表
         """
         assembled_pictures = []
-        for i, picture in enumerate(data["pictures"]):
+        for _i, picture in enumerate(data["pictures"]):
             children_list = self._process_picture_block(picture, data)
 
             ref_num = picture["self_ref"].split("/")[-1]
@@ -704,7 +687,7 @@ class JsonReportProcessor:
         """
         output_dir.mkdir(parents=True, exist_ok=True)
         for report_path in reports_dir.glob("*.json"):
-            with open(report_path, "r", encoding="utf-8") as f:
+            with open(report_path, encoding="utf-8") as f:
                 report_data = json.load(f)
             processed_report = self.process_report(report_data)
             document_text = ""

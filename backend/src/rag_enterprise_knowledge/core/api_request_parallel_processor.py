@@ -72,9 +72,7 @@ async def process_api_requests_from_file(
                 if next_request is None:
                     if not queue_of_requests_to_retry.empty():
                         next_request = queue_of_requests_to_retry.get_nowait()
-                        logging.debug(
-                            f"Retrying request {next_request.task_id}: {next_request}"
-                        )
+                        logging.debug(f"Retrying request {next_request.task_id}: {next_request}")
                     elif file_not_finished:
                         try:
                             request_json = json.loads(next(requests))
@@ -89,9 +87,7 @@ async def process_api_requests_from_file(
                             )
                             status_tracker.num_tasks_started += 1
                             status_tracker.num_tasks_in_progress += 1
-                            logging.debug(
-                                f"Reading request {next_request.task_id}: {next_request}"
-                            )
+                            logging.debug(f"Reading request {next_request.task_id}: {next_request}")
                         except StopIteration:
                             logging.debug("Read file exhausted")
                             file_not_finished = False
@@ -104,8 +100,7 @@ async def process_api_requests_from_file(
                     max_requests_per_minute,
                 )
                 available_token_capacity = min(
-                    available_token_capacity
-                    + max_tokens_per_minute * seconds_since_update / 60.0,
+                    available_token_capacity + max_tokens_per_minute * seconds_since_update / 60.0,
                     max_tokens_per_minute,
                 )
                 last_update_time = current_time
@@ -140,22 +135,16 @@ async def process_api_requests_from_file(
                 seconds_since_rate_limit_error = (
                     time.time() - status_tracker.time_of_last_rate_limit_error
                 )
-                if (
-                    seconds_since_rate_limit_error
-                    < seconds_to_pause_after_rate_limit_error
-                ):
+                if seconds_since_rate_limit_error < seconds_to_pause_after_rate_limit_error:
                     remaining_seconds_to_pause = (
-                        seconds_to_pause_after_rate_limit_error
-                        - seconds_since_rate_limit_error
+                        seconds_to_pause_after_rate_limit_error - seconds_since_rate_limit_error
                     )
                     await asyncio.sleep(remaining_seconds_to_pause)
                     logging.warning(
                         f"Pausing to cool down until {time.ctime(status_tracker.time_of_last_rate_limit_error + seconds_to_pause_after_rate_limit_error)}"
                     )
 
-        logging.info(
-            f"""Parallel processing complete. Results saved to {save_filepath}"""
-        )
+        logging.info(f"""Parallel processing complete. Results saved to {save_filepath}""")
         if status_tracker.num_tasks_failed > 0:
             logging.warning(
                 f"{status_tracker.num_tasks_failed} / {status_tracker.num_tasks_started} requests failed. Errors logged to {save_filepath}."
@@ -220,17 +209,13 @@ class APIRequest:
             ) as response:
                 response = await response.json()
             if "error" in response:
-                logging.warning(
-                    f"Request {self.task_id} failed with error {response['error']}"
-                )
+                logging.warning(f"Request {self.task_id} failed with error {response['error']}")
                 status_tracker.num_api_errors += 1
                 error = response
                 if "rate limit" in response["error"].get("message", "").lower():
                     status_tracker.time_of_last_rate_limit_error = time.time()
                     status_tracker.num_rate_limit_errors += 1
-                    status_tracker.num_api_errors -= (
-                        1  # rate limit 单独计数，不计入 num_api_errors
-                    )
+                    status_tracker.num_api_errors -= 1  # rate limit 单独计数，不计入 num_api_errors
 
         except Exception as e:
             logging.warning(f"Request {self.task_id} failed with Exception {e}")
@@ -275,9 +260,7 @@ def api_endpoint_from_url(request_url):
     """
     match = re.search("^https://[^/]+/v\\d+/(.+)$", request_url)
     if match is None:
-        match = re.search(
-            r"^https://[^/]+/openai/deployments/[^/]+/(.+?)(\?|$)", request_url
-        )
+        match = re.search(r"^https://[^/]+/openai/deployments/[^/]+/(.+?)(\?|$)", request_url)
     return match[1]
 
 
@@ -354,9 +337,7 @@ def num_tokens_consumed_from_request(
                 'Expecting either string or list of strings for "inputs" field in embedding request'
             )
     else:
-        raise NotImplementedError(
-            f'API endpoint "{api_endpoint}" not implemented in this script'
-        )
+        raise NotImplementedError(f'API endpoint "{api_endpoint}" not implemented in this script')
 
 
 def task_id_generator_function():

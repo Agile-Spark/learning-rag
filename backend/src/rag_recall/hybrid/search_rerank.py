@@ -97,7 +97,7 @@ class Reranker:
         if isinstance(scores, float):
             scores = [scores]
 
-        scored_docs = sorted(zip(documents, scores), key=lambda x: x[1], reverse=True)
+        scored_docs = sorted(zip(documents, scores, strict=False), key=lambda x: x[1], reverse=True)
         results = []
         for doc, score in scored_docs:
             doc.metadata["rerank_score"] = score

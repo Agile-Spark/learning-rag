@@ -91,10 +91,7 @@ def _parse_context_string(raw: str) -> dict[str, Any]:
             raise ValueError(f"替换内容必须是对象/字典，实际为: {type(data)!r}")
         return dict(data)
 
-    raise ValueError(
-        f"无法解析替换内容: {raw!r}"
-        + (f"；原因: {last_error}" if last_error else "")
-    )
+    raise ValueError(f"无法解析替换内容: {raw!r}" + (f"；原因: {last_error}" if last_error else ""))
 
 
 def resolve_template_path(template: str | Path) -> Path | None:

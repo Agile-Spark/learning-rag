@@ -10,9 +10,7 @@ from langchain.text_splitter import RecursiveCharacterTextSplitter
 
 
 class TextSplitter:
-    def _get_serialized_tables_by_page(
-        self, tables: list[dict]
-    ) -> dict[int, list[dict]]:
+    def _get_serialized_tables_by_page(self, tables: list[dict]) -> dict[int, list[dict]]:
         """按页码分组序列化表格，便于插入对应页面的分块列表。
 
         参数:
@@ -31,8 +29,7 @@ class TextSplitter:
                 tables_by_page[page] = []
 
             table_text = "\n".join(
-                block["information_block"]
-                for block in table["serialized"]["information_blocks"]
+                block["information_block"] for block in table["serialized"]["information_blocks"]
             )
 
             tables_by_page[page].append(
@@ -65,11 +62,9 @@ class TextSplitter:
 
         tables_by_page = {}
         if serialized_tables_report_path is not None:
-            with open(serialized_tables_report_path, "r", encoding="utf-8") as f:
+            with open(serialized_tables_report_path, encoding="utf-8") as f:
                 parsed_report = json.load(f)
-            tables_by_page = self._get_serialized_tables_by_page(
-                parsed_report.get("tables", [])
-            )
+            tables_by_page = self._get_serialized_tables_by_page(parsed_report.get("tables", []))
 
         for page in file_content["content"]["pages"]:
             page_chunks = self._split_page(page)
@@ -157,7 +152,7 @@ class TextSplitter:
                 if not serialized_tables_path.exists():
                     print(f"警告：未找到 {report_path.name} 的序列化表格报告")
 
-            with open(report_path, "r", encoding="utf-8") as file:
+            with open(report_path, encoding="utf-8") as file:
                 report_data = json.load(file)
 
             updated_report = self._split_report(report_data, serialized_tables_path)
@@ -168,9 +163,7 @@ class TextSplitter:
 
         print(f"已分块处理 {len(all_report_paths)} 个文件")
 
-    def split_markdown_file(
-        self, md_path: Path, chunk_size: int = 30, chunk_overlap: int = 5
-    ):
+    def split_markdown_file(self, md_path: Path, chunk_size: int = 30, chunk_overlap: int = 5):
         """按行滑动窗口切分单个 Markdown 文件。
 
         参数:
@@ -181,7 +174,7 @@ class TextSplitter:
         返回:
             分块列表，每项含 lines（起止行号）与 text
         """
-        with open(md_path, "r", encoding="utf-8") as f:
+        with open(md_path, encoding="utf-8") as f:
             lines = f.readlines()
         chunks = []
         i = 0

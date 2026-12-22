@@ -1,4 +1,5 @@
 """企业知识库 RAG 问答 Streamlit 演示界面。"""
+
 import json
 import sys
 from pathlib import Path
@@ -28,9 +29,7 @@ st.markdown(
 
 with st.sidebar:
     st.header("查询设置")
-    user_question = st.text_area(
-        "输入问题", "请简要总结公司2022年主营业务的主要内容。", height=80
-    )
+    user_question = st.text_area("输入问题", "请简要总结公司2022年主营业务的主要内容。", height=80)
     submit_btn = st.button("生成答案", use_container_width=True)
 
 st.markdown("<h3 style='margin-top: 24px;'>检索结果</h3>", unsafe_allow_html=True)

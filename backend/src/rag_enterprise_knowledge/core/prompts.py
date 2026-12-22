@@ -7,9 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
-def build_system_prompt(
-    instruction: str = "", example: str = "", pydantic_schema: str = ""
-) -> str:
+def build_system_prompt(instruction: str = "", example: str = "", pydantic_schema: str = "") -> str:
     """拼接指令、示例与 JSON Schema 为完整系统提示词。
 
     参数:
@@ -41,9 +39,7 @@ class RephrasedQuestionsPrompt:
     class RephrasedQuestion(BaseModel):
         """单个公司的重写问题"""
 
-        company_name: str = Field(
-            description="公司名称，需与原始问题中引号内容完全一致"
-        )
+        company_name: str = Field(description="公司名称，需与原始问题中引号内容完全一致")
         question: str = Field(description="针对该公司的重写问题")
 
     class RephrasedQuestions(BaseModel):
@@ -87,9 +83,7 @@ class RephrasedQuestions(BaseModel):
 
     user_prompt = "原始比较问题：'{question}'\n\n涉及公司：{companies}"
     system_prompt = build_system_prompt(instruction, example)
-    system_prompt_with_schema = build_system_prompt(
-        instruction, example, pydantic_schema
-    )
+    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
 
 
 class AnswerWithRAGContextSharedPrompt:
@@ -144,9 +138,7 @@ class AnswerWithRAGContextNamePrompt:
 """
         )
 
-    pydantic_schema = re.sub(
-        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
-    )
+    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
 
     example = r"""
 示例：
@@ -165,9 +157,7 @@ class AnswerWithRAGContextNamePrompt:
 """
 
     system_prompt = build_system_prompt(instruction, example)
-    system_prompt_with_schema = build_system_prompt(
-        instruction, example, pydantic_schema
-    )
+    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
 
 
 class AnswerWithRAGContextNumberPrompt:
@@ -234,9 +224,7 @@ class AnswerWithRAGContextNumberPrompt:
 """
         )
 
-    pydantic_schema = re.sub(
-        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
-    )
+    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
 
     example = r"""
 示例1：
@@ -270,9 +258,7 @@ class AnswerWithRAGContextNumberPrompt:
 
     system_prompt = build_system_prompt(instruction, example)
 
-    system_prompt_with_schema = build_system_prompt(
-        instruction, example, pydantic_schema
-    )
+    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
 
 
 class AnswerWithRAGContextBooleanPrompt:
@@ -302,9 +288,7 @@ class AnswerWithRAGContextBooleanPrompt:
 """
         )
 
-    pydantic_schema = re.sub(
-        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
-    )
+    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
     example = r"""
 问题：
 "'万科企业股份有限公司'年报是否宣布了分红政策变更？"
@@ -322,9 +306,7 @@ class AnswerWithRAGContextBooleanPrompt:
 
     system_prompt = build_system_prompt(instruction, example)
 
-    system_prompt_with_schema = build_system_prompt(
-        instruction, example, pydantic_schema
-    )
+    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
 
 
 class AnswerWithRAGContextNamesPrompt:
@@ -367,9 +349,7 @@ class AnswerWithRAGContextNamesPrompt:
 """
         )
 
-    pydantic_schema = re.sub(
-        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
-    )
+    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
 
     example = r"""
 示例：
@@ -389,9 +369,7 @@ class AnswerWithRAGContextNamesPrompt:
 
     system_prompt = build_system_prompt(instruction, example)
 
-    system_prompt_with_schema = build_system_prompt(
-        instruction, example, pydantic_schema
-    )
+    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
 
 
 class ComparativeAnswerPrompt:
@@ -423,9 +401,7 @@ class ComparativeAnswerPrompt:
     class AnswerSchema(BaseModel):
         """比较类问题最终答案的结构定义。"""
 
-        step_by_step_analysis: str = Field(
-            description="详细分步推理过程，至少5步，150字以上。"
-        )
+        step_by_step_analysis: str = Field(description="详细分步推理过程，至少5步，150字以上。")
 
         reasoning_summary: str = Field(description="简要总结推理过程，约50字。")
 
@@ -435,9 +411,7 @@ class ComparativeAnswerPrompt:
             description="公司名称需与问题中完全一致。答案只能是单个公司名或'N/A'。"
         )
 
-    pydantic_schema = re.sub(
-        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
-    )
+    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
 
     example = r"""
 示例：
@@ -456,9 +430,7 @@ class ComparativeAnswerPrompt:
 """
 
     system_prompt = build_system_prompt(instruction, example)
-    system_prompt_with_schema = build_system_prompt(
-        instruction, example, pydantic_schema
-    )
+    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)
 
 
 class AnswerSchemaFixPrompt:
@@ -572,9 +544,7 @@ class AnswerWithRAGContextStringPrompt:
 """
         )
 
-    pydantic_schema = re.sub(
-        r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE
-    )
+    pydantic_schema = re.sub(r"^ {4}", "", inspect.getsource(AnswerSchema), flags=re.MULTILINE)
 
     example = r"""
 示例：
@@ -593,6 +563,4 @@ class AnswerWithRAGContextStringPrompt:
 """
 
     system_prompt = build_system_prompt(instruction, example)
-    system_prompt_with_schema = build_system_prompt(
-        instruction, example, pydantic_schema
-    )
+    system_prompt_with_schema = build_system_prompt(instruction, example, pydantic_schema)

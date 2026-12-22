@@ -23,9 +23,7 @@ class PageTextPreparation:
             无
         """
         self.use_serialized_tables = use_serialized_tables
-        self.serialized_tables_instead_of_markdown = (
-            serialized_tables_instead_of_markdown
-        )
+        self.serialized_tables_instead_of_markdown = serialized_tables_instead_of_markdown
 
     def process_reports(
         self,
@@ -49,7 +47,7 @@ class PageTextPreparation:
             reports_paths = list(reports_dir.glob("*.json"))
 
         for report_path in reports_paths:
-            with open(report_path, "r", encoding="utf-8") as file:
+            with open(report_path, encoding="utf-8") as file:
                 report_data = json.load(file)
 
             full_report_text = self.process_report(report_data)
@@ -193,7 +191,9 @@ class PageTextPreparation:
         }
 
         recognized_commands = "|".join(command_mapping.keys())
-        slash_command_pattern = rf"/({recognized_commands})(\.pl\.tnum|\.tnum\.pl|\.pl|\.tnum|\.case|\.sups)"
+        slash_command_pattern = (
+            rf"/({recognized_commands})(\.pl\.tnum|\.tnum\.pl|\.pl|\.tnum|\.case|\.sups)"
+        )
 
         occurrences_amount = len(re.findall(slash_command_pattern, text))
         occurrences_amount += len(re.findall(r"glyph<[^>]*>", text))
@@ -273,12 +273,9 @@ class PageTextPreparation:
             格式化后的字符串块列表
         """
         page_header_in_first_3 = False
-        section_header_in_first_3 = False
         for blk in blocks[:3]:
             if blk["type"] == "page_header":
                 page_header_in_first_3 = True
-            if blk["type"] == "section_header":
-                section_header_in_first_3 = True
 
         final_blocks = []
         first_section_header_index = 0
@@ -299,11 +296,7 @@ class PageTextPreparation:
 
             if block_type == "section_header":
                 first_section_header_index += 1
-                if (
-                    first_section_header_index == 1
-                    and i < 3
-                    and not page_header_in_first_3
-                ):
+                if first_section_header_index == 1 and i < 3 and not page_header_in_first_3:
                     prefix = "\n# "
                 else:
                     prefix = "\n## "
@@ -342,7 +335,6 @@ class PageTextPreparation:
                     group_blocks.append(header_for_table)
                 group_blocks.append(table_block)
 
-                footnote_candidates_start = i
                 if i < n:
                     maybe_text_block = blocks[i]
                     if maybe_text_block.get("type") == "text":
@@ -508,9 +500,7 @@ class PageTextPreparation:
             return serialized_text
         else:
             markdown = table.get("markdown", "")
-            combined_text = (
-                f"{markdown}\nDescription of the table entities:\n{serialized_text}"
-            )
+            combined_text = f"{markdown}\nDescription of the table entities:\n{serialized_text}"
             return combined_text
 
     def export_to_markdown(self, reports_dir: Path, output_dir: Path):
@@ -526,7 +516,7 @@ class PageTextPreparation:
         output_dir.mkdir(parents=True, exist_ok=True)
 
         for report_path in reports_dir.glob("*.json"):
-            with open(report_path, "r", encoding="utf-8") as f:
+            with open(report_path, encoding="utf-8") as f:
                 report_data = json.load(f)
 
             processed_report = self.process_report(report_data)
