@@ -9,7 +9,7 @@ from rag_ingest.pipeline import ingest
 pytestmark = pytest.mark.integration
 
 
-def test_one_corrupt_file_does_not_stop_others(store, tmp_path: Path) -> None:
+def test_one_corrupt_file_does_not_stop_others(store, fake_embedder, tmp_path: Path) -> None:
     settings = load_settings()
     root, entries = copy_sample_tree(
         tmp_path,
@@ -17,7 +17,7 @@ def test_one_corrupt_file_does_not_stop_others(store, tmp_path: Path) -> None:
     )
     bad = root / "现行制度" / "市值管理制度.pdf"
     bad.write_bytes(b"this is not a pdf")
-    report = ingest(settings, store, root=str(root), entries=entries)
+    report = ingest(settings, store, root=str(root), entries=entries, embedder=fake_embedder)
     assert report["failed"]["count"] == 1
     assert report["success"]["count"] == 1
     good_date = next(e.date for e in entries if e.name == "舆情管理办法.pdf")

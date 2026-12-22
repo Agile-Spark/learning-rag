@@ -41,9 +41,11 @@ default-groups = ["dev"]
 testpaths = ["tests"]
 markers = [
     "integration: 需要本机 PostgreSQL 与 vector 扩展",
-    "model: 需要真实 BGE-M3，M2 才跑",
+    "model: 需要真实 BGE-M3 权重与 extra local，缺则跳过，默认不跑",
 ]
 pythonpath = ["src", "."]
+# 默认不跑真实模型测试；手工运行：uv run pytest -m model
+addopts = "-m 'not model'"
 
 [tool.ruff]
 target-version = "py312"

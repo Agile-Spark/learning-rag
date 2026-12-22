@@ -8,6 +8,10 @@ from typing import Protocol
 from rag_ingest.domain import Chunk, ParsedDocument
 
 
+class EmbedderUnavailableError(Exception):
+    """embedder 无法使用（缺依赖、缺权重、加载失败）。属于运行前提问题，不按单份文档失败处理。"""
+
+
 class Embedder(Protocol):
     model_name: str
     dim: int

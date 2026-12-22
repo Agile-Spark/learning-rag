@@ -6,10 +6,10 @@ from pathlib import Path
 
 from rag_ingest.config import ConfigError, Settings
 from rag_ingest.domain import ManifestEntry
-from rag_ingest.embedders.fake import FakeEmbedder
 from rag_ingest.identity import build_doc_id, build_doc_key, file_sha256
 from rag_ingest.manifest import load_manifest
 from rag_ingest.parse import parse_pdf
+from rag_ingest.protocols import Embedder, EmbedderUnavailableError
 from rag_ingest.report import build_report
 from rag_ingest.store.pgvector import PgVectorStore
 
@@ -40,11 +40,11 @@ def ingest(
     *,
     root: str | None = None,
     entries: list[ManifestEntry] | None = None,
-    embedder: FakeEmbedder | None = None,
+    embedder: Embedder,
 ) -> dict:
     import_root = resolve_import_root(settings, root)
     manifest_entries = entries if entries is not None else load_manifest(settings.manifest_path)
-    worker = embedder or FakeEmbedder()
+    worker = embedder
     source_root = str(import_root)
     success: list[str] = []
     skipped: list[str] = []
@@ -107,6 +107,8 @@ def ingest(
                 )
             store.replace_document(document, stored_chunks)
             success.append(doc_id)
+        except EmbedderUnavailableError:
+            raise
         except Exception as exc:  # noqa: BLE001
             failed.append({"doc_id": doc_id, "path": entry.path, "error": str(exc)})
             try:

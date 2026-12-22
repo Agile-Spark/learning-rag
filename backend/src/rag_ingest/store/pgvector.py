@@ -23,15 +23,13 @@ class PgVectorStore:
         *,
         model_name: str,
         dim: int,
-        backend: str,
     ) -> None:
         validate_schema_name(schema)
-        assert_schema_binding(schema, model_name, dim, backend)
+        assert_schema_binding(schema, model_name, dim)
         self.conn = conn
         self.schema = schema
         self.model_name = model_name
         self.dim = dim
-        self.backend = backend
         self._schema = sql.Identifier(schema)
 
     def validate_embedding(self, model_name: str, dim: int, vector: list[float]) -> None:
@@ -270,3 +268,27 @@ class PgVectorStore:
                 (doc_id,),
             )
             return [row[0] for row in cur.fetchall()]
+
+    def search(self, query_vec: list[float], top_k: int) -> list[dict[str, Any]]:
+        """按余弦距离返回 top_k 块。score = 1 - 余弦距离，即归一化向量的余弦相似度。"""
+        if len(query_vec) != self.dim:
+            raise StoreError(f"查询向量长度不一致：期望 {self.dim}，收到 {len(query_vec)}。")
+        if top_k < 1:
+            raise StoreError("top_k 必须为正整数。")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                sql.SQL(
+                    """
+                    SELECT c.chunk_id, c.doc_id, d.title, d.kind, c.chunk_index, c.text,
+                           c.metadata, 1 - (c.embedding <=> %s::vector) AS score
+                    FROM {}.chunks c
+                    JOIN {}.documents d ON d.doc_id = c.doc_id
+                    ORDER BY c.embedding <=> %s::vector
+                    LIMIT %s
+                    """
+                ).format(self._schema, self._schema),
+                (query_vec, query_vec, top_k),
+            )
+            rows = cur.fetchall()
+        keys = ["chunk_id", "doc_id", "title", "kind", "chunk_index", "text", "metadata", "score"]
+        return [dict(zip(keys, row, strict=True)) for row in rows]

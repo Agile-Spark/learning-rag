@@ -15,8 +15,7 @@ def _settings(tmp_path: Path) -> Settings:
         database_url="postgresql://example.invalid/db",
         data_dir=data,
         model_cache=models,
-        embed_backend="fake",
-        schema="ingest_fake_1024",
+        schema="ingest_bge_m3_1024",
     )
 
 
