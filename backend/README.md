@@ -41,20 +41,29 @@ Orca worktree 没有 `data/`、`models/`，必须把上述两个路径指到主�
 
 ## 复跑命令
 
+真实模型命令需要先 `uv sync --extra local`，并导出 `RAG_DATA_DIR`、`RAG_MODEL_CACHE`（见上）。只从本地权重加载，建议同时 `export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1`。
+
 ```bash
-# lint 与测试
+# lint 与测试（默认标记集：不跑真实模型，集成测试只写临时 schema）
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest tests/unit
 uv run pytest tests/integration
 
+# 真实模型测试（R12 验证；缺权重或缺库时跳过，默认不跑）
+uv run pytest -m model
+
 # 建表（可重复执行；只检查 vector 扩展，不会 CREATE EXTENSION）
 uv run rag-ingest init-db
 uv run rag-ingest init-db
 
-# 导入 64 份（stdout 为 JSON 摘要）
+# 用 BGE-M3 导入 64 份到 ingest_bge_m3_1024（stdout 为 JSON 摘要，日志在 stderr）；重跑应全部 skipped
+uv run rag-ingest ingest
 uv run rag-ingest ingest
 uv run rag-ingest status
+
+# 调试检索：只返回 top_k 块、分数、文档标识、条号与页码，不做问答
+uv run rag-ingest search "员工迟到怎么处理" --top-k 5
 
 # 只解析不写库
 uv run rag-ingest parse --path "$RAG_DATA_DIR/rag-materials/xinghua-002109/现行制度/考勤管理制度.pdf"
@@ -63,5 +72,7 @@ uv run rag-ingest parse --path "$RAG_DATA_DIR/rag-materials/xinghua-002109/现�
 uv run uvicorn rag_ingest.api:app --port 8000
 # 另开终端：curl -s http://127.0.0.1:8000/health
 ```
+
+实测（Apple Silicon，MPS，批大小 8）：64 份入库约 125 秒（含模型加载，墙钟），2440 块；进程峰值 RSS 约 1.0 GB，峰值内存占用（`/usr/bin/time -l` 的 peak memory footprint，含 MPS 统一内存）约 4.2 GB。重跑全部 skipped，约 7 秒。
 
 集成测试只使用带随机后缀的 `ingest_test_*` 临时 schema（通过夹具注入 FakeEmbedder），结束后自动删除，不写入 `ingest_fake_1024`，不触碰 `ingest_bge_m3_1024`。连不上 PostgreSQL 或没有 `vector` 时，集成测试 skip。
