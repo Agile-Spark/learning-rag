@@ -50,8 +50,9 @@ uv run ruff format --check .
 uv run pytest tests/unit
 uv run pytest tests/integration
 
-# 真实模型测试（R12 验证；缺权重或缺库时跳过，默认不跑）
-uv run pytest -m model
+# 真实模型测试（R12 验证，位于 tests/model/；缺依赖、缺权重、缺库或 ingest_bge_m3_1024 为空时跳过，默认不跑；只读该 schema）
+# 可选 R12_REPORT_DIR=<目录>：把近义召回、token 抽查、MPS/CPU 对比等实测数据写成 JSON
+uv run pytest -m model -s tests/model
 
 # 建表（可重复执行；只检查 vector 扩展，不会 CREATE EXTENSION）
 uv run rag-ingest init-db
@@ -74,5 +75,7 @@ uv run uvicorn rag_ingest.api:app --port 8000
 ```
 
 实测（Apple Silicon，MPS，批大小 8）：64 份入库约 125 秒（含模型加载，墙钟），2440 块；进程峰值 RSS 约 1.0 GB，峰值内存占用（`/usr/bin/time -l` 的 peak memory footprint，含 MPS 统一内存）约 4.2 GB。重跑全部 skipped，约 7 秒。
+
+R12 近义召回的查询与期望固定在 `tests/support/r12_queries.py`（先于检索结果提交，事后不改）。判定：期望的制度与条号同时出现在 top 5 内即命中；测试只记录命中率与未命中项，不设通过线。
 
 集成测试只使用带随机后缀的 `ingest_test_*` 临时 schema（通过夹具注入 FakeEmbedder），结束后自动删除，不写入 `ingest_fake_1024`，不触碰 `ingest_bge_m3_1024`。连不上 PostgreSQL 或没有 `vector` 时，集成测试 skip。
