@@ -48,6 +48,9 @@ dependencies = [
     "torch==2.7.0",
     "transformers==4.49.0",
     "sentence-transformers>=3.0.0",
+    # api
+    "fastapi>=0.168.4",
+    "uvicorn[standard]>=0.56.0",
 ]
 
 [build-system]
@@ -55,7 +58,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["libs"]
+packages = ["libs", "app"]
 
 [tool.uv]
 package = true
@@ -72,3 +75,13 @@ ignore = ["E501"]
 # 示例入口需先改 sys.path 再本地 import
 "src/rag_recall/**/main*.py" = ["E402"]
 "src/rag_embedding/**/main.py" = ["E402"]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27.2",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -30,3 +30,8 @@ __pycache__/
 # runtime / OS
 debug-paste.log
 .Python
+
+# frontend
+node_modules/
+dist/
+*.tsbuildinfo

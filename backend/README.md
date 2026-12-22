@@ -30,6 +30,13 @@ provider = create_provider("qianwen")  # 或 "deepseek"
 print(provider.chat("你好"))
 ```
 
+## FastAPI 与测试
+
+```bash
+uv run uvicorn app.main:app --reload --port 8000   # 接口：/health、/providers、/render、/parse-json（文档 /docs）
+uv run pytest                                       # 冒烟测试（离线，无需密钥）
+```
+
 ## 运行示例
 
 ```bash
