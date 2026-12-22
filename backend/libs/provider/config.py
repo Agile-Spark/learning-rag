@@ -59,17 +59,19 @@ def resolve_env_file(env_file: str | Path | None = None) -> Path | None:
             raise FileNotFoundError(f"指定的 env 文件不存在: {path}")
         return path
 
-    # 仓库根优先，其次当前工作目录
+    # backend 根优先，其次当前工作目录，再其次仓库根（backend 的上一级）
     here = Path(__file__).resolve()
-    repo_root = here.parents[2]
+    backend_root = here.parents[2]
+    repo_root = backend_root.parent
     cwd = Path.cwd()
     candidates = [
-        repo_root / ".env",
+        backend_root / ".env",
         cwd / ".env",
-        repo_root / "env",
+        backend_root / "env",
         cwd / "env",
-        repo_root / "src" / "rag_enterprise_knowledge" / ".env",
-        repo_root / "src" / "rag_enterprise_knowledge" / "env",
+        backend_root / "src" / "rag_enterprise_knowledge" / ".env",
+        backend_root / "src" / "rag_enterprise_knowledge" / "env",
+        repo_root / ".env",
     ]
     for path in candidates:
         if path.is_file():

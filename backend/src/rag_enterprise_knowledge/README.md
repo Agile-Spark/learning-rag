@@ -18,7 +18,7 @@
 
 ## 环境
 
-仓库根目录统一使用 uv：
+后端统一使用 uv，在 `backend/` 目录执行：
 
 ```bash
 uv sync
@@ -30,7 +30,7 @@ uv sync
 在含数据目录下执行 CLI（或自行传入数据路径逻辑）：
 
 ```bash
-# 从仓库根目录，把项目根加入 PYTHONPATH 后运行
+# 从 backend/ 进入子项目目录后运行
 cd src/rag_enterprise_knowledge
 uv run python cli.py --help
 uv run python cli.py download-models

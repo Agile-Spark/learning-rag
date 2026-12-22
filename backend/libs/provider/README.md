@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-根目录 `.env`（可参考 `.env.example`）：
+`backend/.env`（可参考 `backend/.env.example`；也兼容仓库根 `.env`）：
 
 ```bash
 DEEPSEEK_API_KEY=sk-...
@@ -45,4 +45,4 @@ qwen = create_provider(
 
 `base_url` 解析优先级：`create_provider(..., base_url=...)` > 环境变量 > 内置默认值。
 
-`create_provider` 会自动查找并加载：仓库根 `.env`、`env`，以及 `src/rag_enterprise_knowledge/.env` / `env`。
+`create_provider` 会自动查找并加载：`backend/.env`、`env`，当前工作目录的 `.env` / `env`，`backend/src/rag_enterprise_knowledge/.env` / `env`，以及仓库根 `.env`。

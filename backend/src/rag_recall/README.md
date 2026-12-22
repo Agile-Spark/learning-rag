@@ -23,7 +23,7 @@
 
 ## 运行
 
-仓库根目录执行（配置 `.env` 中的 `DEEPSEEK_API_KEY` / `DASHSCOPE_API_KEY` 等）：
+在 `backend/` 目录执行（配置 `.env` 中的 `DEEPSEEK_API_KEY` / `DASHSCOPE_API_KEY` 等）：
 
 ```bash
 uv run python src/rag_recall/basic/main.py

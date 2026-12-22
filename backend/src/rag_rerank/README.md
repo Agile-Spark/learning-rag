@@ -11,6 +11,8 @@
 
 ## 运行
 
+在 `backend/` 目录执行：
+
 ```bash
 uv run python src/rag_rerank/bge_reranker.py
 uv run python src/rag_rerank/gte_qwen2.py
