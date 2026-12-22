@@ -29,6 +29,8 @@ uv sync
 | `RAG_EMBED_BACKEND` | 已移除。若仍被设置，只在日志里提示并忽略。 |
 | `RAG_ENV_FILE` | 可选。指向任意 `.env` 绝对路径，供 worktree 使用主检出里的文件。指向的文件不存在时清晰报错。默认的 `backend/.env` 不存在则静默跳过。 |
 
+模型路径约定：`RAG_MODEL_CACHE` 指向主检出的 `models/`（不是 `models/BAAI/bge-m3`），程序在其下固定查找 `BAAI/bge-m3`，即 `$RAG_MODEL_CACHE/BAAI/bge-m3`。没有 `RAG_LOCAL_MODEL_PATH` 之类的变量。
+
 本机开发示例（无密码；可写入被忽略的 `backend/.env`，或在命令行 export。已导出的变量不会被 `.env` 覆盖）：
 
 ```bash
