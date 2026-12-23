@@ -15,7 +15,14 @@ from rag_agent.agent.tracing import degraded, traced
 logger = logging.getLogger(__name__)
 
 
-@traced("format_response", lambda u: {"citations": len(u["response"]["citations"])})
+@traced(
+    "format_response",
+    lambda u: {"citations": len(u["response"]["citations"])},
+    inputs=lambda s: {
+        "answer_chars": len(s.get("answer", "")),
+        "cited": s.get("validation_result", {}).get("cited", []),
+    },
+)
 def format_response(state: AgentState) -> dict[str, Any]:
     validation = state.get("validation_result", {})
     cited = set(validation.get("cited", []))
@@ -48,7 +55,11 @@ def format_response(state: AgentState) -> dict[str, Any]:
 
 
 def make_persist_trace(deps: AgentDeps):
-    @traced("persist_trace", lambda u: {"trace_id": u["trace_id"]})
+    @traced(
+        "persist_trace",
+        lambda u: {"trace_id": u["trace_id"]},
+        inputs=lambda s: {"steps": len(s.get("trace", []))},
+    )
     def persist_trace(state: AgentState) -> dict[str, Any]:
         trace_id = state["trace_id"]
         update: dict[str, Any] = {"trace_id": trace_id}

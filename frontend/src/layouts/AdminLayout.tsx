@@ -1,44 +1,87 @@
-import { NavLink, Outlet } from "react-router";
+import { LogOut, MessageSquare, type LucideIcon } from "lucide-react";
+import { Link, Outlet, useLocation } from "react-router";
 
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarTrigger,
+} from "@/components/ui/sidebar";
+
+import ThemeToggle from "../components/ThemeToggle";
 import { clearToken, AUTH_EVENT } from "../lib/api";
 import { routes } from "../routes";
 
+const NAV_ITEMS: { path: string; label: string; icon: LucideIcon }[] = [
+  { path: "/chat", label: "智能问答", icon: MessageSquare },
+  ...routes,
+];
+
 export default function AdminLayout() {
+  const { pathname } = useLocation();
+  const current = NAV_ITEMS.find((r) => pathname.startsWith(r.path));
+
   return (
-    <div className="flex h-screen overflow-hidden">
-      <aside className="w-56 shrink-0 overflow-y-auto border-r border-black/10 p-4 dark:border-white/10">
-        <div className="mb-6 px-2 text-lg font-semibold">RAG 管理后台</div>
-        <nav className="flex flex-col gap-1">
-          {[{ path: "/chat", label: "智能问答" }, ...routes].map((r) => (
-            <NavLink
-              key={r.path}
-              to={r.path}
-              className={({ isActive }) =>
-                `rounded-lg px-3 py-2 text-sm transition-colors ${
-                  isActive
-                    ? "bg-black/10 font-medium dark:bg-white/15"
-                    : "hover:bg-black/5 dark:hover:bg-white/10"
-                }`
-              }
-            >
-              {r.label}
-            </NavLink>
-          ))}
-        </nav>
-        <button
-          type="button"
-          className="mt-6 px-3 text-xs opacity-60 hover:opacity-100"
-          onClick={() => {
-            clearToken();
-            window.dispatchEvent(new Event(AUTH_EVENT));
-          }}
-        >
-          退出（清除 token）
-        </button>
-      </aside>
-      <main className="min-w-0 flex-1 overflow-y-auto p-6">
-        <Outlet />
-      </main>
-    </div>
+    <SidebarProvider className="h-svh min-h-0 overflow-hidden">
+      <Sidebar>
+        <SidebarHeader>
+          <div className="px-2 py-1 text-lg font-semibold">RAG 管理后台</div>
+        </SidebarHeader>
+        <SidebarContent>
+          <SidebarGroup>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {NAV_ITEMS.map((r) => (
+                  <SidebarMenuItem key={r.path}>
+                    <SidebarMenuButton
+                      asChild
+                      isActive={pathname.startsWith(r.path)}
+                    >
+                      <Link to={r.path}>
+                        <r.icon />
+                        <span>{r.label}</span>
+                      </Link>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                ))}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        </SidebarContent>
+        <SidebarFooter>
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                onClick={() => {
+                  clearToken();
+                  window.dispatchEvent(new Event(AUTH_EVENT));
+                }}
+              >
+                <LogOut />
+                <span>退出（清除 token）</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarFooter>
+      </Sidebar>
+      <SidebarInset className="h-svh min-w-0 overflow-hidden">
+        <header className="flex h-12 shrink-0 items-center gap-2 border-b px-4">
+          <SidebarTrigger />
+          <span className="text-sm font-medium">{current?.label}</span>
+          <ThemeToggle className="ml-auto" />
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto p-6">
+          <Outlet />
+        </div>
+      </SidebarInset>
+    </SidebarProvider>
   );
 }

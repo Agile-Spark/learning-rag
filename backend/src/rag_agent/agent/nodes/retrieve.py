@@ -33,6 +33,14 @@ def _top(hits: list[dict[str, Any]], key: str) -> float | None:
     return round(float(hits[0][key]), 4) if hits else None
 
 
+def _retrieval_input(state: AgentState) -> dict[str, Any]:
+    return {
+        "query": state["retrieval_config"]["query"],
+        "candidate_k": _candidate_k(state),
+        "filtered": bool(state.get("filters")),
+    }
+
+
 def make_dense_retrieval(deps: AgentDeps):
     @traced(
         "dense_retrieval",
@@ -40,6 +48,7 @@ def make_dense_retrieval(deps: AgentDeps):
             "hits": len(u["vector_results"]),
             "top_score": _top(u["vector_results"], "vector_score"),
         },
+        inputs=_retrieval_input,
     )
     def dense_retrieval(state: AgentState) -> dict[str, Any]:
         hits = deps.search.dense(state["retrieval_config"]["query"], _candidate_k(state))
@@ -55,6 +64,7 @@ def make_sparse_retrieval(deps: AgentDeps):
             "hits": len(u["keyword_results"]),
             "top_score": _top(u["keyword_results"], "bm25_score"),
         },
+        inputs=_retrieval_input,
     )
     def sparse_retrieval(state: AgentState) -> dict[str, Any]:
         hits = deps.search.sparse(state["retrieval_config"]["query"], _candidate_k(state))
@@ -63,7 +73,15 @@ def make_sparse_retrieval(deps: AgentDeps):
     return sparse_retrieval
 
 
-@traced("fusion", lambda u: {"fused": len(u["fused_results"])})
+@traced(
+    "fusion",
+    lambda u: {"fused": len(u["fused_results"])},
+    inputs=lambda s: {
+        "vector_hits": len(s.get("vector_results", [])),
+        "keyword_hits": len(s.get("keyword_results", [])),
+        "fusion_k": s["retrieval_config"]["fusion_k"],
+    },
+)
 def fusion(state: AgentState) -> dict[str, Any]:
     fused = fuse_hits(
         state.get("vector_results", []),
@@ -79,6 +97,12 @@ def make_rerank(deps: AgentDeps):
         lambda u: {
             "results": len(u["reranked_results"]),
             "reranked": any("rerank_score" in h for h in u["reranked_results"]),
+        },
+        inputs=lambda s: {
+            "query": s["retrieval_config"]["query"],
+            "candidates": len(s.get("fused_results", [])),
+            "top_k": s["retrieval_config"]["top_k"],
+            "rerank": s["retrieval_config"]["rerank"],
         },
     )
     def rerank(state: AgentState) -> dict[str, Any]:
@@ -109,7 +133,15 @@ def make_evaluate_retrieval(deps: AgentDeps):
             "next_action": update["next_action"],
         }
 
-    @traced("evaluate_retrieval", summarize)
+    @traced(
+        "evaluate_retrieval",
+        summarize,
+        inputs=lambda s: {
+            "hits": len(s.get("reranked_results", [])),
+            "threshold": deps.settings.agent_evidence_threshold,
+            "retry": s.get("retrieval_retry", 0),
+        },
+    )
     def evaluate_retrieval(state: AgentState) -> dict[str, Any]:
         """证据分数 = 进入上下文的块里最高的向量余弦相似度（重排只改顺序，不改变这个口径）。
 

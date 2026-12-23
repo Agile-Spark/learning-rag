@@ -31,6 +31,11 @@ _ISSUE_HINTS = {
 @traced(
     "assemble_context",
     lambda u: {"citations": len(u["citations"]), "context_chars": len(u["context"])},
+    inputs=lambda s: {
+        "need_retrieval": bool(s.get("need_retrieval")),
+        "evidence_sufficient": bool(s.get("evidence_sufficient")),
+        "hits": len(s.get("reranked_results", [])),
+    },
 )
 def assemble_context(state: AgentState) -> dict[str, Any]:
     if state.get("need_retrieval") and state.get("evidence_sufficient"):
@@ -54,7 +59,15 @@ def make_generate_answer(deps: AgentDeps):
     def summarize(update: dict[str, Any]) -> dict[str, Any]:
         return {"answer_chars": len(update["answer"])}
 
-    @traced("generate_answer", summarize)
+    @traced(
+        "generate_answer",
+        summarize,
+        inputs=lambda s: {
+            "question": s.get("question", ""),
+            "context_chars": len(s.get("context", "")),
+            "retry": s.get("retry_count", 0),
+        },
+    )
     def generate(state: AgentState) -> dict[str, Any]:
         if state.get("retry_count", 0):
             emit({"type": "reset"})  # 重新生成：让前端清掉上一版草稿
@@ -87,6 +100,10 @@ def make_generate_answer(deps: AgentDeps):
         "issues": u["validation_result"]["issues"],
         "warnings": u["validation_result"]["warnings"],
     },
+    inputs=lambda s: {
+        "answer_chars": len(s.get("answer", "")),
+        "citations": len(s.get("citations", [])),
+    },
 )
 def validate_answer(state: AgentState) -> dict[str, Any]:
     answer = state.get("answer", "")
@@ -105,7 +122,12 @@ def validate_answer(state: AgentState) -> dict[str, Any]:
 
 
 @traced(
-    "quality_gate", lambda u: {"next_action": u["next_action"], "retry_count": u["retry_count"]}
+    "quality_gate",
+    lambda u: {"next_action": u["next_action"], "retry_count": u["retry_count"]},
+    inputs=lambda s: {
+        "passed": bool(s.get("validation_result", {}).get("passed")),
+        "retry_count": s.get("retry_count", 0),
+    },
 )
 def quality_gate(state: AgentState) -> dict[str, Any]:
     retry = state.get("retry_count", 0)

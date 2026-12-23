@@ -43,6 +43,7 @@ def make_classify_intent(deps: AgentDeps):
     @traced(
         "classify_intent",
         lambda u: {"intent": u["intent"], "need_retrieval": u["need_retrieval"]},
+        inputs=lambda s: {"question": s["question"], "history_messages": len(history_of(s))},
     )
     def classify_intent(state: AgentState) -> dict[str, Any]:
         question = state["question"]
@@ -69,7 +70,11 @@ def make_classify_intent(deps: AgentDeps):
 
 
 def make_rewrite_query(deps: AgentDeps):
-    @traced("rewrite_query", lambda u: {"rewritten_query": u["rewritten_query"]})
+    @traced(
+        "rewrite_query",
+        lambda u: {"rewritten_query": u["rewritten_query"]},
+        inputs=lambda s: {"question": s["question"], "history_messages": len(history_of(s))},
+    )
     def rewrite_query(state: AgentState) -> dict[str, Any]:
         question = state["question"]
         history = history_of(state)
@@ -104,7 +109,16 @@ def make_plan_query(deps: AgentDeps):
             "retry": config["retry"],
         }
 
-    @traced("plan_query", summarize)
+    @traced(
+        "plan_query",
+        summarize,
+        inputs=lambda s: {
+            "question": s["question"],
+            "rewritten_query": s["rewritten_query"],
+            "category": s.get("category", ""),
+            "retry": s.get("retrieval_retry", 0),
+        },
+    )
     def plan_query(state: AgentState) -> dict[str, Any]:
         retry = state.get("retrieval_retry", 0)
         question, rewritten = state["question"], state["rewritten_query"]

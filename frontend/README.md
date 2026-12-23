@@ -1,6 +1,6 @@
 # frontend
 
-RAG 项目的管理后台前端：React 19 + TypeScript + Vite + Tailwind CSS v4 + HeroUI v3 + React Router 7。包管理器：**npm**。
+RAG 项目的管理后台前端：React 19 + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui（Radix）+ React Router 7。包管理器：**npm**。
 
 ```bash
 cd frontend
@@ -13,7 +13,10 @@ npm run build      # 产物在 dist/
 
 ## 约定
 
-- 图标统一使用 [`@gravity-ui/icons`](https://github.com/gravity-ui/icons)，按需具名导入（如 `import { Copy } from "@gravity-ui/icons"`），不要再手写内联 SVG。
+- UI 组件统一用 [shadcn/ui](https://ui.shadcn.com)：源码在 `src/components/ui/`，配置见 `components.json`；新增组件用 `npx shadcn@latest add <name>`（注意它会改 `pnpm-lock.yaml`，本仓库只用 npm，生成后 `git checkout pnpm-lock.yaml` 并跑 `npm install`）。
+- 图标统一使用 [`lucide-react`](https://lucide.dev)，按需具名导入（如 `import { Copy } from "lucide-react"`），不要手写内联 SVG。
+- 路径别名 `@/` 指向 `src/`；颜色用语义令牌（`bg-muted`、`text-destructive`、`text-success` 等，见 `src/index.css`），不要写死 `bg-black/10` 之类的值。
+- 深浅色支持「亮色 / 暗色 / 跟随系统」（`ThemeToggle` + `src/lib/theme.ts`），通过切换 `<html class="dark">` 实现，选择存在 localStorage。
 
 ## 结构
 

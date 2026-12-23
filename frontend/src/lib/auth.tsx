@@ -1,5 +1,15 @@
-import { Button, Card, Input } from "@heroui/react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 
 import { AUTH_EVENT, getToken, setToken } from "./api";
 
@@ -16,7 +26,8 @@ export default function TokenGate({ children }: { children: ReactNode }) {
 
   if (token) return <>{children}</>;
 
-  const submit = () => {
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
     const value = draft.trim();
     if (!value) return;
     setToken(value);
@@ -26,23 +37,31 @@ export default function TokenGate({ children }: { children: ReactNode }) {
   return (
     <div className="flex min-h-screen items-center justify-center p-6">
       <Card className="w-full max-w-sm">
-        <Card.Header>
-          <Card.Title>管理后台</Card.Title>
-          <Card.Description>
+        <CardHeader>
+          <CardTitle>管理后台</CardTitle>
+          <CardDescription>
             请输入 admin token（后端 RAG_ADMIN_TOKEN）。
-          </Card.Description>
-        </Card.Header>
-        <Card.Content className="flex flex-col gap-3">
-          <Input
-            type="password"
-            aria-label="admin token"
-            placeholder="admin token"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && submit()}
-          />
-          <Button onPress={submit}>进入</Button>
-        </Card.Content>
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={submit}>
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="admin-token" className="sr-only">
+                  admin token
+                </FieldLabel>
+                <Input
+                  id="admin-token"
+                  type="password"
+                  placeholder="admin token"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                />
+              </Field>
+              <Button type="submit">进入</Button>
+            </FieldGroup>
+          </form>
+        </CardContent>
       </Card>
     </div>
   );

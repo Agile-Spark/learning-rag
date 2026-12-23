@@ -1,4 +1,5 @@
-import { Chip } from "@heroui/react";
+import { Badge } from "@/components/ui/badge";
+import { Separator } from "@/components/ui/separator";
 
 // 已知字段给中文名并固定顺序，其余字段（后端新增的）按原名追加在后面
 const META_LABELS: Record<string, string> = {
@@ -32,21 +33,21 @@ export default function MetadataChips({
   const known = Object.keys(META_LABELS).filter((k) => k in metadata);
   const extra = Object.keys(metadata).filter((k) => !(k in META_LABELS));
   return (
-    <div className="mt-3 border-t border-black/10 pt-2 dark:border-white/15">
-      <div className="mb-1 text-xs font-medium opacity-60">元数据</div>
+    <div className="mt-3 flex flex-col gap-2">
+      <Separator />
+      <div className="text-xs font-medium text-muted-foreground">元数据</div>
       <div className="flex flex-wrap gap-1.5">
         {[...known, ...extra].map((key) => (
-          <Chip
+          <Badge
             key={key}
-            size="sm"
-            variant="soft"
-            className="h-auto max-w-full py-0.5"
+            variant="secondary"
+            className="h-auto max-w-full py-0.5 break-all whitespace-normal"
           >
-            <span className="break-all whitespace-normal">
-              <span className="opacity-60">{META_LABELS[key] ?? key}：</span>
-              {formatMeta(metadata[key])}
+            <span className="text-muted-foreground">
+              {META_LABELS[key] ?? key}：
             </span>
-          </Chip>
+            {formatMeta(metadata[key])}
+          </Badge>
         ))}
       </div>
     </div>

@@ -105,6 +105,9 @@ export interface TraceStep {
   node: string;
   status: "ok" | "degraded";
   duration_ms: number;
+  // 节点收到的输入；旧版后端保存的轨迹没有这个字段
+  input?: Record<string, unknown>;
+  // 节点的输出摘要
   summary: Record<string, unknown>;
   reason?: string;
 }

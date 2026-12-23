@@ -1,4 +1,11 @@
-import { Card, Chip } from "@heroui/react";
+import { Badge } from "@/components/ui/badge";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 
 import { api, STATUS_LABEL, type DocStatus } from "../lib/api";
 import { useLoader } from "../lib/usePolling";
@@ -13,8 +20,8 @@ const STATUS_ORDER: DocStatus[] = [
 
 function Row({ label, value }: { label: string; value: string | number }) {
   return (
-    <div className="flex justify-between gap-6 border-b border-black/5 py-2 text-sm last:border-0 dark:border-white/10">
-      <span className="opacity-60">{label}</span>
+    <div className="flex justify-between gap-6 border-b py-2 text-sm last:border-0">
+      <span className="text-muted-foreground">{label}</span>
       <span className="text-right">{value}</span>
     </div>
   );
@@ -25,15 +32,15 @@ export default function DashboardPage() {
 
   return (
     <div className="flex max-w-3xl flex-col gap-4">
-      {error && <p className="text-sm text-red-600">{error}</p>}
+      {error && <p className="text-sm text-destructive">{error}</p>}
       <Card>
-        <Card.Header>
-          <Card.Title>{data?.name ?? "知识库"}</Card.Title>
-          <Card.Description>
+        <CardHeader>
+          <CardTitle>{data?.name ?? "知识库"}</CardTitle>
+          <CardDescription>
             {data?.description || "知识库设置只读，由后端环境变量决定。"}
-          </Card.Description>
-        </Card.Header>
-        <Card.Content>
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
           {data && (
             <>
               <Row
@@ -53,26 +60,29 @@ export default function DashboardPage() {
               />
             </>
           )}
-        </Card.Content>
+        </CardContent>
       </Card>
       {data && (
         <Card>
-          <Card.Header>
-            <Card.Title>文档状态</Card.Title>
-          </Card.Header>
-          <Card.Content className="flex flex-wrap gap-2">
+          <CardHeader>
+            <CardTitle>文档状态</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-wrap gap-2">
             {STATUS_ORDER.map((s) => (
-              <Chip
+              <Badge
                 key={s}
-                color={
-                  s === "failed" ? "danger" : s === "ok" ? "success" : "default"
+                variant={
+                  s === "failed"
+                    ? "destructive"
+                    : s === "ok"
+                      ? "success"
+                      : "secondary"
                 }
-                variant="soft"
               >
                 {STATUS_LABEL[s]} {data.status_counts[s] ?? 0}
-              </Chip>
+              </Badge>
             ))}
-          </Card.Content>
+          </CardContent>
         </Card>
       )}
     </div>

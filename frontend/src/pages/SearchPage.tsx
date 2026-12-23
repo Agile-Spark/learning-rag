@@ -1,15 +1,33 @@
-import {
-  Button,
-  Card,
-  Chip,
-  EmptyState,
-  Label,
-  ListBox,
-  Select,
-  Spinner,
-  TextArea,
-} from "@heroui/react";
+import { SearchX, Search as SearchIcon } from "lucide-react";
 import { useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+} from "@/components/ui/empty";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
 
 import MetadataChips from "../components/MetadataChips";
 import {
@@ -25,46 +43,38 @@ const MODES = Object.keys(SEARCH_MODE_LABEL) as SearchMode[];
 
 function HitCard({ hit, mode }: { hit: SearchHit; mode: SearchMode }) {
   return (
-    <div className="rounded-lg border border-black/10 p-3 dark:border-white/15">
-      <div className="mb-2 flex flex-wrap items-center gap-1.5">
-        <Chip size="sm" variant="soft">
-          #{hit.rank}
-        </Chip>
-        <Chip size="sm" variant="soft" color="success">
-          {SCORE_LABEL[mode]} {hit.score.toFixed(mode === "bm25" ? 3 : 4)}
-        </Chip>
-        {mode === "hybrid" && (
-          <>
-            <Chip size="sm" variant="soft" color={hit.vector_rank ? "accent" : "default"}>
-              向量 {hit.vector_rank ? `第 ${hit.vector_rank} 名` : "未命中"}
-            </Chip>
-            <Chip size="sm" variant="soft" color={hit.bm25_rank ? "accent" : "default"}>
-              BM25 {hit.bm25_rank ? `第 ${hit.bm25_rank} 名` : "未命中"}
-            </Chip>
-          </>
-        )}
-        {hit.article_no && (
-          <Chip size="sm" variant="soft" color="accent">
-            {hit.article_no}
-          </Chip>
-        )}
-        {hit.page != null && (
-          <Chip size="sm" variant="soft">
-            第 {hit.page} 页
-          </Chip>
-        )}
-        {hit.category && (
-          <Chip size="sm" variant="soft">
-            {hit.category}
-          </Chip>
-        )}
-      </div>
-      <div className="mb-2 text-sm font-medium">{hit.title}</div>
-      <p className="rounded-md bg-black/5 p-2.5 text-xs leading-relaxed whitespace-pre-wrap dark:bg-white/10">
-        {hit.text}
-      </p>
-      <MetadataChips metadata={hit.metadata} />
-    </div>
+    <Card size="sm" className="shrink-0">
+      <CardHeader>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant="secondary">#{hit.rank}</Badge>
+          <Badge variant="success">
+            {SCORE_LABEL[mode]} {hit.score.toFixed(mode === "bm25" ? 3 : 4)}
+          </Badge>
+          {mode === "hybrid" && (
+            <>
+              <Badge variant={hit.vector_rank ? "default" : "secondary"}>
+                向量 {hit.vector_rank ? `第 ${hit.vector_rank} 名` : "未命中"}
+              </Badge>
+              <Badge variant={hit.bm25_rank ? "default" : "secondary"}>
+                BM25 {hit.bm25_rank ? `第 ${hit.bm25_rank} 名` : "未命中"}
+              </Badge>
+            </>
+          )}
+          {hit.article_no && <Badge>{hit.article_no}</Badge>}
+          {hit.page != null && (
+            <Badge variant="secondary">第 {hit.page} 页</Badge>
+          )}
+          {hit.category && <Badge variant="secondary">{hit.category}</Badge>}
+        </div>
+        <CardTitle>{hit.title}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <p className="rounded-md bg-muted p-2.5 text-xs leading-relaxed whitespace-pre-wrap">
+          {hit.text}
+        </p>
+        <MetadataChips metadata={hit.metadata} />
+      </CardContent>
+    </Card>
   );
 }
 
@@ -96,112 +106,119 @@ export default function SearchPage() {
   return (
     <div className="grid h-full min-h-0 grid-cols-1 gap-4 lg:grid-cols-[22rem_minmax(0,1fr)]">
       <Card className="h-fit">
-        <Card.Header>
-          <Card.Title>检索调试</Card.Title>
-          <Card.Description>
+        <CardHeader>
+          <CardTitle>检索调试</CardTitle>
+          <CardDescription>
             输入查询，返回 top_k 块与相似度分数，用于验证召回效果（不做问答）。
-          </Card.Description>
-        </Card.Header>
-        <Card.Content className="flex flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <Label>查询</Label>
-            <TextArea
-              fullWidth
-              rows={5}
-              aria-label="查询"
-              placeholder="例如：员工迟到怎么处理（Ctrl/⌘ + Enter 检索）"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
-                  void run();
-              }}
-            />
-          </div>
-          <Select
-            fullWidth
-            aria-label="检索方式"
-            value={mode}
-            onChange={(key) => setMode(String(key) as SearchMode)}
-          >
-            <Label>检索方式</Label>
-            <Select.Trigger>
-              <Select.Value />
-              <Select.Indicator />
-            </Select.Trigger>
-            <Select.Popover>
-              <ListBox>
-                {MODES.map((m) => (
-                  <ListBox.Item
-                    key={m}
-                    id={m}
-                    textValue={SEARCH_MODE_LABEL[m]}
-                  >
-                    {SEARCH_MODE_LABEL[m]}
-                    <ListBox.ItemIndicator />
-                  </ListBox.Item>
-                ))}
-              </ListBox>
-            </Select.Popover>
-          </Select>
-          <Select
-            fullWidth
-            aria-label="top_k"
-            value={String(topK)}
-            onChange={(key) => setTopK(Number(key))}
-          >
-            <Label>返回条数</Label>
-            <Select.Trigger>
-              <Select.Value />
-              <Select.Indicator />
-            </Select.Trigger>
-            <Select.Popover>
-              <ListBox>
-                {TOP_K_OPTIONS.map((n) => (
-                  <ListBox.Item key={n} id={String(n)} textValue={`top ${n}`}>
-                    top {n}
-                    <ListBox.ItemIndicator />
-                  </ListBox.Item>
-                ))}
-              </ListBox>
-            </Select.Popover>
-          </Select>
-          {error && <p className="text-sm text-red-600">{error}</p>}
-        </Card.Content>
-        <Card.Footer>
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="search-query">查询</FieldLabel>
+              <Textarea
+                id="search-query"
+                rows={5}
+                placeholder="例如：员工迟到怎么处理（Ctrl/⌘ + Enter 检索）"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
+                    void run();
+                }}
+              />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="search-mode">检索方式</FieldLabel>
+              <Select
+                value={mode}
+                onValueChange={(v) => setMode(v as SearchMode)}
+              >
+                <SelectTrigger id="search-mode" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {MODES.map((m) => (
+                      <SelectItem key={m} value={m}>
+                        {SEARCH_MODE_LABEL[m]}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="search-top-k">返回条数</FieldLabel>
+              <Select
+                value={String(topK)}
+                onValueChange={(v) => setTopK(Number(v))}
+              >
+                <SelectTrigger id="search-top-k" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {TOP_K_OPTIONS.map((n) => (
+                      <SelectItem key={n} value={String(n)}>
+                        top {n}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+            {error && <p className="text-sm text-destructive">{error}</p>}
+          </FieldGroup>
+        </CardContent>
+        <CardFooter>
           <Button
-            fullWidth
-            isDisabled={loading || !query.trim()}
-            onPress={() => void run()}
+            className="w-full"
+            disabled={loading || !query.trim()}
+            onClick={() => void run()}
           >
             {loading ? "检索中…" : "检索"}
           </Button>
-        </Card.Footer>
+        </CardFooter>
       </Card>
 
       <Card className="min-h-0">
-        <Card.Header className="shrink-0">
-          <Card.Title>检索结果</Card.Title>
-          <Card.Description>
+        <CardHeader className="shrink-0">
+          <CardTitle>检索结果</CardTitle>
+          <CardDescription>
             {hits
               ? `${SEARCH_MODE_LABEL[resultMode]} · 共 ${hits.length} 条`
               : "尚未检索"}
-          </Card.Description>
-        </Card.Header>
-        <Card.Content className="min-h-0 flex-1 overflow-y-auto">
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="min-h-0 flex-1 overflow-y-auto">
           {loading ? (
-            <div className="flex items-center justify-center gap-2 py-16 text-sm opacity-70">
-              <Spinner size="sm" />
+            <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+              <Spinner />
               检索中…
             </div>
           ) : hits === null ? (
-            <EmptyState className="py-16 text-sm opacity-60">
-              在左侧输入查询后，结果会显示在这里。
-            </EmptyState>
+            <Empty className="py-16">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <SearchIcon />
+                </EmptyMedia>
+                <EmptyDescription>
+                  在左侧输入查询后，结果会显示在这里。
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : hits.length === 0 ? (
-            <EmptyState className="py-16 text-sm opacity-60">
-              没有结果（知识库可能还没有已完成的文档）。
-            </EmptyState>
+            <Empty className="py-16">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <SearchX />
+                </EmptyMedia>
+                <EmptyDescription>
+                  没有结果（知识库可能还没有已完成的文档）。
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
             <div className="flex flex-col gap-3">
               {hits.map((hit) => (
@@ -209,7 +226,7 @@ export default function SearchPage() {
               ))}
             </div>
           )}
-        </Card.Content>
+        </CardContent>
       </Card>
     </div>
   );

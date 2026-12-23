@@ -18,7 +18,12 @@ def _summary(update: dict[str, Any]) -> dict[str, Any]:
     return {"request_id": update["request_id"], "session_id": update["session_id"]}
 
 
-@traced("initialize", _summary, reset=True)
+@traced(
+    "initialize",
+    _summary,
+    reset=True,
+    inputs=lambda s: {"question": s.get("question", ""), "category": s.get("category", "")},
+)
 def initialize(state: AgentState) -> dict[str, Any]:
     question = (state.get("question") or "").strip()
     if not question:

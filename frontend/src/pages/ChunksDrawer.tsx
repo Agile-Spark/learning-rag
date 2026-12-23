@@ -1,10 +1,21 @@
-import { Check, Copy, Xmark } from "@gravity-ui/icons";
-import { Button, Chip, Drawer } from "@heroui/react";
+import { Check, Copy, X } from "lucide-react";
 import { useState } from "react";
 
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+
+import MetadataChips from "../components/MetadataChips";
 import { api, type ChunkItem, type DocumentItem } from "../lib/api";
 import { useLoader } from "../lib/usePolling";
-import MetadataChips from "../components/MetadataChips";
 
 // 非 https / 非 localhost 访问时没有 navigator.clipboard，退回 execCommand
 async function copyText(text: string): Promise<boolean> {
@@ -28,26 +39,26 @@ async function copyText(text: string): Promise<boolean> {
 
 function CopyButton({ text }: { text: string }) {
   const [state, setState] = useState<"idle" | "ok" | "fail">("idle");
-  const onPress = async () => {
+  const onClick = async () => {
     setState((await copyText(text)) ? "ok" : "fail");
     setTimeout(() => setState("idle"), 1500);
   };
   const label = state === "ok" ? "已复制" : state === "fail" ? "复制失败" : "复制";
   return (
     <Button
-      isIconOnly
-      size="sm"
       variant="ghost"
+      size="icon-sm"
       aria-label={label}
-      className="absolute top-1 right-1 size-7 min-w-0"
-      onPress={() => void onPress()}
+      title={label}
+      className="absolute top-1 right-1"
+      onClick={() => void onClick()}
     >
       {state === "ok" ? (
-        <Check width={14} height={14} className="text-green-600" />
+        <Check className="text-success" />
       ) : state === "fail" ? (
-        <Xmark width={14} height={14} className="text-red-600" />
+        <X className="text-destructive" />
       ) : (
-        <Copy width={14} height={14} />
+        <Copy />
       )}
     </Button>
   );
@@ -56,32 +67,32 @@ function CopyButton({ text }: { text: string }) {
 function ChunkCard({ chunk }: { chunk: ChunkItem }) {
   const { article_no, page, chapter } = chunk.metadata;
   return (
-    <div className="rounded-lg border border-black/10 p-3 dark:border-white/15">
-      <div className="mb-2 flex flex-wrap items-center gap-1.5 text-xs">
-        <Chip size="sm" variant="soft">
-          #{chunk.chunk_index}
-        </Chip>
-        {article_no ? (
-          <Chip size="sm" variant="soft" color="accent">
-            {String(article_no)}
-          </Chip>
-        ) : null}
-        {page != null ? (
-          <Chip size="sm" variant="soft">
-            第 {String(page)} 页
-          </Chip>
-        ) : null}
-        {chapter ? <span className="opacity-60">{String(chapter)}</span> : null}
-        <span className="ml-auto opacity-50">{chunk.text.length} 字</span>
-      </div>
-      <div className="relative rounded-md bg-black/5 dark:bg-white/10">
-        <p className="p-2.5 pr-9 text-xs leading-relaxed whitespace-pre-wrap">
-          {chunk.text}
-        </p>
-        <CopyButton text={chunk.text} />
-      </div>
-      <MetadataChips metadata={chunk.metadata} />
-    </div>
+    <Card size="sm" className="shrink-0">
+      <CardHeader>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <Badge variant="secondary">#{chunk.chunk_index}</Badge>
+          {article_no ? <Badge>{String(article_no)}</Badge> : null}
+          {page != null ? (
+            <Badge variant="secondary">第 {String(page)} 页</Badge>
+          ) : null}
+          {chapter ? (
+            <span className="text-muted-foreground">{String(chapter)}</span>
+          ) : null}
+          <span className="ml-auto text-muted-foreground">
+            {chunk.text.length} 字
+          </span>
+        </div>
+      </CardHeader>
+      <CardContent>
+        <div className="relative rounded-md bg-muted">
+          <p className="p-2.5 pr-11 text-xs leading-relaxed whitespace-pre-wrap">
+            {chunk.text}
+          </p>
+          <CopyButton text={chunk.text} />
+        </div>
+        <MetadataChips metadata={chunk.metadata} />
+      </CardContent>
+    </Card>
   );
 }
 
@@ -104,58 +115,58 @@ export default function ChunksDrawer({
   const pages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
 
   return (
-    <Drawer.Backdrop
-      isOpen={isOpen}
+    <Sheet
+      open={isOpen}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
     >
-      <Drawer.Content placement="right">
-        {/* 内联样式：HeroUI 默认带 sm:w-96，用 class 覆盖不可靠 */}
-        <Drawer.Dialog style={{ width: "min(56rem, 92vw)", maxWidth: "none" }}>
-          <Drawer.CloseTrigger />
-          <Drawer.Header>
-            <Drawer.Heading>块预览：{doc.title}</Drawer.Heading>
-            <p className="text-sm opacity-60">
-              共 {data?.total ?? "-"} 块
-              {doc.category ? ` · ${doc.category}` : ""}
+      <SheetContent
+        side="right"
+        className="data-[side=right]:w-[min(56rem,92vw)] data-[side=right]:sm:max-w-none"
+      >
+        <SheetHeader>
+          <SheetTitle>块预览：{doc.title}</SheetTitle>
+          <SheetDescription>
+            共 {data?.total ?? "-"} 块{doc.category ? ` · ${doc.category}` : ""}
+          </SheetDescription>
+        </SheetHeader>
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4">
+          {error && <p className="text-sm text-destructive">{error}</p>}
+          {!data && !error && (
+            <p className="text-sm text-muted-foreground">加载中…</p>
+          )}
+          {data?.items.map((chunk) => (
+            <ChunkCard key={chunk.chunk_id} chunk={chunk} />
+          ))}
+          {data && data.total === 0 && (
+            <p className="text-sm text-muted-foreground">
+              该文档还没有块（尚未处理成功）。
             </p>
-          </Drawer.Header>
-          <Drawer.Body className="flex flex-col gap-3">
-            {error && <p className="text-sm text-red-600">{error}</p>}
-            {!data && !error && <p className="text-sm opacity-60">加载中…</p>}
-            {data?.items.map((chunk) => (
-              <ChunkCard key={chunk.chunk_id} chunk={chunk} />
-            ))}
-            {data && data.total === 0 && (
-              <p className="text-sm opacity-70">
-                该文档还没有块（尚未处理成功）。
-              </p>
-            )}
-          </Drawer.Body>
-          <Drawer.Footer className="flex items-center justify-between gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={page <= 1}
-              onPress={() => setPage(page - 1)}
-            >
-              上一页
-            </Button>
-            <span className="text-sm">
-              {page} / {pages}
-            </span>
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={page >= pages}
-              onPress={() => setPage(page + 1)}
-            >
-              下一页
-            </Button>
-          </Drawer.Footer>
-        </Drawer.Dialog>
-      </Drawer.Content>
-    </Drawer.Backdrop>
+          )}
+        </div>
+        <SheetFooter className="flex-row items-center justify-between gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={page <= 1}
+            onClick={() => setPage(page - 1)}
+          >
+            上一页
+          </Button>
+          <span className="text-sm">
+            {page} / {pages}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={page >= pages}
+            onClick={() => setPage(page + 1)}
+          >
+            下一页
+          </Button>
+        </SheetFooter>
+      </SheetContent>
+    </Sheet>
   );
 }

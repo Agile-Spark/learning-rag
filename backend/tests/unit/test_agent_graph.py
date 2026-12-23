@@ -107,6 +107,18 @@ def test_hybrid_fuses_both_routes(tmp_path: Path) -> None:
         e["data"] for e in events if e["event"] == "node" and e["data"]["node"] == "fusion"
     )
     assert fusion["summary"]["fused"] == 3  # doc1（两路）+ doc2（向量）+ doc3（BM25）
+    # 轨迹同时记录节点收到的输入：两路候选各自的命中数
+    assert fusion["input"]["vector_hits"] == 2
+    assert fusion["input"]["keyword_hits"] == 2
+
+
+def test_every_node_records_its_input(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path)
+    events = _run(runtime, "迟到怎么处理？")
+    nodes = [e["data"] for e in events if e["event"] == "node"]
+    assert nodes and all(isinstance(n["input"], dict) for n in nodes)
+    initialize = next(n for n in nodes if n["node"] == "initialize")
+    assert initialize["input"]["question"] == "迟到怎么处理？"
 
 
 # ---- 分支 ----

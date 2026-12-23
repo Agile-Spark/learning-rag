@@ -1,5 +1,46 @@
-import { Button, Card, Chip, Input, ListBox, Select } from "@heroui/react";
 import { useRef, useState } from "react";
+
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge, type badgeVariants } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type { VariantProps } from "class-variance-authority";
 
 import {
   api,
@@ -13,15 +54,15 @@ import { useLoader } from "../lib/usePolling";
 import ChunksDrawer from "./ChunksDrawer";
 
 const PAGE_SIZE = 20;
-const STATUS_COLOR: Record<
+const STATUS_VARIANT: Record<
   DocStatus,
-  "default" | "accent" | "success" | "warning" | "danger"
+  NonNullable<VariantProps<typeof badgeVariants>["variant"]>
 > = {
-  pending: "default",
+  pending: "secondary",
   queued: "warning",
-  processing: "accent",
+  processing: "default",
   ok: "success",
-  failed: "danger",
+  failed: "destructive",
 };
 
 type Notice = { kind: "ok" | "error"; text: string } | null;
@@ -45,6 +86,7 @@ export default function DocumentsPage() {
     seq: number;
     open: boolean;
   } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<DocumentItem | null>(null);
   const [batchTotal, setBatchTotal] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -139,8 +181,6 @@ export default function DocumentsPage() {
     });
 
   const remove = (doc: DocumentItem) => {
-    if (!window.confirm(`确定删除「${doc.title}」？文档、块和文件都会被删除。`))
-      return;
     void run(async () => {
       await api.remove(doc.doc_id);
       setSelected((prev) => {
@@ -168,14 +208,14 @@ export default function DocumentsPage() {
   return (
     <div className="flex h-full min-h-0 flex-col gap-4">
       <Card className="shrink-0">
-        <Card.Header>
-          <Card.Title>文档管理</Card.Title>
-          <Card.Description>
+        <CardHeader>
+          <CardTitle>文档管理</CardTitle>
+          <CardDescription>
             上传 PDF，选中后点「处理选中」：后台只会启动一个 worker
             逐份解析、切分、向量化；已有任务在执行时不能再次触发。
-          </Card.Description>
-        </Card.Header>
-        <Card.Content className="flex flex-col gap-3">
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <Input
               className="w-48"
@@ -193,118 +233,102 @@ export default function DocumentsPage() {
               onChange={(e) => void upload(e.target.files)}
             />
             <Button
-              isDisabled={uploading}
-              onPress={() => fileInput.current?.click()}
+              disabled={uploading}
+              onClick={() => fileInput.current?.click()}
             >
               {uploading ? "上传中…" : "上传 PDF"}
             </Button>
-            <span className="mx-2 h-6 w-px bg-black/15 dark:bg-white/20" />
+            <Separator orientation="vertical" className="mx-2 h-6" />
             <Button
               variant="secondary"
-              isDisabled={busy || selected.size === 0}
-              onPress={() => void processIds([...selected])}
+              disabled={busy || selected.size === 0}
+              onClick={() => void processIds([...selected])}
             >
               处理选中（{selected.size}）
             </Button>
             <Button
               variant="secondary"
-              isDisabled={busy}
-              onPress={() => void processAllPending()}
+              disabled={busy}
+              onClick={() => void processAllPending()}
             >
               处理全部待处理
             </Button>
             {(busy || remaining > 0) && (
-              <Chip color="warning" variant="soft">
+              <Badge variant="warning">
                 有任务在执行
                 {batchTotal >= remaining &&
                   remaining > 0 &&
                   `：${batchTotal - remaining} / ${batchTotal}`}
-              </Chip>
+              </Badge>
             )}
           </div>
           <div className="flex items-center gap-2 text-sm">
-            <span className="opacity-60">状态筛选</span>
+            <span className="text-muted-foreground">状态筛选</span>
             <Select
-              aria-label="状态筛选"
-              className="w-40"
               value={status || "all"}
-              onChange={(key) => {
-                const k = String(key);
+              onValueChange={(k) => {
                 setStatus(k === "all" ? "" : k);
                 setPage(1);
               }}
             >
-              <Select.Trigger>
-                <Select.Value />
-                <Select.Indicator />
-              </Select.Trigger>
-              <Select.Popover>
-                <ListBox>
-                  <ListBox.Item id="all" textValue="全部">
-                    全部
-                    <ListBox.ItemIndicator />
-                  </ListBox.Item>
-                  {(Object.keys(STATUS_LABEL) as DocStatus[]).map((s) => {
-                    const label = `${STATUS_LABEL[s]}${data ? `（${data.status_counts[s] ?? 0}）` : ""}`;
-                    return (
-                      <ListBox.Item key={s} id={s} textValue={label}>
-                        {label}
-                        <ListBox.ItemIndicator />
-                      </ListBox.Item>
-                    );
-                  })}
-                </ListBox>
-              </Select.Popover>
+              <SelectTrigger aria-label="状态筛选" className="w-40">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  <SelectItem value="all">全部</SelectItem>
+                  {(Object.keys(STATUS_LABEL) as DocStatus[]).map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {STATUS_LABEL[s]}
+                      {data ? `（${data.status_counts[s] ?? 0}）` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
             </Select>
           </div>
           {notice && (
-            <p
-              className={`text-sm ${notice.kind === "error" ? "text-red-600" : "text-green-700"}`}
-            >
-              {notice.text}
-            </p>
+            <Alert variant={notice.kind === "error" ? "destructive" : "default"}>
+              <AlertDescription>{notice.text}</AlertDescription>
+            </Alert>
           )}
-          {error && <p className="text-sm text-red-600">{error}</p>}
-        </Card.Content>
+          {error && <p className="text-sm text-destructive">{error}</p>}
+        </CardContent>
       </Card>
 
       <Card className="min-h-0 flex-1">
-        <Card.Content className="min-h-0 flex-1 overflow-auto">
-          <table className="w-full min-w-[760px] text-left text-sm">
-            <thead className="sticky top-0 z-10 bg-surface shadow-[0_1px_0_0_rgba(0,0,0,0.1)] dark:shadow-[0_1px_0_0_rgba(255,255,255,0.15)]">
-              <tr className="border-b border-black/10 dark:border-white/15">
-                <th className="w-8 py-2">
-                  <input
-                    type="checkbox"
+        {/* Table 自带的 table-container 作为滚动容器，表头才能 sticky */}
+        <CardContent className="min-h-0 flex-1 overflow-hidden [&_[data-slot=table-container]]:h-full [&_[data-slot=table-container]]:overflow-auto">
+          <Table className="min-w-[760px]">
+            <TableHeader className="sticky top-0 z-10 bg-card shadow-[0_1px_0_0_var(--border)]">
+              <TableRow>
+                <TableHead className="w-8">
+                  <Checkbox
                     aria-label="选择本页"
                     checked={allOnPageSelected}
-                    onChange={togglePage}
+                    onCheckedChange={togglePage}
                   />
-                </th>
-                <th className="py-2">标题</th>
-                <th className="py-2">类别</th>
-                <th className="py-2">状态</th>
-                <th className="py-2">块数</th>
-                <th className="py-2">大小</th>
-                <th className="py-2">更新时间</th>
-                <th className="py-2">操作</th>
-              </tr>
-            </thead>
-            <tbody>
+                </TableHead>
+                <TableHead>标题</TableHead>
+                <TableHead>类别</TableHead>
+                <TableHead>状态</TableHead>
+                <TableHead>块数</TableHead>
+                <TableHead>大小</TableHead>
+                <TableHead>更新时间</TableHead>
+                <TableHead>操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {items.map((doc) => (
-                <tr
-                  key={doc.doc_id}
-                  className="border-b border-black/5 align-top dark:border-white/10"
-                >
-                  <td className="py-2">
-                    <input
-                      type="checkbox"
+                <TableRow key={doc.doc_id} className="align-top">
+                  <TableCell>
+                    <Checkbox
                       aria-label={`选择 ${doc.title}`}
                       checked={selected.has(doc.doc_id)}
-                      onChange={() => toggle(doc.doc_id)}
+                      onCheckedChange={() => toggle(doc.doc_id)}
                     />
-                  </td>
-                  <td className="py-2">
+                  </TableCell>
+                  <TableCell className="whitespace-normal">
                     {editing?.id === doc.doc_id ? (
                       <Input
                         aria-label="标题"
@@ -317,19 +341,19 @@ export default function DocumentsPage() {
                       <>
                         <div>{doc.title}</div>
                         {doc.status === "failed" && doc.error && (
-                          <div className="mt-1 text-xs text-red-600">
+                          <div className="mt-1 text-xs text-destructive">
                             {doc.error}
                           </div>
                         )}
                         {doc.ocr_needed && (
-                          <div className="mt-1 text-xs opacity-60">
+                          <div className="mt-1 text-xs text-muted-foreground">
                             含需 OCR 页（已跳过）
                           </div>
                         )}
                       </>
                     )}
-                  </td>
-                  <td className="py-2">
+                  </TableCell>
+                  <TableCell>
                     {editing?.id === doc.doc_id ? (
                       <Input
                         aria-label="类别"
@@ -341,26 +365,26 @@ export default function DocumentsPage() {
                     ) : (
                       doc.category || "-"
                     )}
-                  </td>
-                  <td className="py-2">
-                    <Chip color={STATUS_COLOR[doc.status]} variant="soft">
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant={STATUS_VARIANT[doc.status]}>
                       {STATUS_LABEL[doc.status]}
-                    </Chip>
-                  </td>
-                  <td className="py-2">{doc.chunk_count}</td>
-                  <td className="py-2">{formatSize(doc.size)}</td>
-                  <td className="py-2">{formatTime(doc.updated_at)}</td>
-                  <td className="py-2">
+                    </Badge>
+                  </TableCell>
+                  <TableCell>{doc.chunk_count}</TableCell>
+                  <TableCell>{formatSize(doc.size)}</TableCell>
+                  <TableCell>{formatTime(doc.updated_at)}</TableCell>
+                  <TableCell>
                     <div className="flex flex-wrap gap-1">
                       {editing?.id === doc.doc_id ? (
                         <>
-                          <Button size="sm" onPress={saveEdit}>
+                          <Button size="sm" onClick={saveEdit}>
                             保存
                           </Button>
                           <Button
                             size="sm"
                             variant="ghost"
-                            onPress={() => setEditing(null)}
+                            onClick={() => setEditing(null)}
                           >
                             取消
                           </Button>
@@ -370,7 +394,7 @@ export default function DocumentsPage() {
                           <Button
                             size="sm"
                             variant="secondary"
-                            onPress={() =>
+                            onClick={() =>
                               setPreview((p) => ({
                                 doc,
                                 seq: (p?.seq ?? 0) + 1,
@@ -383,7 +407,7 @@ export default function DocumentsPage() {
                           <Button
                             size="sm"
                             variant="secondary"
-                            onPress={() =>
+                            onClick={() =>
                               setEditing({
                                 id: doc.doc_id,
                                 title: doc.title,
@@ -395,37 +419,40 @@ export default function DocumentsPage() {
                           </Button>
                           <Button
                             size="sm"
-                            variant="danger-soft"
-                            isDisabled={
+                            variant="destructive"
+                            disabled={
                               doc.status === "queued" ||
                               doc.status === "processing"
                             }
-                            onPress={() => remove(doc)}
+                            onClick={() => setPendingDelete(doc)}
                           >
                             删除
                           </Button>
                         </>
                       )}
                     </div>
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
               {data && items.length === 0 && (
-                <tr>
-                  <td colSpan={8} className="py-6 text-center opacity-60">
+                <TableRow>
+                  <TableCell
+                    colSpan={8}
+                    className="py-6 text-center text-muted-foreground"
+                  >
                     暂无文档，先上传 PDF。
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               )}
-            </tbody>
-          </table>
-        </Card.Content>
-        <Card.Footer className="flex shrink-0 items-center gap-2">
+            </TableBody>
+          </Table>
+        </CardContent>
+        <CardFooter className="flex shrink-0 items-center gap-2">
           <Button
             size="sm"
             variant="secondary"
-            isDisabled={page <= 1}
-            onPress={() => setPage(page - 1)}
+            disabled={page <= 1}
+            onClick={() => setPage(page - 1)}
           >
             上一页
           </Button>
@@ -435,12 +462,12 @@ export default function DocumentsPage() {
           <Button
             size="sm"
             variant="secondary"
-            isDisabled={page >= pages}
-            onPress={() => setPage(page + 1)}
+            disabled={page >= pages}
+            onClick={() => setPage(page + 1)}
           >
             下一页
           </Button>
-        </Card.Footer>
+        </CardFooter>
       </Card>
 
       {preview && (
@@ -451,6 +478,33 @@ export default function DocumentsPage() {
           onClose={() => setPreview((p) => (p ? { ...p, open: false } : p))}
         />
       )}
+
+      <AlertDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDelete(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除文档</AlertDialogTitle>
+            <AlertDialogDescription>
+              确定删除「{pendingDelete?.title}」？文档、块和文件都会被删除。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (pendingDelete) remove(pendingDelete);
+              }}
+            >
+              删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

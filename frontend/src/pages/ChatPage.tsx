@@ -1,7 +1,65 @@
-import { Button, Chip, Input, Spinner, TextArea } from "@heroui/react";
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import {
+  ListChecks,
+  LoaderCircle,
+  MessageCircleQuestion,
+  Square,
+  ArrowUp,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 
+import { Badge } from "@/components/ui/badge";
+import { Bubble, BubbleContent } from "@/components/ui/bubble";
+import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupTextarea,
+} from "@/components/ui/input-group";
+import { Message, MessageContent } from "@/components/ui/message";
+import {
+  MessageScroller,
+  MessageScrollerButton,
+  MessageScrollerContent,
+  MessageScrollerItem,
+  MessageScrollerProvider,
+  MessageScrollerViewport,
+} from "@/components/ui/message-scroller";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
+import {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
+} from "@/components/ui/trace";
+
+import Markdown from "../components/Markdown";
+import StepTimeline from "../components/StepTimeline";
+import { NODE_LABEL } from "../lib/nodes";
 import {
   api,
   type ChatEvent,
@@ -11,29 +69,15 @@ import {
 } from "../lib/api";
 import { useChatContext } from "../lib/chatContext";
 
-const NODE_LABEL: Record<string, string> = {
-  initialize: "初始化",
-  classify_intent: "意图识别",
-  rewrite_query: "问题改写",
-  plan_query: "检索规划",
-  dense_retrieval: "向量检索",
-  sparse_retrieval: "关键词检索",
-  fusion: "结果融合",
-  rerank: "重排序",
-  evaluate_retrieval: "证据评估",
-  assemble_context: "上下文组装",
-  generate_answer: "生成回答",
-  validate_answer: "答案校验",
-  quality_gate: "质量把关",
-  format_response: "格式化",
-  persist_trace: "保存轨迹",
-};
-
 const INTENT_LABEL: Record<string, string> = {
   knowledge_qa: "知识问答",
   chitchat: "闲聊",
   out_of_scope: "超出范围",
 };
+
+// 限定检索的文档类别；空字符串表示不限。可选值与上传时填写的「类别」一致
+const ALL_CATEGORIES = "all";
+const CATEGORY_OPTIONS = ["现行制度", "内控"];
 
 type MessageStatus = "streaming" | "done" | "error";
 
@@ -54,62 +98,31 @@ const newId = () => Math.random().toString(36).slice(2);
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-// 把答案里的 [1] 标成小徽标，对应下方的引用块
-function AnswerText({ text }: { text: string }) {
-  return (
-    <p className="text-sm leading-relaxed whitespace-pre-wrap">
-      {text.split(/(\[\d+\])/).map((part, i) =>
-        /^\[\d+\]$/.test(part) ? (
-          <sup key={i} className="mx-0.5 font-medium text-blue-600 dark:text-blue-400">
-            {part}
-          </sup>
-        ) : (
-          <Fragment key={i}>{part}</Fragment>
-        ),
-      )}
-    </p>
-  );
-}
-
-function StepChips({ steps }: { steps: TraceStep[] }) {
-  return (
-    <div className="flex flex-wrap gap-1.5">
-      {steps.map((step, i) => (
-        <Chip
-          key={`${step.node}-${i}`}
-          size="sm"
-          variant="soft"
-          color={step.status === "degraded" ? "warning" : "default"}
-        >
-          {NODE_LABEL[step.node] ?? step.node} · {step.duration_ms}ms
-          {step.status === "degraded" ? "（降级）" : ""}
-        </Chip>
-      ))}
-    </div>
-  );
-}
-
 function CitationList({ citations }: { citations: Citation[] }) {
   if (!citations.length) return null;
   return (
     <div className="mt-3 flex flex-col gap-2">
-      <div className="text-xs opacity-60">引用来源</div>
+      <div className="text-xs text-muted-foreground">引用来源</div>
       {citations.map((c) => (
-        <details
+        <Collapsible
           key={c.chunk_id}
-          className="rounded-lg border border-black/10 p-2.5 text-xs dark:border-white/15"
+          className="rounded-lg border p-2.5 text-xs"
         >
-          <summary className="cursor-pointer">
-            <span className="mr-1.5 font-medium text-blue-600 dark:text-blue-400">[{c.index}]</span>
+          <CollapsibleTrigger className="w-full cursor-pointer text-left">
+            <span className="mr-1.5 font-medium text-primary">[{c.index}]</span>
             {c.title}
             {c.article_no ? ` · ${c.article_no}` : ""}
             {c.page != null ? ` · 第 ${c.page} 页` : ""}
-            <span className="ml-1.5 opacity-60">得分 {c.score.toFixed(3)}</span>
-          </summary>
-          <p className="mt-2 rounded-md bg-black/5 p-2 leading-relaxed whitespace-pre-wrap dark:bg-white/10">
-            {c.text}
-          </p>
-        </details>
+            <Badge className="ml-2 bg-sky-50 text-sky-700 dark:bg-sky-950 dark:text-sky-300">
+               得分 {c.score.toFixed(3)}
+            </Badge>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <p className="mt-2 rounded-md bg-muted p-2 leading-relaxed whitespace-pre-wrap">
+              {c.text}
+            </p>
+          </CollapsibleContent>
+        </Collapsible>
       ))}
     </div>
   );
@@ -131,88 +144,105 @@ function TraceLoader({ traceId }: { traceId: string }) {
       setLoading(false);
     }
   };
-  if (steps) return <StepChips steps={steps} />;
+  if (steps) return <StepTimeline steps={steps} />;
   return (
     <div className="flex items-center gap-2 text-xs">
-      <button
-        type="button"
-        className="opacity-60 hover:opacity-100"
+      <Button
+        variant="link"
+        size="xs"
+        className="px-0"
         disabled={loading}
         onClick={() => void load()}
       >
         {loading ? "加载中…" : "加载详情"}
-      </button>
-      {error && <span className="text-red-600">{error}</span>}
+      </Button>
+      {error && <span className="text-destructive">{error}</span>}
     </div>
   );
 }
 
-function AssistantBubble({ message }: { message: ChatMessage }) {
+function AssistantMessage({ message }: { message: ChatMessage }) {
   const { response } = message;
   const waiting = message.status === "streaming" && !message.content;
   const last = message.steps[message.steps.length - 1];
   return (
-    <div className="w-full min-w-0 py-1">
-      {waiting ? (
-        <div className="flex items-center gap-2 text-sm opacity-70">
-          <Spinner size="sm" />
-          {last ? `${NODE_LABEL[last.node] ?? last.node}完成…` : "思考中…"}
-        </div>
-      ) : (
-        <AnswerText text={message.content} />
-      )}
-      {message.error && <p className="mt-2 text-sm text-red-600">{message.error}</p>}
-      <CitationList citations={message.citations} />
-      {response && (
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <Chip size="sm" variant="soft" color="accent">
-            {INTENT_LABEL[response.intent] ?? response.intent}
-          </Chip>
-          {response.evidence_score > 0 && (
-            <Chip
-              size="sm"
-              variant="soft"
-              color={response.evidence_sufficient ? "success" : "warning"}
-            >
-              证据 {response.evidence_score.toFixed(3)}
-            </Chip>
-          )}
-          {response.validation.fallback && (
-            <Chip size="sm" variant="soft" color="warning">
-              已降级为原文摘录
-            </Chip>
-          )}
-          {response.retry_count > 0 && (
-            <Chip size="sm" variant="soft">
-              重试 {response.retry_count} 次
-            </Chip>
-          )}
-          {message.latencyMs != null && (
-            <Chip size="sm" variant="soft">
-              {(message.latencyMs / 1000).toFixed(1)}s
-            </Chip>
-          )}
-          {response.rewritten_query && (
-            <span className="text-xs opacity-60">改写为：{response.rewritten_query}</span>
-          )}
-        </div>
-      )}
-      {(message.steps.length > 0 || message.traceId) && (
-        <details className="mt-3 text-xs">
-          <summary className="cursor-pointer opacity-60">
-            执行过程{message.steps.length ? `（${message.steps.length} 步）` : ""}
-            {message.traceId ? ` · ${message.traceId.slice(0, 8)}` : ""}
-          </summary>
-          <div className="mt-2">
-            {message.steps.length > 0 ? (
-              <StepChips steps={message.steps} />
-            ) : (
-              <TraceLoader traceId={message.traceId} />
+    <Message>
+      <MessageContent className="min-w-0 py-1">
+        {waiting ? (
+          <Trace>
+            <TraceLine status="running">
+              <TraceIcon>
+                <LoaderCircle className="animate-spin" />
+              </TraceIcon>
+              <TraceTitle>
+                {last ? `${NODE_LABEL[last.node] ?? last.node}完成…` : "思考中…"}
+              </TraceTitle>
+            </TraceLine>
+          </Trace>
+        ) : (
+          <Markdown>{message.content}</Markdown>
+        )}
+        {message.error && (
+          <p className="mt-2 text-sm text-destructive">{message.error}</p>
+        )}
+        <CitationList citations={message.citations} />
+        {response && (
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <Badge>{INTENT_LABEL[response.intent] ?? response.intent}</Badge>
+            {response.evidence_score > 0 && (
+              <Badge
+                variant={response.evidence_sufficient ? "success" : "warning"}
+              >
+                证据 {response.evidence_score.toFixed(3)}
+              </Badge>
+            )}
+            {response.validation.fallback && (
+              <Badge variant="warning">已降级为原文摘录</Badge>
+            )}
+            {response.retry_count > 0 && (
+              <Badge variant="secondary">重试 {response.retry_count} 次</Badge>
+            )}
+            {message.latencyMs != null && (
+              <Badge variant="secondary">
+                {(message.latencyMs / 1000).toFixed(1)}s
+              </Badge>
+            )}
+            {response.rewritten_query && (
+              <span className="text-xs text-muted-foreground">
+                改写为：{response.rewritten_query}
+              </span>
             )}
           </div>
-        </details>
-      )}
-    </div>
+        )}
+        {(message.steps.length > 0 || message.traceId) && (
+          <Trace className="mt-3">
+            <TraceCollapsible>
+              <TraceCollapsibleTrigger>
+                <TraceLine>
+                  <TraceIcon>
+                    <ListChecks />
+                  </TraceIcon>
+                  <TraceTitle>
+                    执行过程
+                    {message.steps.length
+                      ? `（${message.steps.length} 步）`
+                      : ""}
+                    {message.traceId ? ` · ${message.traceId.slice(0, 8)}` : ""}
+                  </TraceTitle>
+                </TraceLine>
+              </TraceCollapsibleTrigger>
+              <TraceCollapsibleContent className="ml-0 border-l-0 pl-0">
+                {message.steps.length > 0 ? (
+                  <StepTimeline steps={message.steps} />
+                ) : (
+                  <TraceLoader traceId={message.traceId} />
+                )}
+              </TraceCollapsibleContent>
+            </TraceCollapsible>
+          </Trace>
+        )}
+      </MessageContent>
+    </Message>
   );
 }
 
@@ -233,11 +263,6 @@ export default function ChatPage() {
   const localSessionRef = useRef("");
   const questionRef = useRef("");
   const abortRef = useRef<AbortController | null>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: "end" });
-  }, [messages]);
 
   // URL 里的会话变化（点侧边栏、新对话、浏览器前进后退）时切换对话内容
   useEffect(() => {
@@ -401,52 +426,90 @@ export default function ChatPage() {
   };
 
   const composer = (
-    <div className="rounded-3xl border border-black/10 bg-white p-3 shadow-sm dark:border-white/15 dark:bg-white/5">
-      <TextArea
-        fullWidth
-        rows={2}
-        aria-label="问题"
-        placeholder="输入问题（Enter 发送，Shift + Enter 换行）"
-        value={input}
-        onChange={(e) => setInput(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-            e.preventDefault();
-            void send();
-          }
-        }}
-      />
-      <div className="mt-2 flex items-center justify-between gap-2">
-        <Input
-          aria-label="限定类别"
-          placeholder="限定类别（可选）"
-          className="w-48"
-          value={category}
-          onChange={(e) => setCategory(e.target.value)}
+    <div className="flex flex-col gap-2">
+      <InputGroup className="rounded-lg has-[[data-slot=input-group-control]:focus-visible]:border-input! has-[[data-slot=input-group-control]:focus-visible]:ring-0!">
+        <InputGroupTextarea
+          rows={2}
+          aria-label="问题"
+          placeholder="输入问题（Enter 发送，Shift + Enter 换行）"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void send();
+            }
+          }}
         />
-        {busy ? (
-          <Button variant="secondary" onPress={stop}>
-            停止
-          </Button>
-        ) : (
-          <Button isDisabled={!input.trim()} onPress={() => void send()}>
-            发送
-          </Button>
-        )}
-      </div>
+        <InputGroupAddon align="block-end">
+          <Select
+            value={category || ALL_CATEGORIES}
+            onValueChange={(v) => setCategory(v === ALL_CATEGORIES ? "" : v)}
+          >
+            <SelectTrigger
+              size="sm"
+              aria-label="限定类别"
+              className="border-0 bg-transparent shadow-none dark:bg-transparent"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent side="top" align="start">
+              <SelectGroup>
+                <SelectItem value={ALL_CATEGORIES}>全部类别</SelectItem>
+                {CATEGORY_OPTIONS.map((c) => (
+                  <SelectItem key={c} value={c}>
+                    {c}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+          {busy ? (
+            <InputGroupButton
+              variant="secondary"
+              size="sm"
+              className="ml-auto"
+              onClick={stop}
+            >
+              <Square />
+              停止
+            </InputGroupButton>
+          ) : (
+            <InputGroupButton
+              variant="default"
+              size="sm"
+              className="ml-auto"
+              disabled={!input.trim()}
+              onClick={() => void send()}
+            >
+              <ArrowUp />
+              发送
+            </InputGroupButton>
+          )}
+        </InputGroupAddon>
+      </InputGroup>
     </div>
   );
 
-  const errorLine = error && <p className="mb-2 text-sm text-red-600">{error}</p>;
+  const errorLine = error && (
+    <p className="mb-2 text-sm text-destructive">{error}</p>
+  );
 
   if (messages.length === 0 && !loadingHistory) {
     return (
       <div className="flex h-full flex-col items-center justify-center px-4">
         <div className="w-full max-w-3xl">
-          <h1 className="mb-6 text-center text-2xl font-semibold">有什么可以帮你的？</h1>
-          <p className="mb-6 text-center text-sm opacity-60">
-            基于知识库回答，答案附带引用来源；同一会话支持多轮追问，例如“员工迟到怎么处理？”。
-          </p>
+          <Empty className="mb-4 flex-none">
+            <EmptyHeader className="max-w-none">
+              <EmptyMedia variant="icon">
+                <MessageCircleQuestion />
+              </EmptyMedia>
+              <EmptyTitle className="text-2xl">有什么可以帮你的？</EmptyTitle>
+              <EmptyDescription>
+                基于知识库回答，答案附带引用来源；同一会话支持多轮追问，例如“员工迟到怎么处理？”。
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
           {errorLine}
           {composer}
         </div>
@@ -456,27 +519,46 @@ export default function ChatPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 pt-14 pb-6">
-          {loadingHistory && (
-            <div className="flex justify-center py-16">
-              <Spinner />
-            </div>
-          )}
-          {messages.map((m) =>
-            m.role === "user" ? (
-              <div key={m.id} className="flex justify-end">
-                <div className="max-w-[85%] rounded-3xl bg-black/[0.06] px-4 py-2.5 text-sm whitespace-pre-wrap dark:bg-white/10">
-                  {m.content}
-                </div>
-              </div>
-            ) : (
-              <AssistantBubble key={m.id} message={m} />
-            ),
-          )}
-          <div ref={bottomRef} />
+      <MessageScrollerProvider autoScroll defaultScrollPosition="end">
+        <div className="min-h-0 flex-1">
+          <MessageScroller>
+            <MessageScrollerViewport>
+              <MessageScrollerContent
+                aria-busy={busy}
+                className="mx-auto w-full max-w-3xl px-4 pt-14 pb-6"
+              >
+                {loadingHistory && (
+                  <div className="flex justify-center py-16">
+                    <Spinner className="size-6" />
+                  </div>
+                )}
+                {messages.map((m) => (
+                  <MessageScrollerItem
+                    key={m.id}
+                    messageId={m.id}
+                    scrollAnchor={m.role === "user"}
+                  >
+                    {m.role === "user" ? (
+                      <Message align="end">
+                        <MessageContent>
+                          <Bubble align="end" variant="muted">
+                            <BubbleContent className="whitespace-pre-wrap">
+                              {m.content}
+                            </BubbleContent>
+                          </Bubble>
+                        </MessageContent>
+                      </Message>
+                    ) : (
+                      <AssistantMessage message={m} />
+                    )}
+                  </MessageScrollerItem>
+                ))}
+              </MessageScrollerContent>
+            </MessageScrollerViewport>
+            <MessageScrollerButton />
+          </MessageScroller>
         </div>
-      </div>
+      </MessageScrollerProvider>
       <div className="shrink-0 px-4 pb-4">
         <div className="mx-auto w-full max-w-3xl">
           {errorLine}
