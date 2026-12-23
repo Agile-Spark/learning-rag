@@ -8,6 +8,7 @@ import pdfplumber
 import pymupdf
 
 from rag_agent.models.schemas import PageText, ParsedDocument
+from rag_agent.rag.ingestion.ocr_manual import file_sha256, manual_ocr_text
 
 
 def _page_needs_ocr(page: pymupdf.Page, text: str) -> bool:
@@ -52,6 +53,7 @@ def _extract_tables(path: Path) -> dict[int, list[str]]:
 class PdfLoader:
     def load(self, path: Path) -> ParsedDocument:
         tables_by_page = _extract_tables(path)
+        digest = file_sha256(path)
         pages: list[PageText] = []
         tables_markdown: list[tuple[int, str]] = []
         ocr_needed = False
@@ -61,7 +63,13 @@ class PdfLoader:
                 needs_ocr = _page_needs_ocr(page, text)
                 if needs_ocr:
                     ocr_needed = True
-                    pages.append(PageText(page=index, text="", ocr_needed=True))
+                    pages.append(
+                        PageText(
+                            page=index,
+                            text=manual_ocr_text(digest, index),
+                            ocr_needed=True,
+                        )
+                    )
                     continue
                 page_tables = tables_by_page.get(index, [])
                 if page_tables:

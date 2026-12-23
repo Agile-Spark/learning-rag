@@ -47,7 +47,7 @@ def test_table_pdf_uses_pdfplumber_markdown() -> None:
 
 
 @pytest.mark.skipif(_data_root() is None, reason="未设置可读的 RAG_DATA_DIR")
-def test_ocr_page_marked_and_skipped() -> None:
+def test_ocr_page_marked_and_manually_transcribed() -> None:
     root = _data_root()
     assert root is not None
     path = (
@@ -62,12 +62,38 @@ def test_ocr_page_marked_and_skipped() -> None:
     ocr_pages = [page for page in parsed.pages if page.ocr_needed]
     assert len(ocr_pages) == 1
     assert ocr_pages[0].page == 20
+    assert "公司无其他内部控制相关的重大事项说明。" in ocr_pages[0].text
     nodes = _nodes(path, "d1")
     assert nodes
     assert all(node.metadata["ocr_needed"] for node in nodes)
-    assert all(node.metadata["page"] != 20 for node in nodes)
+    page20 = [node for node in nodes if node.metadata["page"] == 20]
+    assert page20
+    assert any("公司无其他内部控制相关的重大事项说明。" in node.text for node in page20)
     cleaned = TextCleaner().clean(parsed.pages)
-    assert any(page.ocr_needed and page.page == 20 for page in cleaned)
+    page20_clean = next(page for page in cleaned if page.page == 20)
+    assert page20_clean.ocr_needed
+    assert "公司无其他内部控制相关的重大事项说明。" in page20_clean.text
+
+
+def test_unknown_scan_page_still_skipped(tmp_path: Path) -> None:
+    import pymupdf
+
+    path = tmp_path / "scan.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 32, 32), 0)
+    pix.clear_with(200)
+    page.insert_image(page.rect, pixmap=pix)
+    doc.save(str(path))
+    doc.close()
+
+    parsed = PdfLoader().load(path)
+    assert parsed.ocr_needed
+    assert parsed.pages[0].ocr_needed
+    assert parsed.pages[0].text == ""
+    cleaned = TextCleaner().clean(parsed.pages)
+    assert cleaned[0].ocr_needed
+    assert cleaned[0].text == ""
 
 
 def test_parse_generated_pdfs(tmp_path: Path) -> None:

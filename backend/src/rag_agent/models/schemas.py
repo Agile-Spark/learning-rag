@@ -12,6 +12,10 @@ class PageText:
     text: str
     ocr_needed: bool = False
 
+    def has_text(self) -> bool:
+        """扫描页补录成功后也算有正文，清洗和切分应继续处理。"""
+        return bool(self.text.strip())
+
 
 @dataclass
 class ParsedDocument:

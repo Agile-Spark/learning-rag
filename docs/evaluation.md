@@ -111,7 +111,7 @@ RAGAS 使用 0.4 的 collection 指标。每个指标实现 `score()` / `ascore(
 
 模型调用不走 RAGAS 自带的供应商客户端：
 
-- `GatewayRagasLLM`：把 `ChatClient.complete` 适配成 RAGAS 的结构化输出。系统提示要求只返回 JSON，并附上该步的 JSON Schema；解析失败则该指标记为评分失败。
+- `GatewayRagasLLM`：把 `ChatClient.complete` 适配成 RAGAS 的结构化输出。系统提示要求只返回 JSON，并附上该步的 JSON Schema；解析失败则该指标记为评分失败。调用不设 `max_tokens`，沿用模型默认上限，与 `correctness` 裁判一致，避免思考型模型把额度耗在 reasoning 上造成截断误差。
 - `GatewayRagasEmbeddings`：把项目里的 `Embedder` 适配成 RAGAS embedding。评测进程复用问答图已经加载的那份 BGE-M3。
 
 ```mermaid

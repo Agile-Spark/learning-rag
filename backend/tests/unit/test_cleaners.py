@@ -27,3 +27,22 @@ def test_merges_broken_article_heading() -> None:
     pages = [PageText(page=1, text="第一条\n为了加强印章管理。\n")]
     cleaned = TextCleaner().clean(pages)
     assert "第一条为了加强印章管理。" in cleaned[0].text
+
+
+def test_cleans_ocr_page_when_transcript_present() -> None:
+    pages = [
+        PageText(page=1, text="一、目标\n公司内部控制目标说明。\n"),
+        PageText(
+            page=2,
+            text=(
+                "20 / 20\n七、其他内部控制相关重大事项说明\n"
+                "公司无其他内部控制相关的重大事项说明。\n"
+            ),
+            ocr_needed=True,
+        ),
+    ]
+    cleaned = TextCleaner().clean(pages)
+    page2 = next(page for page in cleaned if page.page == 2)
+    assert page2.ocr_needed
+    assert "20 / 20" not in page2.text
+    assert "公司无其他内部控制相关的重大事项说明。" in page2.text

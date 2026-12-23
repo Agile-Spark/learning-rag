@@ -83,6 +83,15 @@ const INTENT_LABEL: Record<string, string> = {
 const ALL_CATEGORIES = "all";
 const CATEGORY_OPTIONS = ["现行制度", "内控"];
 
+// 从评测集 dataset/kb_qa_testset_100.csv 随机抽取的短问句，空对话时一键发送
+const CHAT_SUGGESTIONS = [
+  "《控股子公司管理制度》中，所称控股子公司包括哪几类，各自的持股比例或控制标准是什么？",
+  "2019年度，公司制定了哪项关于生产装置非计划停车的管理规定？",
+  "根据2019年度内部控制自我评价报告，公司对工程、材料等款项的支付需要履行什么程序？",
+  "2023年度，公司安全环保生产月结会和安全环保生产会议的召开频次分别是多少？",
+  "《监事会议事规则》规定，监事会的议案应符合哪些要求？",
+];
+
 type MessageStatus = "streaming" | "done" | "error";
 
 interface ChatMessage {
@@ -386,8 +395,8 @@ export default function ChatPage() {
     [patchLast, navigate, touchSession],
   );
 
-  const send = async () => {
-    const question = input.trim();
+  const send = async (preset?: string) => {
+    const question = (preset ?? input).trim();
     if (!question || busy) return;
     questionRef.current = question;
     setInput("");
@@ -465,6 +474,24 @@ export default function ChatPage() {
         .catch(() => undefined);
     }
   };
+
+  const suggestions = (
+    <div className="scrollbar-none flex w-full min-w-0 scroll-fade-x gap-2 overflow-x-auto overscroll-x-contain">
+      {CHAT_SUGGESTIONS.map((suggestion) => (
+        <Button
+          key={suggestion}
+          type="button"
+          variant="outline"
+          size="sm"
+          className="shrink-0"
+          disabled={busy}
+          onClick={() => void send(suggestion)}
+        >
+          {suggestion}
+        </Button>
+      ))}
+    </div>
+  );
 
   const composer = (
     <div className="flex flex-col gap-2">
@@ -582,8 +609,11 @@ export default function ChatPage() {
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
-          {errorLine}
-          {composer}
+          <div className="flex flex-col gap-3">
+            {errorLine}
+            {suggestions}
+            {composer}
+          </div>
         </div>
       </div>
     );

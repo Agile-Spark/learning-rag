@@ -19,7 +19,7 @@ _MIN_HEADINGS = 3
 def _count_lines(pages: list[PageText], pattern: re.Pattern[str]) -> int:
     total = 0
     for page in pages:
-        if page.ocr_needed:
+        if not page.has_text():
             continue
         total += sum(1 for line in page.text.splitlines() if pattern.match(line.strip()))
     return total

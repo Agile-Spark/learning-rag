@@ -23,6 +23,7 @@ class JudgeChat:
     def __init__(self, text: str) -> None:
         self.text = text
         self.prompts: list[str] = []
+        self.max_tokens: list[int | None] = []
 
     def complete(
         self,
@@ -32,6 +33,7 @@ class JudgeChat:
         max_tokens: int | None = None,
     ) -> ChatResult:
         self.prompts.append(messages[0].content)
+        self.max_tokens.append(max_tokens)
         return ChatResult(text=self.text, model="judge")
 
 
@@ -95,6 +97,7 @@ def test_gateway_ragas_llm_parses_structured_json() -> None:
     chat = JudgeChat('{"statements": ["迟到按旷工处理"]}')
     parsed = GatewayRagasLLM(chat).generate("拆出陈述", StatementList)
     assert parsed.statements == ["迟到按旷工处理"]
+    assert chat.max_tokens == [None]
 
 
 def test_score_ragas_metric_skips_empty_answer_and_context() -> None:

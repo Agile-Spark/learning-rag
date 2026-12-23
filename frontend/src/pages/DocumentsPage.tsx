@@ -347,7 +347,7 @@ export default function DocumentsPage() {
                         )}
                         {doc.ocr_needed && (
                           <div className="mt-1 text-xs text-muted-foreground">
-                            含需 OCR 页（已跳过）
+                            含需 OCR 页
                           </div>
                         )}
                       </>

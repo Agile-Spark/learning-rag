@@ -30,7 +30,6 @@ from rag_agent.model_gateway.embedding import Embedder
 from rag_agent.models.schemas import ChatMessage
 from rag_agent.rag.generation.prompts import extract_json
 
-RAGAS_MAX_TOKENS = 2048
 CONTEXT_METRICS = frozenset({"faithfulness", "context_precision", "context_recall"})
 REFERENCE_METRICS = frozenset({"context_precision", "context_recall", "answer_correctness"})
 
@@ -48,10 +47,10 @@ class GatewayRagasLLM(InstructorBaseRagasLLM):
         instruction = "只输出一个 JSON，不要解释。"
         if schema:
             instruction += f"\nJSON Schema:\n{schema}"
+        # 不传 max_tokens，沿用模型默认上限，避免思考型模型把额度耗在 reasoning 上导致正文被截断。
         result = self._chat.complete(
             [ChatMessage("system", instruction), ChatMessage("user", prompt)],
             temperature=0,
-            max_tokens=RAGAS_MAX_TOKENS,
         )
         parsed = extract_json(result.text)
         if parsed is None:

@@ -20,7 +20,7 @@ ITEM_RE = re.compile(r"（[零〇一二三四五六七八九十百千0-9]+）")
 def _iter_lines(pages: list[PageText]) -> list[tuple[int, str]]:
     rows: list[tuple[int, str]] = []
     for page in pages:
-        if page.ocr_needed:
+        if not page.has_text():
             continue
         for line in page.text.splitlines():
             if line.strip():

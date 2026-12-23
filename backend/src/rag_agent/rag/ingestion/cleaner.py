@@ -93,7 +93,7 @@ class TextCleaner:
         cleaned_pages: list[PageText] = []
         pending_lines: list[tuple[int, str]] = []
         for page in pages:
-            if page.ocr_needed:
+            if page.ocr_needed and not page.has_text():
                 cleaned_pages.append(page)
                 continue
             pending_lines.extend((page.page, line) for line in _clean_page_lines(page.text))
@@ -105,7 +105,9 @@ class TextCleaner:
 
         # 清洗后按原页码尽量回填；目录删除后页码取仍保留行的首次出现页。
         remaining = list(lines)
-        rebuilt: dict[int, list[str]] = {page.page: [] for page in pages if not page.ocr_needed}
+        rebuilt: dict[int, list[str]] = {
+            page.page: [] for page in pages if page.has_text() or not page.ocr_needed
+        }
         cursor = 0
         for page_no, original in pending_lines:
             if cursor >= len(remaining):
@@ -114,16 +116,21 @@ class TextCleaner:
                 rebuilt.setdefault(page_no, []).append(remaining[cursor])
                 cursor += 1
         while cursor < len(remaining):
-            last_page = next((page.page for page in reversed(pages) if not page.ocr_needed), 1)
+            last_page = next(
+                (page.page for page in reversed(pages) if page.has_text() or not page.ocr_needed),
+                1,
+            )
             rebuilt.setdefault(last_page, []).append(remaining[cursor])
             cursor += 1
 
         for page in pages:
-            if page.ocr_needed:
+            if page.ocr_needed and not page.has_text():
                 continue
             cleaned_pages.append(
                 PageText(
-                    page=page.page, text="\n".join(rebuilt.get(page.page, [])), ocr_needed=False
+                    page=page.page,
+                    text="\n".join(rebuilt.get(page.page, [])),
+                    ocr_needed=page.ocr_needed,
                 )
             )
         cleaned_pages.sort(key=lambda item: item.page)
