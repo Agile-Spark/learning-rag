@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
+from rag_agent.agent.planning.prompts import AGENTIC_SYSTEM, FAST_ROUTE_SYSTEM, PLAN_SYSTEM
 from rag_agent.config import Settings
 from rag_agent.model_gateway.exceptions import ModelUnavailableError
 from rag_agent.models.schemas import ChatMessage, ChatResult, RerankHit, Usage
-from rag_agent.rag.generation.prompts import CLASSIFY_SYSTEM, REWRITE_SYSTEM
+from rag_agent.rag.generation.prompts import CHITCHAT_SYSTEM, CLASSIFY_SYSTEM, REWRITE_SYSTEM
 
 
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
@@ -67,22 +69,31 @@ class FakeSearch:
 
 
 class FakeChat:
-    """按提示词类型分发：分类 / 改写走 complete，作答走 stream（按 answers 依次返回）。"""
+    """按提示词类型分发：快路由 / 规划 / Agentic 走 complete，作答走 stream。"""
 
     def __init__(
         self,
         *,
         intent: str = "knowledge_qa",
+        needs_plan: bool = False,
         rewrite: str | None = None,
+        plan: dict[str, Any] | None = None,
+        agentic: list[dict[str, Any]] | None = None,
         answers: list[str] | None = None,
         classify_error: Exception | None = None,
         stream_error: Exception | None = None,
+        chitchat_answers: list[str] | None = None,
     ) -> None:
         self.intent = intent
+        self.needs_plan = needs_plan
         self.rewrite = rewrite
+        self.plan = plan
+        self.agentic = list(agentic or [])
+        self._custom_answers = answers is not None
         self.answers = list(
             answers if answers is not None else ["迟到超过30分钟按旷工半天处理 [1]。"]
         )
+        self.chitchat_answers = list(chitchat_answers) if chitchat_answers is not None else None
         self.classify_error = classify_error
         self.stream_error = stream_error
         self.complete_calls: list[list[ChatMessage]] = []
@@ -99,16 +110,35 @@ class FakeChat:
         self.complete_calls.append(messages)
         self.complete_max_tokens.append(max_tokens)
         system = messages[0].content
-        if system == CLASSIFY_SYSTEM:
+        if system in (CLASSIFY_SYSTEM, FAST_ROUTE_SYSTEM):
             if self.classify_error is not None:
                 raise self.classify_error
-            text = f'{{"intent": "{self.intent}"}}'
+            text = json.dumps(
+                {"intent": self.intent, "needs_plan": self.needs_plan}, ensure_ascii=False
+            )
         elif system == REWRITE_SYSTEM:
             text = (
                 self.rewrite
                 if self.rewrite is not None
                 else messages[-1].content.removeprefix("当前问题：")
             )
+        elif system == PLAN_SYSTEM:
+            question = messages[-1].content.removeprefix("当前问题：")
+            rewritten = self.rewrite if self.rewrite is not None else question
+            draft = self.plan or {
+                "rewritten_query": rewritten,
+                "task": "lookup",
+                "evidence_kind": "passages",
+                "mode": "standard",
+                "actions": [{"type": "search_passages", "query": rewritten}],
+                "signals": {"needs_iteration": False},
+            }
+            if "rewritten_query" not in draft:
+                draft = {**draft, "rewritten_query": rewritten}
+            text = json.dumps(draft, ensure_ascii=False)
+        elif system == AGENTIC_SYSTEM:
+            decision = self.agentic.pop(0) if self.agentic else {"action": "finish"}
+            text = json.dumps(decision, ensure_ascii=False)
         else:
             raise AssertionError(f"未预期的 complete 调用：{system[:30]}")
         return ChatResult(text=text, model="fake", usage=Usage(12, 4, 16), finish_reason="stop")
@@ -123,7 +153,14 @@ class FakeChat:
         self.stream_calls.append(messages)
         if self.stream_error is not None:
             raise self.stream_error
+        system = messages[0].content
+        if system == CHITCHAT_SYSTEM:
+            pool = self.chitchat_answers if self.chitchat_answers is not None else ["你好。"]
+            answer = pool.pop(0) if pool else ""
+            return FakeChatStream(answer)
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if not self._custom_answers and not _answer_overlaps_context(system, answer):
+            answer = _grounded_answer(system, answer)
         return FakeChatStream(answer)
 
 
@@ -158,11 +195,39 @@ class FakeReranker:
 
 
 class FakeDocs:
-    def __init__(self, by_category: dict[str, list[str]] | None = None) -> None:
+    def __init__(
+        self,
+        by_category: dict[str, list[str]] | None = None,
+        documents: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.by_category = by_category or {}
+        self.documents = documents or []
 
     def doc_ids_in_category(self, category: str) -> list[str]:
+        if self.documents:
+            return [
+                str(doc["doc_id"])
+                for doc in self.documents
+                if str(doc.get("category", "")) == category
+            ]
         return self.by_category.get(category, [])
+
+    def list_indexed_documents(self) -> list[dict[str, Any]]:
+        if self.documents:
+            return [dict(doc) for doc in self.documents]
+        items = []
+        for category, doc_ids in self.by_category.items():
+            for doc_id in doc_ids:
+                items.append(
+                    {
+                        "doc_id": doc_id,
+                        "title": doc_id,
+                        "category": category,
+                        "status": "ok",
+                        "chunk_count": 1,
+                    }
+                )
+        return items
 
 
 class FakeTraces:
@@ -202,6 +267,27 @@ def make_deps(
         reranker=reranker,
         traces=traces,  # type: ignore[arg-type]
     )
+
+
+def _answer_overlaps_context(system: str, answer: str) -> bool:
+    marker = "参考资料：\n"
+    if marker not in system:
+        return True
+    context = system.split(marker, 1)[1]
+    body = answer.replace("[1]", "").strip(" 。.")
+    grams = [body[i : i + 4] for i in range(max(len(body) - 3, 0))]
+    return bool(grams) and any(gram in context for gram in grams)
+
+
+def _grounded_answer(system: str, fallback: str) -> str:
+    marker = "参考资料：\n"
+    if marker not in system:
+        return fallback
+    block = system.split(marker, 1)[1].split("\n\n", 1)[0]
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    body = lines[1] if len(lines) > 1 else (lines[0] if lines else "")
+    snippet = body[:40] if body else fallback
+    return f"{snippet} [1]。"
 
 
 def unavailable() -> ModelUnavailableError:

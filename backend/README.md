@@ -127,26 +127,29 @@ uv run uvicorn api.admin.app:app --port 8000
 
 ## 问答 Agent（LangGraph）
 
-`rag_agent/agent/` 用 LangGraph 编排 15 个节点，图定义在 `graphs/rag_qa.py`：
+`rag_agent/agent/` 用 LangGraph 编排问答图，图定义在 `graphs/rag_qa.py`。分支按职责拆开：`planning/` 负责理解与校验，`tools/` 负责取证动作，`nodes/` 按旁路 / Standard / Adaptive / Agentic 分文件。
 
 ```
-initialize → classify_intent → [chitchat / out_of_scope → generate_answer]
-           → rewrite_query → plan_query → ┬ dense_retrieval  ┬→ fusion → rerank
-                                          └ sparse_retrieval ┘
-           → evaluate_retrieval → assemble_context → generate_answer → validate_answer
-           → quality_gate → format_response → persist_trace
+initialize → fast_route
+  ├ chitchat → reply_chitchat → format_response
+  ├ out_of_scope → reply_fixed → format_response
+  └ knowledge_qa → plan_request 或 prepare_standard
+        ├ standard → dense/sparse → fusion → rerank → evaluate_retrieval
+        ├ adaptive → execute_adaptive → evaluate_adaptive
+        └ agentic → execute_agentic
+              → assemble_context → generate_answer → validate_answer → quality_gate
 ```
 
-- 节点按状态字段传递数据（`agent/state.py`），向量路与 BM25 路并行；节点实现在 `nodes/`，分支判断在 `routers/`。
-- 会话记忆用 LangGraph 的 Postgres checkpointer，按 `session_id`（thread）保存；`checkpoints*` 表建在业务 schema（`ingest_bge_m3_1024`）里，由 `PostgresSaver.setup()` 创建。执行轨迹存 `agent_traces` 表（迁移 v3）。调用聊天模型的步骤会把 Token 用量写进该步的 `usage`（优先用供应商返回值，缺失时本地估算并标 `estimated`）。
-- 证据不足（最高向量相似度低于 `RAG_AGENT_EVIDENCE_THRESHOLD`）：若改写过问题，先回到 `plan_query` 用原问题、更大的召回量重试一次；仍不足则不调用模型，直接拒答。
-- 答案校验：必须有引用、引用编号必须存在于上下文；不通过则带反馈重新生成一次，仍不通过则退化为原文摘录。
-- 降级：意图识别、问题改写、重排、轨迹落库失败不会中断问答，只在轨迹里标 `degraded`；生成失败才返回 `error` 事件并保存失败轨迹。
-- 引用里的 `score` 是 RRF 融合分数（重排只调整顺序，不改写它），不是相似度；证据评估用的是向量余弦相似度。
+- 寒暄、超范围、证据不足走固定/轻量回复，不进入引用强校验。
+- 简单 lookup 且无历史走 Standard；需要改写或规划时一次结构化输出得到需求与计划。`mode=agentic` 但 `needs_iteration=false` 时降到 Adaptive。
+- Adaptive 并行执行计划动作，失败只重试缺失路。Agentic 通过白名单工具调用同一套检索与文档查询。
+- 证据门：开启 Rerank 时看 rerank 分，否则向量分与高置信 BM25 取或。Standard 证据不足时放宽召回并改回原问题，最多重试一次。
+- 答案校验：引用编号存在，且带引用的结论需能被对应原文支持。
+- 轨迹在发出 `done` 之后落库；落库失败不影响已经返回的回答。
 
 ### 改写模型
 
-改写（`rewrite_query`）只在有对话历史时才调用模型，输出很短，用不着最强的模型。想让它更快，可以在 `model_config.yaml` 里另注册一个逻辑模型，再用 `RAG_REWRITE_MODEL` 指向它。例如对带思考过程的 deepseek，注册一个同一部署、关闭思考的变体：
+需要规划时，`plan_request` 会一次产出改写、信息需求和取证计划。有对话历史时一定会走这一步。想让它更快，可以在 `model_config.yaml` 里另注册一个逻辑模型，再用 `RAG_REWRITE_MODEL` 指向它。例如对带思考过程的 deepseek，注册一个同一部署、关闭思考的变体：
 
 ```yaml
 - model_name: rewrite-fast

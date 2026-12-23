@@ -1,20 +1,49 @@
-"""条件边的路由函数：只看状态，返回下一个节点名。"""
+"""条件边：按状态把请求送到对应分支，分支之间不互相调用。"""
 
 from __future__ import annotations
 
 from rag_agent.agent.state import AgentState
 
 
-def after_classify(state: AgentState) -> str:
-    """需要查知识库的走完整检索链路；寒暄与超范围问题直接去生成。"""
-    return "rewrite_query" if state.get("need_retrieval") else "generate_answer"
+def after_route(state: AgentState) -> str:
+    intent = state.get("intent")
+    if intent == "chitchat":
+        return "reply_chitchat"
+    if intent == "out_of_scope":
+        return "reply_fixed"
+    return "plan_request" if state.get("needs_plan") else "prepare_standard"
 
 
-def after_evaluate(state: AgentState) -> str:
-    """证据不足且还能重试：回到 plan_query 换个查询再检索；否则继续组装上下文。"""
-    return "plan_query" if state.get("next_action") == "retry_retrieval" else "assemble_context"
+def after_plan(state: AgentState) -> str | list[str]:
+    mode = state.get("mode") or "standard"
+    if mode == "adaptive":
+        return "execute_adaptive"
+    if mode == "agentic":
+        return "execute_agentic"
+    return ["dense_retrieval", "sparse_retrieval"]
+
+
+def after_standard(state: AgentState) -> str:
+    action = state.get("next_action")
+    if action == "retry_retrieval":
+        return "prepare_standard"
+    if action == "refuse":
+        return "reply_fixed"
+    return "assemble_context"
+
+
+def after_adaptive(state: AgentState) -> str:
+    action = state.get("next_action")
+    if action == "retry_missing":
+        return "execute_adaptive"
+    if action == "refuse":
+        return "reply_fixed"
+    return "assemble_context"
+
+
+def after_agentic(state: AgentState) -> str:
+    return "reply_fixed" if state.get("next_action") == "refuse" else "assemble_context"
 
 
 def after_gate(state: AgentState) -> str:
-    """校验未通过且还能重试：回到生成；否则收尾（兜底答案已在 quality_gate 里生成）。"""
     return "generate_answer" if state.get("next_action") == "regenerate" else "format_response"

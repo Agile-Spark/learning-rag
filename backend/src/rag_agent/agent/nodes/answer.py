@@ -9,22 +9,16 @@ from rag_agent.agent.state import AgentState, history_of
 from rag_agent.agent.tracing import emit, traced, with_usage
 from rag_agent.rag.generation.context import assemble_context as build_context
 from rag_agent.rag.generation.context import extractive_fallback
-from rag_agent.rag.generation.prompts import (
-    FALLBACK_HEADER,
-    NO_EVIDENCE_REPLY,
-    OUT_OF_SCOPE_REPLY,
-    build_chitchat_messages,
-    build_qa_messages,
-)
+from rag_agent.rag.generation.prompts import FALLBACK_HEADER, build_qa_messages
 from rag_agent.rag.generation.validation import validate_answer as check_answer
 
 MAX_GENERATION_RETRIES = 1
 EMPTY_FALLBACK = "抱歉，我暂时无法回答这个问题，请换个说法再试。"
-_FIXED_REPLIES = (NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY)
 _ISSUE_HINTS = {
     "missing_citation": "回答必须用 [编号] 标注出处。",
     "invalid_citation": "引用编号必须对应参考资料里已有的编号。",
     "empty_answer": "回答不能为空。",
+    "ungrounded_citation": "结论必须能被所引原文支持，不要张冠李戴。",
 }
 
 
@@ -35,6 +29,7 @@ _ISSUE_HINTS = {
         "need_retrieval": bool(s.get("need_retrieval")),
         "evidence_sufficient": bool(s.get("evidence_sufficient")),
         "hits": len(s.get("reranked_results", [])),
+        "partial": bool(s.get("partial")),
     },
 )
 def assemble_context(state: AgentState) -> dict[str, Any]:
@@ -45,14 +40,17 @@ def assemble_context(state: AgentState) -> dict[str, Any]:
     return {"context": context, "citations": citations}
 
 
-def _emit_fixed(text: str) -> str:
-    emit({"type": "token", "text": text})
-    return text
-
-
 def _feedback(state: AgentState) -> str:
     issues = state.get("validation_result", {}).get("issues", [])
     return "".join(_ISSUE_HINTS.get(issue, "") for issue in issues)
+
+
+def _coverage_note(state: AgentState) -> str:
+    gaps = state.get("coverage_gaps") or []
+    if not gaps and not state.get("partial"):
+        return ""
+    labels = "、".join(str(item) for item in gaps) if gaps else "部分条件"
+    return f"以下取证未完成，回答时必须明确说明未覆盖：{labels}。"
 
 
 def make_generate_answer(deps: AgentDeps):
@@ -70,20 +68,15 @@ def make_generate_answer(deps: AgentDeps):
     )
     def generate(state: AgentState) -> dict[str, Any]:
         if state.get("retry_count", 0):
-            emit({"type": "reset"})  # 重新生成：让前端清掉上一版草稿
-        intent = state.get("intent", "knowledge_qa")
-        need = state.get("need_retrieval", False)
-        if intent == "out_of_scope":
-            return {"answer": _emit_fixed(OUT_OF_SCOPE_REPLY)}
-        if need and not state.get("evidence_sufficient"):
-            return {"answer": _emit_fixed(NO_EVIDENCE_REPLY)}
+            emit({"type": "reset"})
         history = history_of(state)
-        if need:
-            messages = build_qa_messages(
-                state.get("question", ""), history, state.get("context", ""), _feedback(state)
-            )
-        else:
-            messages = build_chitchat_messages(state.get("question", ""), history)
+        note = _coverage_note(state)
+        feedback = _feedback(state)
+        if note:
+            feedback = f"{feedback}{note}"
+        messages = build_qa_messages(
+            state.get("question", ""), history, state.get("context", ""), feedback
+        )
         parts: list[str] = []
         stream = deps.chat.stream(messages, temperature=0.1)
         for delta in stream:
@@ -112,17 +105,11 @@ def make_generate_answer(deps: AgentDeps):
     },
 )
 def validate_answer(state: AgentState) -> dict[str, Any]:
-    answer = state.get("answer", "")
-    require_citation = (
-        bool(state.get("need_retrieval"))
-        and bool(state.get("evidence_sufficient"))
-        and answer not in _FIXED_REPLIES
-    )
     result = check_answer(
-        answer,
+        state.get("answer", ""),
         state.get("citations", []),
         state.get("context", ""),
-        require_citation=require_citation,
+        require_citation=True,
     )
     return {"validation_result": result}
 
@@ -141,7 +128,6 @@ def quality_gate(state: AgentState) -> dict[str, Any]:
         return {"next_action": "finish", "retry_count": retry}
     if retry < MAX_GENERATION_RETRIES:
         return {"next_action": "regenerate", "retry_count": retry + 1}
-    # 重试后仍不合格：不再冒险输出模型的回答，改为直接列出相关条文原文
     citations = state.get("citations", [])
     answer = extractive_fallback(citations, FALLBACK_HEADER) if citations else EMPTY_FALLBACK
     emit({"type": "reset"})

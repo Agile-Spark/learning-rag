@@ -1,16 +1,14 @@
 """RAG 问答图。
 
-主流程（需要查知识库）：
-    initialize → classify_intent → rewrite_query → plan_query
-      → dense_retrieval ┐
-      → sparse_retrieval ┴→ fusion → rerank → evaluate_retrieval
-      → assemble_context → generate_answer → validate_answer → quality_gate
-      → format_response → persist_trace → END
-
-分支：
-    classify_intent：寒暄 / 超范围 → 直接 generate_answer（跳过检索）
-    evaluate_retrieval：证据不足且改写过查询 → 回到 plan_query 重试一次
-    quality_gate：校验未通过 → 回到 generate_answer 重试一次，仍不通过则输出条文原文兜底
+共享前缀：initialize → fast_route
+旁路：chitchat → reply_chitchat → format_response
+      out_of_scope / 证据不足 → reply_fixed → format_response
+知识路径：plan_request 或 prepare_standard
+  → standard：dense/sparse → fusion → rerank → evaluate_retrieval
+  → adaptive：execute_adaptive → evaluate_adaptive
+  → agentic：execute_agentic
+汇合：assemble_context → generate_answer → validate_answer → quality_gate
+收尾：format_response → persist_trace
 """
 
 from __future__ import annotations
@@ -21,7 +19,14 @@ from langgraph.graph.state import CompiledStateGraph
 
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.nodes import build_nodes
-from rag_agent.agent.routers import after_classify, after_evaluate, after_gate
+from rag_agent.agent.routers import (
+    after_adaptive,
+    after_agentic,
+    after_gate,
+    after_plan,
+    after_route,
+    after_standard,
+)
 from rag_agent.agent.state import AgentState
 
 
@@ -33,20 +38,45 @@ def build_rag_graph(
         builder.add_node(name, node)
 
     builder.add_edge(START, "initialize")
-    builder.add_edge("initialize", "classify_intent")
+    builder.add_edge("initialize", "fast_route")
     builder.add_conditional_edges(
-        "classify_intent", after_classify, ["rewrite_query", "generate_answer"]
+        "fast_route",
+        after_route,
+        ["reply_chitchat", "reply_fixed", "plan_request", "prepare_standard"],
     )
-    builder.add_edge("rewrite_query", "plan_query")
-    # 向量路与 BM25 路并行，都完成后再融合
-    builder.add_edge("plan_query", "dense_retrieval")
-    builder.add_edge("plan_query", "sparse_retrieval")
+    builder.add_edge("reply_chitchat", "format_response")
+    builder.add_edge("reply_fixed", "format_response")
+
+    builder.add_conditional_edges(
+        "plan_request",
+        after_plan,
+        ["dense_retrieval", "sparse_retrieval", "execute_adaptive", "execute_agentic"],
+    )
+    builder.add_conditional_edges(
+        "prepare_standard",
+        after_plan,
+        ["dense_retrieval", "sparse_retrieval", "execute_adaptive", "execute_agentic"],
+    )
+
     builder.add_edge(["dense_retrieval", "sparse_retrieval"], "fusion")
     builder.add_edge("fusion", "rerank")
     builder.add_edge("rerank", "evaluate_retrieval")
     builder.add_conditional_edges(
-        "evaluate_retrieval", after_evaluate, ["plan_query", "assemble_context"]
+        "evaluate_retrieval",
+        after_standard,
+        ["prepare_standard", "reply_fixed", "assemble_context"],
     )
+
+    builder.add_edge("execute_adaptive", "evaluate_adaptive")
+    builder.add_conditional_edges(
+        "evaluate_adaptive",
+        after_adaptive,
+        ["execute_adaptive", "reply_fixed", "assemble_context"],
+    )
+    builder.add_conditional_edges(
+        "execute_agentic", after_agentic, ["reply_fixed", "assemble_context"]
+    )
+
     builder.add_edge("assemble_context", "generate_answer")
     builder.add_edge("generate_answer", "validate_answer")
     builder.add_edge("validate_answer", "quality_gate")

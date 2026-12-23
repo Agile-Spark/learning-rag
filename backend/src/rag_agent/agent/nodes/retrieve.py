@@ -1,25 +1,21 @@
-"""检索：dense_retrieval、sparse_retrieval、fusion、rerank、evaluate_retrieval。"""
+"""Standard 检索链：dense / sparse / fusion / rerank / evaluate。"""
 
 from __future__ import annotations
 
 from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
-from rag_agent.agent.nodes.understand import FILTER_OVERSAMPLE, MAX_CANDIDATES
+from rag_agent.agent.evidence import score_hits
+from rag_agent.agent.planning.types import FILTER_OVERSAMPLE, MAX_CANDIDATES, MAX_STANDARD_RETRIES
 from rag_agent.agent.state import AgentState
+from rag_agent.agent.tools.filters import apply_filters
 from rag_agent.agent.tracing import degraded, traced
 from rag_agent.model_gateway.exceptions import ModelGatewayError
 from rag_agent.rag.retrieval.search import fuse_hits
 
-MAX_RETRIEVAL_RETRIES = 1
-
 
 def _filter_hits(hits: list[dict[str, Any]], filters: dict[str, Any]) -> list[dict[str, Any]]:
-    doc_ids = filters.get("doc_ids")
-    if doc_ids is None:
-        return hits
-    allowed = set(doc_ids)
-    return [hit for hit in hits if hit["doc_id"] in allowed]
+    return apply_filters(hits, filters.get("doc_ids") if filters else None)
 
 
 def _retrieval_config(state: AgentState) -> dict[str, Any]:
@@ -149,27 +145,24 @@ def make_evaluate_retrieval(deps: AgentDeps):
         },
     )
     def evaluate_retrieval(state: AgentState) -> dict[str, Any]:
-        """证据分数 = 进入上下文的块里最高的向量余弦相似度（重排只改顺序，不改变这个口径）。
-
-        只有 BM25 命中的块没有向量分数，按 0 计：关键词碰巧撞上不算语义上的依据。
-        """
         hits = state.get("reranked_results", [])
-        score = max((float(h.get("vector_score") or 0.0) for h in hits), default=0.0)
-        sufficient = bool(hits) and score >= deps.settings.agent_evidence_threshold
-        retry = state.get("retrieval_retry", 0)
-        # 改写后的查询可能跑偏：证据不足时换回原问题、放宽数量再试一次
-        can_retry = (
-            not sufficient
-            and retry < MAX_RETRIEVAL_RETRIES
-            and state.get("rewritten_query", "") != state.get("question", "")
+        query = str(_retrieval_config(state).get("query", "") or state.get("question", ""))
+        score, sufficient = score_hits(
+            hits, query=query, threshold=deps.settings.agent_evidence_threshold
         )
+        retry = state.get("retrieval_retry", 0)
+        can_retry = not sufficient and retry < MAX_STANDARD_RETRIES
         update: dict[str, Any] = {
-            "evidence_score": round(score, 4),
+            "evidence_score": score,
             "evidence_sufficient": sufficient,
-            "next_action": "retry_retrieval" if can_retry else "continue",
+            "next_action": "retry_retrieval"
+            if can_retry
+            else ("continue" if sufficient else "refuse"),
         }
         if can_retry:
             update["retrieval_retry"] = retry + 1
+        elif not sufficient:
+            update["fixed_reply"] = "no_evidence"
         return update
 
     return evaluate_retrieval

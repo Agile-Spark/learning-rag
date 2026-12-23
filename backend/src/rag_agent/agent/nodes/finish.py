@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any
 
@@ -10,9 +9,7 @@ from langchain_core.messages import AIMessage
 
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.state import AgentState
-from rag_agent.agent.tracing import degraded, traced
-
-logger = logging.getLogger(__name__)
+from rag_agent.agent.tracing import traced
 
 
 @traced(
@@ -41,6 +38,10 @@ def format_response(state: AgentState) -> dict[str, Any]:
             if str(c.get("text", "")).strip()
         ],
         "intent": state.get("intent", ""),
+        "mode": state.get("mode", ""),
+        "task": (state.get("need") or {}).get("task", ""),
+        "evidence_kind": (state.get("need") or {}).get("evidence_kind", ""),
+        "partial": bool(state.get("partial")),
         "rewritten_query": state.get("rewritten_query", ""),
         "evidence_score": state.get("evidence_score", 0.0),
         "evidence_sufficient": state.get("evidence_sufficient", False),
@@ -71,24 +72,19 @@ def make_persist_trace(deps: AgentDeps):
         update: dict[str, Any] = {"trace_id": trace_id}
         if deps.traces is None:
             return update
-        try:
-            deps.traces.save(
-                {
-                    "trace_id": trace_id,
-                    "request_id": state["request_id"],
-                    "session_id": state["session_id"],
-                    "user_id": state["user_id"],
-                    "question": state["question"],
-                    "intent": state.get("intent"),
-                    "status": "ok",
-                    "answer": state.get("answer"),
-                    "steps": state.get("trace", []),
-                    "latency_ms": int((time.time() - state["started_at"]) * 1000),
-                }
-            )
-        except Exception as exc:  # 轨迹写失败不能让用户拿不到回答
-            logger.exception("轨迹落库失败 trace_id=%s", trace_id)
-            return degraded(update, f"轨迹落库失败：{exc}")
+        # 只组装记录，真正落库由 runtime 在发出 done 之后异步执行，避免拖住主链路。
+        update["trace_record"] = {
+            "trace_id": trace_id,
+            "request_id": state["request_id"],
+            "session_id": state["session_id"],
+            "user_id": state["user_id"],
+            "question": state["question"],
+            "intent": state.get("intent"),
+            "status": "ok",
+            "answer": state.get("answer"),
+            "steps": state.get("trace", []),
+            "latency_ms": int((time.time() - state["started_at"]) * 1000),
+        }
         return update
 
     return persist_trace

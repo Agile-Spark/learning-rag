@@ -132,40 +132,51 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Q([问题]) --> init[initialize<br/>重置本次请求状态]
-    init --> intent{classify_intent<br/>意图识别}
+    Q([问题]) --> init[initialize]
+    init --> route{fast_route}
 
-    intent -- "chitchat / out_of_scope" --> gen
-    intent -- "knowledge_qa" --> rewrite[rewrite_query<br/>结合历史改写问题]
-    rewrite --> plan[plan_query<br/>检索计划：top_k / 候选数 / 过滤]
+    route -- chitchat --> light[reply_chitchat] --> fmt
+    route -- out_of_scope --> fixed[reply_fixed] --> fmt
+    route -- "简单 lookup" --> stdplan[prepare_standard]
+    route -- "需规划" --> plan[plan_request]
 
-    plan --> dense[dense_retrieval<br/>向量检索]
-    plan --> sparse[sparse_retrieval<br/>BM25 检索]
-    dense --> fusion[fusion<br/>RRF 融合]
+    stdplan --> mode{mode}
+    plan --> mode
+    mode -- standard --> dense[dense_retrieval]
+    mode -- standard --> sparse[sparse_retrieval]
+    dense --> fusion[fusion]
     sparse --> fusion
-    fusion --> rerank[rerank<br/>可选 Reranker 重排]
-    rerank --> eval{evaluate_retrieval<br/>最高向量相似度 ≥ 阈值？}
+    fusion --> rerank[rerank]
+    rerank --> eval{evaluate_retrieval}
+    eval -- 重试一次 --> stdplan
+    eval -- 拒答 --> fixed
+    eval -- 充足 --> ctx[assemble_context]
 
-    eval -- "不足 且 改写过<br/>(仅 1 次)" --> plan
-    eval -- "充足 / 仍不足" --> ctx[assemble_context<br/>组装上下文与引用]
-    ctx --> gen[generate_answer<br/>流式生成答案]
+    mode -- adaptive --> adp[execute_adaptive] --> eval2{evaluate_adaptive}
+    eval2 -- 只重试缺失路 --> adp
+    eval2 -- 拒答 --> fixed
+    eval2 -- 充足或部分可答 --> ctx
 
-    gen --> validate[validate_answer<br/>必须有引用 · 引用编号存在]
+    mode -- agentic --> agt[execute_agentic]
+    agt -- 拒答 --> fixed
+    agt -- 有证据 --> ctx
+
+    ctx --> gen[generate_answer]
+    gen --> validate[validate_answer]
     validate --> gate{quality_gate}
-    gate -- "未通过 (仅重试 1 次)<br/>带反馈重新生成" --> gen
-    gate -- "仍未通过" --> fb[退化为条文原文摘录]
-    gate -- 通过 --> fmt
-    fb --> fmt[format_response<br/>组装最终响应]
-    fmt --> persist[persist_trace<br/>轨迹落库]
+    gate -- 重生成 --> gen
+    gate -- 通过或兜底 --> fmt[format_response]
+    fmt --> persist[persist_trace]
     persist --> Z([done])
 ```
 
 要点：
 
-- **并行检索**：向量路与 BM25 路在 `plan_query` 之后并行执行，都完成后才融合。
-- **证据不足拒答**：证据评估用的是 top_k 内最高**向量余弦相似度**（阈值 `RAG_AGENT_EVIDENCE_THRESHOLD`，默认 0.6）。若改写过问题，先回到 `plan_query` 用原问题、更大的召回量重试一次；仍不足则不调用模型，直接答「知识库里没有足够依据」。
-- **答案校验**：必须有引用，且引用编号存在于上下文；失败时带反馈重新生成一次，仍失败则退化为原文摘录，不输出未经校验的回答。
-- **降级而不中断**：意图识别、问题改写、重排、轨迹落库失败只在轨迹里标 `degraded`；只有生成失败才返回 `error` 事件。
+- **分支拆开**：旁路、Standard、Adaptive、Agentic 各走自己的节点，生成与校验共用。
+- **并行检索**：Standard 下向量路与 BM25 路并行，都完成后才融合。
+- **证据不足拒答**：不足时先放宽召回并改回原问题重试一次；仍不足则不调用作答模型，直接拒答。
+- **答案校验**：必须有引用，引用编号存在，且带引用的结论需能被对应原文支持。
+- **降级而不中断**：快路由、规划、重排失败只在轨迹里标 `degraded`；只有生成失败才返回 `error` 事件。
 - **会话记忆**：LangGraph Postgres checkpointer 按 `session_id` 保存历史，最近 8 条消息（4 轮）会进入提示词。
 - 引用里的 `score` 是 RRF 融合分，不是相似度。
 

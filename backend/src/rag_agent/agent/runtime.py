@@ -112,6 +112,7 @@ class AgentRuntime:
         steps: list[dict[str, Any]] = []
         response: dict[str, Any] = {}
         trace_id = ""
+        trace_record: dict[str, Any] | None = None
         try:
             for mode, chunk in self._graph.stream(
                 {
@@ -155,6 +156,7 @@ class AgentRuntime:
                         response = update["response"]
                     elif node == "persist_trace":
                         trace_id = update["trace_id"]
+                        trace_record = update.get("trace_record")
         except Exception as exc:
             code, message = _describe_error(exc)
             logger.exception("对话失败 request_id=%s", request_id)
@@ -172,6 +174,15 @@ class AgentRuntime:
                 "latency_ms": int((time.monotonic() - started) * 1000),
             },
         }
+        self._save_ok_trace(trace_record)
+
+    def _save_ok_trace(self, record: dict[str, Any] | None) -> None:
+        if record is None or self._deps.traces is None:
+            return
+        try:
+            self._deps.traces.save(record)
+        except Exception:
+            logger.exception("轨迹落库失败 trace_id=%s", record.get("trace_id"))
 
     def _save_failed_trace(
         self,

@@ -134,6 +134,10 @@ export interface ChatResponse {
   answer: string;
   citations: Citation[];
   intent: string;
+  mode?: string;
+  task?: string;
+  evidence_kind?: string;
+  partial?: boolean;
   rewritten_query: string;
   evidence_score: number;
   evidence_sufficient: boolean;

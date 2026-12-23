@@ -219,6 +219,9 @@ function AssistantMessage({
         {response && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
             <Badge>{INTENT_LABEL[response.intent] ?? response.intent}</Badge>
+            {response.mode && <Badge variant="outline">{response.mode}</Badge>}
+            {response.task && <Badge variant="outline">{response.task}</Badge>}
+            {response.partial && <Badge variant="warning">部分作答</Badge>}
             {response.evidence_score > 0 && (
               <Badge
                 variant={response.evidence_sufficient ? "success" : "warning"}

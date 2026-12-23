@@ -13,6 +13,7 @@ from rag_agent.rag.generation.prompts import is_refusal
 _CITATION = re.compile(r"\[(\d{1,3})\]")
 _LIST_NUMBER = re.compile(r"(?m)^\s*\d+[.、)）]\s*")
 _NUMBER = re.compile(r"\d{2,}(?:\.\d+)?")
+_CLAUSE = re.compile(r"[^。！？\n]+")
 
 
 def validate_answer(
@@ -38,6 +39,16 @@ def validate_answer(
         ungrounded = sorted({n for n in _NUMBER.findall(stripped) if n not in haystack})
         if ungrounded:
             warnings.append("ungrounded_numbers")
+        if _ungrounded_clauses(answer, citations):
+            issues.append("ungrounded_citation")
+            return {
+                "passed": False,
+                "issues": issues,
+                "warnings": warnings,
+                "cited": valid,
+                "ungrounded_numbers": ungrounded,
+            }
+        if ungrounded:
             return {
                 "passed": not issues,
                 "issues": issues,
@@ -46,3 +57,17 @@ def validate_answer(
                 "ungrounded_numbers": ungrounded,
             }
     return {"passed": not issues, "issues": issues, "warnings": warnings, "cited": valid}
+
+
+def _ungrounded_clauses(answer: str, citations: list[dict[str, Any]]) -> bool:
+    by_index = {int(item["index"]): str(item.get("text", "")) for item in citations}
+    for clause in _CLAUSE.findall(answer):
+        cited = [int(n) for n in _CITATION.findall(clause)]
+        body = _CITATION.sub("", clause).strip()
+        if not cited or len(body) < 8:
+            continue
+        sources = "".join(by_index.get(n, "") for n in cited)
+        grams = [body[i : i + 4] for i in range(len(body) - 3)]
+        if grams and not any(gram in sources for gram in grams):
+            return True
+    return False

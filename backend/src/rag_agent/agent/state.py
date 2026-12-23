@@ -36,15 +36,26 @@ class AgentState(TypedDict, total=False):
     question: str
     category: str
     started_at: float
-    # classify_intent
+    # fast_route
     intent: str
     need_retrieval: bool
-    # rewrite_query
+    needs_plan: bool
+    # plan
     rewritten_query: str
-    # plan_query
+    mode: str
+    need: dict[str, Any]
+    plan: dict[str, Any]
+    actions: list[dict[str, Any]]
     knowledge_ids: list[str]
     retrieval_config: dict[str, Any]
     filters: dict[str, Any]
+    lanes: list[dict[str, Any]]
+    retry_lane_ids: list[str]
+    adaptive_retry: int
+    react_steps: list[dict[str, Any]]
+    coverage_gaps: list[str]
+    partial: bool
+    fixed_reply: str
     # 检索
     vector_results: list[dict[str, Any]]
     keyword_results: list[dict[str, Any]]
@@ -63,6 +74,7 @@ class AgentState(TypedDict, total=False):
     # 收尾
     response: dict[str, Any]
     trace_id: str
+    trace_record: dict[str, Any]
     trace: Annotated[list[dict[str, Any]], merge_trace]
 
 

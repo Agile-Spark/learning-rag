@@ -81,7 +81,7 @@ def test_validate_does_not_require_citation_for_refusal_or_chitchat() -> None:
 def test_validate_warns_on_ungrounded_numbers_but_still_passes() -> None:
     context, citations = _ctx()
     result = validate_answer(
-        "1. 迟到超过30分钟按旷工处理 [1]。\n2. 罚款 500 元 [1]。",
+        "1. 迟到超过30分钟按旷工处理 [1]。\n2. 迟到超过30分钟按旷工处理，罚款 500 元 [1]。",
         citations,
         context,
         require_citation=True,

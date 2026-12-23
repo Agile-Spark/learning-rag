@@ -11,14 +11,18 @@ from __future__ import annotations
 import functools
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol
 
 from langgraph.config import get_stream_writer
 
 from rag_agent.agent.state import RESET_KEY, AgentState
 from rag_agent.models.schemas import Usage
 
-Node = Callable[[AgentState], dict[str, Any]]
+
+class Node(Protocol):
+    def __call__(self, state: AgentState) -> dict[str, Any]: ...
+
+
 Summarize = Callable[[dict[str, Any]], dict[str, Any]]
 DescribeInput = Callable[[AgentState], dict[str, Any]]
 NODE_ATTR = "agent_node"
