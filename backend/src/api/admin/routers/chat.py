@@ -1,4 +1,4 @@
-"""对话：POST /chat（SSE 流式）、会话历史、执行轨迹。
+"""对话：POST /chat（SSE 流式）、会话历史、执行轨迹、用量统计。
 
 SSE 事件见 rag_agent.agent.runtime：meta / node / token / reset / done / error。
 """
@@ -66,6 +66,18 @@ def list_sessions(
 @router.get("/chat/sessions/{session_id}/messages")
 def session_messages(session_id: SessionIdPath, agent: AgentDep) -> dict[str, Any]:
     return {"session_id": session_id, "messages": agent.history(session_id)}
+
+
+@router.get("/chat/sessions/{session_id}/usage")
+def session_usage(session_id: SessionIdPath, request: Request) -> dict[str, Any]:
+    settings = get_settings(request)
+    return TraceStore(settings.database_url, settings.schema).session_usage(session_id)
+
+
+@router.get("/chat/usage/stats")
+def usage_stats(request: Request, days: Annotated[int, Query(ge=1, le=90)] = 30) -> dict[str, Any]:
+    settings = get_settings(request)
+    return TraceStore(settings.database_url, settings.schema).usage_stats(days)
 
 
 @router.delete("/chat/sessions/{session_id}", status_code=204)

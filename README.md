@@ -19,7 +19,7 @@ nexa-agent 是一个面向企业的 **RAG 知识库问答系统**，同时也是
 | 问答 Agent | 意图识别、问题改写、检索计划、证据评估、引用校验、失败重试与降级，多轮会话记忆 |
 | 模型接入 | `model_gateway` 统一 Chat / Embedding / Reranker，底层为进程内 LiteLLM Router，可配多部署、重试、降级 |
 | 可观测 | 每次问答的节点轨迹落库，LangSmith 可选追踪 |
-| 评测 | 100 条问答测试集，规则评估器 + LLM 裁判，结果见下文「评测结果」 |
+| 评测 | 100 条问答测试集，规则评估器 + LLM 裁判 + RAGAS，结果见下文「评测结果」 |
 
 ## 系统架构
 
@@ -54,6 +54,7 @@ flowchart LR
         MG["model_gateway<br/>Chat · Embedding · Reranker"]
         INF["infrastructure<br/>db · 存储 · 本地 BGE-M3"]
         OBS["observability<br/>traces · LangSmith"]
+        EVL["evaluation<br/>规则检查 · 裁判"]
     end
 
     API --> AG
@@ -61,6 +62,8 @@ flowchart LR
     WK --> KN
     WK --> RAG
     EV --> AG
+    EV --> EVL
+    EVL --> MG
     AG --> RAG
     AG --> MG
     AG --> OBS
@@ -99,7 +102,7 @@ flowchart LR
 |---|---|
 | `documents` | 文档元数据、状态机（`pending → queued → processing → ok / failed`）、标题与类别 |
 | `data_chunks` | 向量表，由 LlamaIndex `PGVectorStore` 创建，HNSW 余弦索引 |
-| `agent_traces` | 每次问答的节点执行轨迹（耗时、摘要、降级标记） |
+| `agent_traces` | 每次问答的节点执行轨迹（耗时、摘要、降级标记、聊天模型 Token 用量） |
 | `checkpoints*` | LangGraph Postgres checkpointer，按 `session_id` 保存多轮会话 |
 | `schema_migrations` | 迁移版本 |
 
@@ -191,7 +194,7 @@ sequenceDiagram
 
 ## 评测结果
 
-`worker.evaluation` 直接在进程内构造与 `/chat` 同一张图，用 LangSmith 数据集 `kb_qa_testset_100`（本地副本：`dataset/kb_qa_testset_100.csv`，100 条）批量评测。评估器：`answered` / `has_citation` / `validation_passed` 为规则检查，`correctness` 由 LLM 裁判对照参考答案打 0~1 分。
+`worker.evaluation` 直接在进程内构造与 `/chat` 同一张图，用 LangSmith 数据集 `kb_qa_testset_100`（本地副本：`dataset/kb_qa_testset_100.csv`，100 条）批量评测。评估规则、裁判和 RAGAS 指标在 `rag_agent.evaluation`：`answered` / `has_citation` / `validation_passed` 为规则检查，`correctness` 由 LLM 裁判对照参考答案打 0~1 分；RAGAS 再补 `faithfulness`、`answer_relevancy`、`context_precision`、`context_recall`、`answer_correctness`。这些分数写进同一次 LangSmith 实验，做组合验证。评测进程可按 `--shard` / `--shards` 横向扩展。体系与 RAGAS 流程见 [docs/evaluation.md](docs/evaluation.md)。
 
 2026-12-22 一次完整实验（100 / 100）：
 
@@ -227,7 +230,7 @@ nexa-agent/
 │   │       ├── infrastructure/   # 数据库迁移、文件存储、本地 BGE-M3
 │   │       ├── observability/    # 日志、执行轨迹、LangSmith
 │   │       ├── config/           # 配置加载
-│   │       └── evaluation/       # 占位
+│   │       └── evaluation/       # 规则检查、正确性裁判与 RAGAS 指标
 │   ├── tests/                    # unit / integration / model
 │   ├── .env.example              # 环境变量示例
 │   ├── model_config.example.yaml # 模型接入配置示例
@@ -278,6 +281,7 @@ npm run dev      # http://localhost:5173 ，/api 代理到 localhost:8000
 | 文档 | 内容 |
 |---|---|
 | [docs/development.md](docs/development.md) | 开发指南：环境、运行步骤、测试、评测、排错 |
+| [docs/evaluation.md](docs/evaluation.md) | 评测体系：规则检查、正确性裁判、RAGAS 流程与组合验证 |
 | [docs/docker.md](docs/docker.md) | Docker 部署：compose 一键拉起 db + backend + web |
 | [backend/README.md](backend/README.md) | 后端：环境变量、HTTP 接口、检索方式、模型接入、worker、LangSmith |
 | [frontend/README.md](frontend/README.md) | 前端：结构、约定、联调 |

@@ -1,4 +1,4 @@
-"""Chat 模型：经 LiteLLM Router 调用 completion（非流式）。"""
+"""Chat 模型：经 LiteLLM Router 调用 completion。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,18 @@ from collections.abc import Iterator
 from typing import Any, Protocol
 
 from rag_agent.model_gateway.exceptions import ModelResponseError, translate_litellm_error
+from rag_agent.model_gateway.usage import finalize_usage, usage_from
 from rag_agent.models.schemas import ChatMessage, ChatResult, Usage
+
+
+class ChatStream(Protocol):
+    """一次流式生成。迭代产出文本增量；读完后 usage / model / estimated 才是最终值。"""
+
+    usage: Usage
+    model: str
+    estimated: bool
+
+    def __iter__(self) -> Iterator[str]: ...
 
 
 class ChatClient(Protocol):
@@ -26,7 +37,63 @@ class ChatClient(Protocol):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> Iterator[str]: ...
+    ) -> ChatStream: ...
+
+
+class LiteLLMChatStream:
+    """消费 Router 的流式响应，并在结束时汇总用量。"""
+
+    def __init__(
+        self,
+        router: Any,
+        logical_model: str,
+        messages: list[ChatMessage],
+        temperature: float | None,
+        max_tokens: int | None,
+    ) -> None:
+        self._router = router
+        self._logical_model = logical_model
+        self._messages = messages
+        self._temperature = temperature
+        self._max_tokens = max_tokens
+        self.usage = Usage()
+        self.model = logical_model
+        self.estimated = False
+
+    def __iter__(self) -> Iterator[str]:
+        options: dict[str, Any] = {"stream": True, "stream_options": {"include_usage": True}}
+        if self._temperature is not None:
+            options["temperature"] = self._temperature
+        if self._max_tokens is not None:
+            options["max_tokens"] = self._max_tokens
+        request = {
+            "model": self._logical_model,
+            "messages": [{"role": m.role, "content": m.content} for m in self._messages],
+            **options,
+        }
+        parts: list[str] = []
+        reported = Usage()
+        try:
+            for chunk in self._router.completion(**request):
+                chunk_usage = usage_from(getattr(chunk, "usage", None))
+                if chunk_usage.total_tokens or chunk_usage.prompt_tokens:
+                    reported = chunk_usage
+                model = getattr(chunk, "model", None)
+                if model:
+                    self.model = str(model)
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                text = getattr(delta, "content", None)
+                if text:
+                    parts.append(str(text))
+                    yield str(text)
+        except Exception as exc:
+            raise translate_litellm_error(exc) from exc
+        self.usage, self.estimated = finalize_usage(
+            self.model, self._messages, "".join(parts), reported
+        )
 
 
 class ChatModel:
@@ -60,20 +127,13 @@ class ChatModel:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> Iterator[str]:
-        """流式生成，逐段返回文本增量。连接阶段与中途出错都会翻译成统一异常。"""
-        request = self._request(messages, temperature, max_tokens, stream=True)
-        try:
-            for chunk in self._router.completion(**request):
-                choices = getattr(chunk, "choices", None)
-                if not choices:
-                    continue
-                delta = getattr(choices[0], "delta", None)
-                text = getattr(delta, "content", None)
-                if text:
-                    yield str(text)
-        except Exception as exc:
-            raise translate_litellm_error(exc) from exc
+    ) -> LiteLLMChatStream:
+        """流式生成。连接阶段与中途出错都会翻译成统一异常。"""
+        if not messages:
+            raise ValueError("messages 不能为空")
+        return LiteLLMChatStream(
+            self._router, self.logical_model, messages, temperature, max_tokens
+        )
 
     def complete(
         self,
@@ -92,14 +152,14 @@ class ChatModel:
             text = choice.message.content or ""
         except (AttributeError, IndexError, TypeError) as exc:
             raise ModelResponseError("chat 响应缺少 choices[0].message.content。") from exc
-        usage = getattr(response, "usage", None)
+        model = str(getattr(response, "model", None) or self.logical_model)
+        usage, estimated = finalize_usage(
+            model, messages, str(text), usage_from(getattr(response, "usage", None))
+        )
         return ChatResult(
             text=str(text),
-            model=str(getattr(response, "model", None) or self.logical_model),
-            usage=Usage(
-                prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
-                completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
-                total_tokens=int(getattr(usage, "total_tokens", 0) or 0),
-            ),
+            model=model,
+            usage=usage,
             finish_reason=getattr(choice, "finish_reason", None),
+            estimated=estimated,
         )

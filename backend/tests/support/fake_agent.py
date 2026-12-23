@@ -111,7 +111,7 @@ class FakeChat:
             )
         else:
             raise AssertionError(f"未预期的 complete 调用：{system[:30]}")
-        return ChatResult(text=text, model="fake", usage=Usage(0, 0, 0), finish_reason="stop")
+        return ChatResult(text=text, model="fake", usage=Usage(12, 4, 16), finish_reason="stop")
 
     def stream(
         self,
@@ -119,14 +119,28 @@ class FakeChat:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> Iterator[str]:
+    ) -> FakeChatStream:
         self.stream_calls.append(messages)
         if self.stream_error is not None:
             raise self.stream_error
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
-        middle = len(answer) // 2
-        yield answer[:middle]
-        yield answer[middle:]
+        return FakeChatStream(answer)
+
+
+class FakeChatStream:
+    """测试用的流：两段文本，读完后带上固定用量。"""
+
+    def __init__(self, answer: str) -> None:
+        self._answer = answer
+        self.usage = Usage()
+        self.model = "fake"
+        self.estimated = False
+
+    def __iter__(self) -> Iterator[str]:
+        middle = len(self._answer) // 2
+        yield self._answer[:middle]
+        yield self._answer[middle:]
+        self.usage = Usage(20, 8, 28)
 
 
 class FakeReranker:

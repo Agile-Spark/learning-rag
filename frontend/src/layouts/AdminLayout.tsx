@@ -16,6 +16,7 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar";
 
+import BrandLogo from "../components/BrandLogo";
 import ThemeToggle from "../components/ThemeToggle";
 import { clearToken, AUTH_EVENT } from "../lib/api";
 import { routes } from "../routes";
@@ -33,7 +34,10 @@ export default function AdminLayout() {
     <SidebarProvider className="h-svh min-h-0 overflow-hidden">
       <Sidebar>
         <SidebarHeader>
-          <div className="px-2 py-1 text-lg font-semibold">RAG 管理后台</div>
+          <div className="flex items-center gap-2 px-2 py-1">
+            <BrandLogo className="h-8" />
+            <span className="text-lg font-semibold">RAG 管理后台</span>
+          </div>
         </SidebarHeader>
         <SidebarContent>
           <SidebarGroup>

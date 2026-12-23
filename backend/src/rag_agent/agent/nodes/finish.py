@@ -34,6 +34,12 @@ def format_response(state: AgentState) -> dict[str, Any]:
     response = {
         "answer": answer,
         "citations": citations,
+        # 进入提示词的检索原文，供评测计算 RAGAS 上下文指标；问答页只用 citations。
+        "contexts": [
+            str(c.get("text", ""))
+            for c in state.get("citations", [])
+            if str(c.get("text", "")).strip()
+        ],
         "intent": state.get("intent", ""),
         "rewritten_query": state.get("rewritten_query", ""),
         "evidence_score": state.get("evidence_score", 0.0),

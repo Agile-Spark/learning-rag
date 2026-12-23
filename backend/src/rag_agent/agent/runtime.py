@@ -2,7 +2,7 @@
 
 stream_chat 产出的事件（api 层原样转成 SSE）：
   meta   {request_id, session_id}
-  node   {node, status, duration_ms, input, summary[, reason]}  每个节点完成时
+  node   {node, status, duration_ms, input, summary[, reason][, usage]}  每个节点完成时
   token  {text}                                           答案的增量文本
   reset  {}                                               丢弃已输出的答案草稿（重新生成 / 兜底）
   done   {response, trace_id, session_id, latency_ms}

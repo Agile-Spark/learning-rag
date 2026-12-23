@@ -22,8 +22,12 @@ def _filter_hits(hits: list[dict[str, Any]], filters: dict[str, Any]) -> list[di
     return [hit for hit in hits if hit["doc_id"] in allowed]
 
 
+def _retrieval_config(state: AgentState) -> dict[str, Any]:
+    return state.get("retrieval_config") or {}
+
+
 def _candidate_k(state: AgentState) -> int:
-    k = state["retrieval_config"]["candidate_k"]
+    k = int(_retrieval_config(state).get("candidate_k", 0))
     if state.get("filters"):
         k = min(k * FILTER_OVERSAMPLE, MAX_CANDIDATES)
     return k
@@ -35,7 +39,7 @@ def _top(hits: list[dict[str, Any]], key: str) -> float | None:
 
 def _retrieval_input(state: AgentState) -> dict[str, Any]:
     return {
-        "query": state["retrieval_config"]["query"],
+        "query": _retrieval_config(state).get("query", ""),
         "candidate_k": _candidate_k(state),
         "filtered": bool(state.get("filters")),
     }
@@ -51,7 +55,7 @@ def make_dense_retrieval(deps: AgentDeps):
         inputs=_retrieval_input,
     )
     def dense_retrieval(state: AgentState) -> dict[str, Any]:
-        hits = deps.search.dense(state["retrieval_config"]["query"], _candidate_k(state))
+        hits = deps.search.dense(_retrieval_config(state).get("query", ""), _candidate_k(state))
         return {"vector_results": _filter_hits(hits, state.get("filters", {}))}
 
     return dense_retrieval
@@ -67,7 +71,7 @@ def make_sparse_retrieval(deps: AgentDeps):
         inputs=_retrieval_input,
     )
     def sparse_retrieval(state: AgentState) -> dict[str, Any]:
-        hits = deps.search.sparse(state["retrieval_config"]["query"], _candidate_k(state))
+        hits = deps.search.sparse(_retrieval_config(state).get("query", ""), _candidate_k(state))
         return {"keyword_results": _filter_hits(hits, state.get("filters", {}))}
 
     return sparse_retrieval
@@ -79,14 +83,14 @@ def make_sparse_retrieval(deps: AgentDeps):
     inputs=lambda s: {
         "vector_hits": len(s.get("vector_results", [])),
         "keyword_hits": len(s.get("keyword_results", [])),
-        "fusion_k": s["retrieval_config"]["fusion_k"],
+        "fusion_k": _retrieval_config(s).get("fusion_k", 0),
     },
 )
 def fusion(state: AgentState) -> dict[str, Any]:
     fused = fuse_hits(
         state.get("vector_results", []),
         state.get("keyword_results", []),
-        state["retrieval_config"]["fusion_k"],
+        _retrieval_config(state).get("fusion_k", 0),
     )
     return {"fused_results": fused}
 
@@ -99,22 +103,24 @@ def make_rerank(deps: AgentDeps):
             "reranked": any("rerank_score" in h for h in u["reranked_results"]),
         },
         inputs=lambda s: {
-            "query": s["retrieval_config"]["query"],
+            "query": _retrieval_config(s).get("query", ""),
             "candidates": len(s.get("fused_results", [])),
-            "top_k": s["retrieval_config"]["top_k"],
-            "rerank": s["retrieval_config"]["rerank"],
+            "top_k": _retrieval_config(s).get("top_k", 0),
+            "rerank": _retrieval_config(s).get("rerank", False),
         },
     )
     def rerank(state: AgentState) -> dict[str, Any]:
-        config = state["retrieval_config"]
+        config = _retrieval_config(state)
         fused = state.get("fused_results", [])
-        top_k = config["top_k"]
+        top_k = int(config.get("top_k", 0))
         passthrough = {"reranked_results": fused[:top_k]}
-        if not fused or not config["rerank"] or deps.reranker is None:
+        if not fused or not config.get("rerank") or deps.reranker is None:
             return passthrough
         try:
             hits = deps.reranker.rerank(
-                config["query"], [f"{h['title']}\n{h['text']}" for h in fused], top_n=top_k
+                str(config.get("query", "")),
+                [f"{h['title']}\n{h['text']}" for h in fused],
+                top_n=top_k,
             )
         except ModelGatewayError as exc:
             return degraded(passthrough, f"重排失败，沿用融合顺序：{exc}")
@@ -155,7 +161,7 @@ def make_evaluate_retrieval(deps: AgentDeps):
         can_retry = (
             not sufficient
             and retry < MAX_RETRIEVAL_RETRIES
-            and state["rewritten_query"] != state["question"]
+            and state.get("rewritten_query", "") != state.get("question", "")
         )
         update: dict[str, Any] = {
             "evidence_score": round(score, 4),

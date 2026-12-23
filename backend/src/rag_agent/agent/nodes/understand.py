@@ -7,7 +7,7 @@ from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.state import AgentState, history_of
-from rag_agent.agent.tracing import degraded, traced
+from rag_agent.agent.tracing import degraded, traced, with_usage
 from rag_agent.model_gateway.exceptions import ModelGatewayError
 from rag_agent.rag.generation.prompts import (
     build_classify_messages,
@@ -43,10 +43,13 @@ def make_classify_intent(deps: AgentDeps):
     @traced(
         "classify_intent",
         lambda u: {"intent": u["intent"], "need_retrieval": u["need_retrieval"]},
-        inputs=lambda s: {"question": s["question"], "history_messages": len(history_of(s))},
+        inputs=lambda s: {
+            "question": s.get("question", ""),
+            "history_messages": len(history_of(s)),
+        },
     )
     def classify_intent(state: AgentState) -> dict[str, Any]:
-        question = state["question"]
+        question = state.get("question", "")
         if _CHITCHAT.match(question.strip()):
             return _intent_update("chitchat")
         try:
@@ -59,12 +62,22 @@ def make_classify_intent(deps: AgentDeps):
             return degraded(_intent_update("knowledge_qa"), f"意图分类失败，按知识问答处理：{exc}")
         intent = parse_intent(result.text)
         if intent is None:
-            return degraded(
-                _intent_update("knowledge_qa"),
-                f"无法解析分类结果，按知识问答处理：{result.text[:60]!r}"
-                f"（finish_reason={result.finish_reason}）",
+            return with_usage(
+                degraded(
+                    _intent_update("knowledge_qa"),
+                    f"无法解析分类结果，按知识问答处理：{result.text[:60]!r}"
+                    f"（finish_reason={result.finish_reason}）",
+                ),
+                model=result.model,
+                usage=result.usage,
+                estimated=result.estimated,
             )
-        return _intent_update(intent)
+        return with_usage(
+            _intent_update(intent),
+            model=result.model,
+            usage=result.usage,
+            estimated=result.estimated,
+        )
 
     return classify_intent
 
@@ -73,10 +86,13 @@ def make_rewrite_query(deps: AgentDeps):
     @traced(
         "rewrite_query",
         lambda u: {"rewritten_query": u["rewritten_query"]},
-        inputs=lambda s: {"question": s["question"], "history_messages": len(history_of(s))},
+        inputs=lambda s: {
+            "question": s.get("question", ""),
+            "history_messages": len(history_of(s)),
+        },
     )
     def rewrite_query(state: AgentState) -> dict[str, Any]:
-        question = state["question"]
+        question = state.get("question", "")
         history = history_of(state)
         if not history:  # 没有上下文可补全，原问题就是最好的查询
             return {"rewritten_query": question}
@@ -89,11 +105,21 @@ def make_rewrite_query(deps: AgentDeps):
         except ModelGatewayError as exc:
             return degraded({"rewritten_query": question}, f"问题改写失败，使用原问题：{exc}")
         if not result.text.strip():  # 模型什么都没返回，如实标出来，不要显示成 ok
-            return degraded(
-                {"rewritten_query": question},
-                f"改写结果为空，使用原问题（finish_reason={result.finish_reason}）",
+            return with_usage(
+                degraded(
+                    {"rewritten_query": question},
+                    f"改写结果为空，使用原问题（finish_reason={result.finish_reason}）",
+                ),
+                model=result.model,
+                usage=result.usage,
+                estimated=result.estimated,
             )
-        return {"rewritten_query": parse_rewrite(result.text, question)}
+        return with_usage(
+            {"rewritten_query": parse_rewrite(result.text, question)},
+            model=result.model,
+            usage=result.usage,
+            estimated=result.estimated,
+        )
 
     return rewrite_query
 
@@ -113,15 +139,15 @@ def make_plan_query(deps: AgentDeps):
         "plan_query",
         summarize,
         inputs=lambda s: {
-            "question": s["question"],
-            "rewritten_query": s["rewritten_query"],
+            "question": s.get("question", ""),
+            "rewritten_query": s.get("rewritten_query", ""),
             "category": s.get("category", ""),
             "retry": s.get("retrieval_retry", 0),
         },
     )
     def plan_query(state: AgentState) -> dict[str, Any]:
         retry = state.get("retrieval_retry", 0)
-        question, rewritten = state["question"], state["rewritten_query"]
+        question, rewritten = state.get("question", ""), state.get("rewritten_query", "")
         # 第一次用改写后的查询；重试时换回原问题，防止改写跑偏，同时放宽数量。
         query = question if retry else rewritten
         filters: dict[str, Any] = {}

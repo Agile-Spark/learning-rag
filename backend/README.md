@@ -27,7 +27,8 @@ src/
 │       ├── workers.py     # 拉起 worker 子进程
 │       └── routers/       # 按业务领域拆分：knowledge_base / documents / search / chat
 ├── worker/                # 应用层·后台进程：每个子包是一个独立入口
-│   └── ingestion/         # 文档入库：python -m worker.ingestion
+│   ├── ingestion/         # 文档入库：python -m worker.ingestion
+│   └── evaluation/        # LangSmith 评测：python -m worker.evaluation
 └── rag_agent/             # 领域库（api / worker 都只依赖它）
     ├── agent/                 # LangGraph 问答 Agent：state / deps / tracing / nodes / routers / graphs / runtime（tools 占位）
     ├── rag/
@@ -40,7 +41,7 @@ src/
     ├── knowledge/             # documents 表、状态机、入库任务与 worker 逻辑
     ├── document/              # 上传校验、文档 id
     ├── infrastructure/        # db（连接、迁移）、文件存储、schema 绑定、本地 BGE-M3
-    ├── evaluation/            # 占位
+    ├── evaluation/            # 规则检查、正确性裁判与 RAGAS 指标
     ├── observability/         # 日志初始化、Agent 执行轨迹（traces）
     └── config/                # 配置加载
 ```
@@ -115,9 +116,12 @@ uv run uvicorn api.admin.app:app --port 8000
 | `GET /documents/{id}/chunks` | 块预览，分页。 |
 | `POST /search` | 调试检索：只返回 top_k 块、分数、元数据，不做问答。请求体 `mode`：`vector`（默认）、`bm25`、`hybrid`（向量 + BM25，RRF 融合）。 |
 
-| `POST /chat` | 智能问答，SSE 流式（`text/event-stream`）。请求体 `{"question", "session_id"?, "category"?}`；不传 `session_id` 则新建会话，同一 `session_id` 多轮共享历史。事件：`meta`（request_id、session_id）、`node`（每个节点的状态、耗时、摘要）、`token`（答案增量）、`reset`（重新生成，清掉草稿）、`done`（最终 `response`、`trace_id`、耗时）、`error`（`code`、`message`）。需要 `RAG_MODEL_CONFIG` 里配置 chat 模型，未配置返回 503。 |
+| `POST /chat` | 智能问答，SSE 流式（`text/event-stream`）。请求体 `{"question", "session_id"?, "category"?}`；不传 `session_id` 则新建会话，同一 `session_id` 多轮共享历史。事件：`meta`（request_id、session_id）、`node`（每个节点的状态、耗时、输入、摘要；调用了聊天模型的步骤还带 `usage`）、`token`（答案增量）、`reset`（重新生成，清掉草稿）、`done`（最终 `response`、`trace_id`、耗时）、`error`（`code`、`message`）。需要 `RAG_MODEL_CONFIG` 里配置 chat 模型，未配置返回 503。 |
+| `GET /chat/sessions` | 会话列表（标题、轮次、最近活跃时间，以及该会话的 Token 合计）。 |
 | `GET /chat/sessions/{session_id}/messages` | 会话历史（用户与助手消息，助手消息带引用与 `trace_id`）。 |
-| `GET /chat/traces/{trace_id}` | 一次问答的执行轨迹（各节点耗时与摘要，成功与失败都会落库）。 |
+| `GET /chat/sessions/{session_id}/usage` | 一个会话的用量合计，以及每一轮的 Token。 |
+| `GET /chat/usage/stats` | 用量看板：累计、今日、近 7 天，以及最近若干天的按日序列（`days` 默认 30）。 |
+| `GET /chat/traces/{trace_id}` | 一次问答的执行轨迹（各节点耗时、摘要与用量，成功与失败都会落库）。 |
 
 文档状态：`pending`（已上传）→ `queued` → `processing` → `ok` / `failed`。
 
@@ -134,7 +138,7 @@ initialize → classify_intent → [chitchat / out_of_scope → generate_answer]
 ```
 
 - 节点按状态字段传递数据（`agent/state.py`），向量路与 BM25 路并行；节点实现在 `nodes/`，分支判断在 `routers/`。
-- 会话记忆用 LangGraph 的 Postgres checkpointer，按 `session_id`（thread）保存；`checkpoints*` 表建在业务 schema（`ingest_bge_m3_1024`）里，由 `PostgresSaver.setup()` 创建。执行轨迹存 `agent_traces` 表（迁移 v3）。
+- 会话记忆用 LangGraph 的 Postgres checkpointer，按 `session_id`（thread）保存；`checkpoints*` 表建在业务 schema（`ingest_bge_m3_1024`）里，由 `PostgresSaver.setup()` 创建。执行轨迹存 `agent_traces` 表（迁移 v3）。调用聊天模型的步骤会把 Token 用量写进该步的 `usage`（优先用供应商返回值，缺失时本地估算并标 `estimated`）。
 - 证据不足（最高向量相似度低于 `RAG_AGENT_EVIDENCE_THRESHOLD`）：若改写过问题，先回到 `plan_query` 用原问题、更大的召回量重试一次；仍不足则不调用模型，直接拒答。
 - 答案校验：必须有引用、引用编号必须存在于上下文；不通过则带反馈重新生成一次，仍不通过则退化为原文摘录。
 - 降级：意图识别、问题改写、重排、轨迹落库失败不会中断问答，只在轨迹里标 `degraded`；生成失败才返回 `error` 事件并保存失败轨迹。
@@ -169,7 +173,9 @@ RAG_REWRITE_MODEL=rewrite-fast
 
 ## worker
 
-全局同一时刻只有一个 worker，进程为 `python -m worker.ingestion`，由 API 在触发处理后按需启动。它加载一次模型，循环处理所有 `queued` 文档，某份失败只标记该份并继续，处理完退出。互斥靠 PostgreSQL advisory lock（进程崩溃自动释放）。重新处理已有文档是「删旧写新」：先完成解析与向量化，再 `vector_store.delete(doc_id)` 并写入新块。向量化失败时旧块不受影响；删除与写入之间失败不做补偿，文档标记 `failed`，修复后重新处理即可。
+入库：全局同一时刻只有一个 worker，进程为 `python -m worker.ingestion`，由 API 在触发处理后按需启动。它加载一次模型，循环处理所有 `queued` 文档，某份失败只标记该份并继续，处理完退出。互斥靠 PostgreSQL advisory lock（进程崩溃自动释放）。重新处理已有文档是「删旧写新」：先完成解析与向量化，再 `vector_store.delete(doc_id)` 并写入新块。向量化失败时旧块不受影响；删除与写入之间失败不做补偿，文档标记 `failed`，修复后重新处理即可。
+
+评测：`python -m worker.evaluation` 只负责取 LangSmith 数据集、跑问答图、上报 experiment。规则检查、正确性裁判和 RAGAS 指标在 `rag_agent.evaluation`。同一次实验会同时写入规则分、correctness 和 RAGAS 分，便于组合验证。RAGAS 的模型调用仍走 `model_gateway`。评测进程之间不互斥，可用 `--shard` / `--shards` 横向扩展；第一片打印实验名后，其余进程加 `--experiment` 写入同一实验。每个进程会各自加载一份 BGE-M3。`--no-ragas` 可关掉 RAGAS。体系说明见 [docs/evaluation.md](../docs/evaluation.md)。
 
 ## 复跑命令
 

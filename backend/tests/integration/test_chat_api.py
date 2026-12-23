@@ -83,6 +83,8 @@ def test_chat_requires_token(chat_client: TestClient) -> None:
     assert anonymous.post("/chat", json={"question": "x"}).status_code == 401
     assert anonymous.get("/chat/sessions").status_code == 401
     assert anonymous.get("/chat/sessions/abcdefgh/messages").status_code == 401
+    assert anonymous.get("/chat/sessions/abcdefgh/usage").status_code == 401
+    assert anonymous.get("/chat/usage/stats").status_code == 401
     assert anonymous.get("/chat/traces/" + "0" * 32).status_code == 401
 
 
@@ -136,6 +138,8 @@ def test_chat_end_to_end_with_real_retrieval_and_trace(
     assert {"initialize", "fusion", "generate_answer", "quality_gate"} <= {
         step["node"] for step in trace["steps"]
     }
+    generate = next(step for step in trace["steps"] if step["node"] == "generate_answer")
+    assert generate["usage"]["total_tokens"] > 0
     assert chat_client.get("/chat/traces/" + "0" * 32).status_code == 404
 
 
@@ -183,8 +187,21 @@ def test_session_list_orders_by_recent_activity(chat_client: TestClient, tmp_pat
     assert [s["session_id"] for s in sessions] == ["session-list-a1", "session-list-b1"]
     assert sessions[0]["title"] == question and sessions[0]["turns"] == 2
     assert sessions[1]["title"] == "你好" and sessions[1]["turns"] == 1
+    assert sessions[0]["usage_recorded"] and sessions[0]["total_tokens"] > 0
     assert chat_client.get("/chat/sessions?limit=1").json()["sessions"][0]["turns"] == 2
     assert chat_client.get("/chat/sessions?limit=0").status_code == 422
+
+    usage = chat_client.get("/chat/sessions/session-list-a1/usage").json()
+    assert usage["session_id"] == "session-list-a1" and len(usage["turns"]) == 2
+    assert usage["total_tokens"] == sessions[0]["total_tokens"]
+    empty = chat_client.get("/chat/sessions/never-used-1/usage").json()
+    assert empty["turns"] == [] and empty["total_tokens"] == 0
+
+    stats = chat_client.get("/chat/usage/stats").json()
+    assert stats["sessions"] >= 2 and stats["turns"] >= 3
+    assert stats["total_tokens"] >= sessions[0]["total_tokens"]
+    assert len(stats["daily"]) == 30
+    assert chat_client.get("/chat/usage/stats?days=0").status_code == 422
 
 
 def test_delete_session_removes_history_and_traces_only_for_that_session(

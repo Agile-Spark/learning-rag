@@ -36,6 +36,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 
+import BrandLogo from "../components/BrandLogo";
 import ThemeToggle from "../components/ThemeToggle";
 import { api, type ChatSessionItem } from "../lib/api";
 import type { ChatOutletContext } from "../lib/chatContext";
@@ -113,6 +114,11 @@ export default function ChatLayout() {
             created_at: now,
             updated_at: now,
             turns: 1,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            usage_recorded: false,
+            estimated: false,
           };
       return [item, ...prev.filter((s) => s.session_id !== sessionId)];
     });
@@ -150,8 +156,9 @@ export default function ChatLayout() {
     <SidebarProvider className="h-svh min-h-0 overflow-hidden">
       <Sidebar>
         <SidebarHeader>
-          <div className="flex items-center">
-            <SidebarTrigger />
+          <div className="flex items-center gap-2 px-1">
+            <BrandLogo className="h-7" />
+            <SidebarTrigger className="ml-auto" />
           </div>
           <SidebarMenu>
             <SidebarMenuItem>

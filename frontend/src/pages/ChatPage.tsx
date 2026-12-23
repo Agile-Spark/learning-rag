@@ -62,10 +62,14 @@ import StepTimeline from "../components/StepTimeline";
 import { NODE_LABEL } from "../lib/nodes";
 import {
   api,
+  sumStepUsage,
+  usageText,
   type ChatEvent,
   type ChatResponse,
   type Citation,
+  type SessionUsage,
   type TraceStep,
+  type UsageTotals,
 } from "../lib/api";
 import { useChatContext } from "../lib/chatContext";
 
@@ -161,7 +165,24 @@ function TraceLoader({ traceId }: { traceId: string }) {
   );
 }
 
-function AssistantMessage({ message }: { message: ChatMessage }) {
+function turnUsage(
+  message: ChatMessage,
+  sessionUsage: SessionUsage | null,
+): UsageTotals | null {
+  return (
+    sumStepUsage(message.steps) ??
+    sessionUsage?.turns.find((t) => t.trace_id === message.traceId) ??
+    null
+  );
+}
+
+function AssistantMessage({
+  message,
+  usage,
+}: {
+  message: ChatMessage;
+  usage: UsageTotals | null;
+}) {
   const { response } = message;
   const waiting = message.status === "streaming" && !message.content;
   const last = message.steps[message.steps.length - 1];
@@ -207,12 +228,18 @@ function AssistantMessage({ message }: { message: ChatMessage }) {
                 {(message.latencyMs / 1000).toFixed(1)}s
               </Badge>
             )}
+            {usage && (
+              <Badge variant="outline">{usageText(usage)}</Badge>
+            )}
             {response.rewritten_query && (
               <span className="text-xs text-muted-foreground">
                 改写为：{response.rewritten_query}
               </span>
             )}
           </div>
+        )}
+        {!response && usage && (
+          <p className="mt-2 text-xs text-muted-foreground">{usageText(usage)}</p>
         )}
         {(message.steps.length > 0 || message.traceId) && (
           <Trace className="mt-3">
@@ -257,6 +284,7 @@ export default function ChatPage() {
   const [busy, setBusy] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sessionUsage, setSessionUsage] = useState<SessionUsage | null>(null);
   // 当前对话的会话 id；空表示还没发过消息的新对话
   const sessionRef = useRef("");
   // 在本页通过发送消息新建的会话：消息已在内存里，URL 随之变化时不用再从服务端加载
@@ -277,18 +305,18 @@ export default function ChatPage() {
     setBusy(false);
     setError(null);
     setMessages([]);
+    setSessionUsage(null);
     if (!sessionId) {
       setLoadingHistory(false);
       return;
     }
     const controller = new AbortController();
     setLoadingHistory(true);
-    api
-      .chatHistory(sessionId)
-      .then((res) => {
+    Promise.all([api.chatHistory(sessionId), api.chatSessionUsage(sessionId)])
+      .then(([history, usage]) => {
         if (controller.signal.aborted) return;
         setMessages(
-          res.messages.map((m) => ({
+          history.messages.map((m) => ({
             id: newId(),
             role: m.role,
             content: m.content,
@@ -298,6 +326,7 @@ export default function ChatPage() {
             traceId: m.trace_id ?? "",
           })),
         );
+        setSessionUsage(usage);
       })
       .catch((e) => {
         if (!controller.signal.aborted) setError(errorText(e));
@@ -409,6 +438,12 @@ export default function ChatPage() {
         abortRef.current = null;
         setBusy(false);
         refreshSessions();
+        if (sessionRef.current) {
+          void api
+            .chatSessionUsage(sessionRef.current)
+            .then(setSessionUsage)
+            .catch(() => undefined);
+        }
       }
     }
   };
@@ -423,6 +458,12 @@ export default function ChatPage() {
         : {},
     );
     refreshSessions();
+    if (sessionRef.current) {
+      void api
+        .chatSessionUsage(sessionRef.current)
+        .then(setSessionUsage)
+        .catch(() => undefined);
+    }
   };
 
   const composer = (
@@ -495,6 +536,37 @@ export default function ChatPage() {
     <p className="mb-2 text-sm text-destructive">{error}</p>
   );
 
+  const assistantTurns = messages.filter((m) => m.role === "assistant");
+  const liveTotals = assistantTurns.reduce<UsageTotals>(
+    (acc, m) => {
+      const usage = turnUsage(m, sessionUsage);
+      if (!usage) return acc;
+      return {
+        prompt_tokens: acc.prompt_tokens + usage.prompt_tokens,
+        completion_tokens: acc.completion_tokens + usage.completion_tokens,
+        total_tokens: acc.total_tokens + usage.total_tokens,
+        usage_recorded: acc.usage_recorded || usage.usage_recorded,
+        estimated: acc.estimated || usage.estimated,
+      };
+    },
+    {
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      total_tokens: 0,
+      usage_recorded: false,
+      estimated: false,
+    },
+  );
+  const shownUsage =
+    liveTotals.usage_recorded || liveTotals.total_tokens > 0
+      ? liveTotals
+      : sessionUsage;
+  const usageLine = shownUsage && messages.length > 0 && (
+    <p className="text-xs text-muted-foreground">
+      本会话用量：{usageText(shownUsage)}
+    </p>
+  );
+
   if (messages.length === 0 && !loadingHistory) {
     return (
       <div className="flex h-full flex-col items-center justify-center px-4">
@@ -549,7 +621,10 @@ export default function ChatPage() {
                         </MessageContent>
                       </Message>
                     ) : (
-                      <AssistantMessage message={m} />
+                      <AssistantMessage
+                        message={m}
+                        usage={turnUsage(m, sessionUsage)}
+                      />
                     )}
                   </MessageScrollerItem>
                 ))}
@@ -560,7 +635,8 @@ export default function ChatPage() {
         </div>
       </MessageScrollerProvider>
       <div className="shrink-0 px-4 pb-4">
-        <div className="mx-auto w-full max-w-3xl">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
+          {usageLine}
           {errorLine}
           {composer}
         </div>

@@ -1,7 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 
 import { NODE_LABEL } from "../lib/nodes";
-import type { TraceStep } from "../lib/api";
+import { formatTokens, type TraceStep } from "../lib/api";
 
 // 耗时分档：<1000ms 绿色，1000~3000ms 灰色，>3000ms 红色
 function durationVariant(ms: number): "success" | "secondary" | "destructive" {
@@ -117,7 +117,19 @@ export default function StepTimeline({ steps }: { steps: TraceStep[] }) {
                   {step.duration_ms}ms
                 </Badge>
                 {degraded && <Badge variant="warning">降级</Badge>}
+                {step.usage && (
+                  <Badge variant="outline">
+                    {formatTokens(step.usage.total_tokens)} tokens
+                    {step.usage.estimated ? " · 估算" : ""}
+                  </Badge>
+                )}
               </div>
+              {step.usage && (
+                <p className="mt-1 text-muted-foreground">
+                  {step.usage.model} · 输入 {formatTokens(step.usage.prompt_tokens)} ·
+                  输出 {formatTokens(step.usage.completion_tokens)}
+                </p>
+              )}
               {step.reason && (
                 <p className="mt-1 break-words text-warning">{step.reason}</p>
               )}

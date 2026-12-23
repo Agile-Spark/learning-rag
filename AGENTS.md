@@ -5,8 +5,8 @@ nexa-agent：可扩展的企业 AI Agent 框架（RAG 学习工作区）。当�
 ## 结构
 
 - `backend/`：后端项目根（uv，Python 3.12，ruff 配置在 `pyproject.toml`）
-  - `src/api/admin/`（管理后台 API）、`src/worker/ingestion/`（入库 worker）：应用层，只依赖 `rag_agent`；新增应用/worker 在 `api/`、`worker/` 下加子包
-  - `src/rag_agent/`：领域库。`rag/`（ingestion / retrieval / adapters / generation）、`model_gateway/`（Chat / Embedding / Reranker 统一入口）、`models/`（领域模型，非权重）、`knowledge/`、`document/`、`infrastructure/`（迁移在 `infrastructure/db/migrate.py`）、`config/`、`observability/`、`agent/`（LangGraph 问答）；`evaluation/` 暂为占位
+  - `src/api/admin/`（管理后台 API）、`src/worker/ingestion/`（入库 worker）、`src/worker/evaluation/`（评测 worker）：应用层，只依赖 `rag_agent`；新增应用/worker 在 `api/`、`worker/` 下加子包
+  - `src/rag_agent/`：领域库。`rag/`（ingestion / retrieval / adapters / generation）、`model_gateway/`（Chat / Embedding / Reranker 统一入口）、`models/`（领域模型，非权重）、`knowledge/`、`document/`、`infrastructure/`（迁移在 `infrastructure/db/migrate.py`）、`config/`、`observability/`、`agent/`（LangGraph 问答）、`evaluation/`（规则检查、正确性裁判与 RAGAS 指标）
   - `tests/`：unit / integration / model
 - `frontend/`：Vite + React + TS + Tailwind + HeroUI，npm；`/api` 代理到 `localhost:8000` 并去掉前缀
 

@@ -274,6 +274,7 @@ npm run build
 | 调整切分 / 清洗 | `rag_agent/rag/ingestion/` |
 | 调整检索 / 融合 | `rag_agent/rag/retrieval/` |
 | 调整提示词 / 答案校验 | `rag_agent/rag/generation/` |
+| 调整评测规则 / 裁判 / RAGAS | `rag_agent/evaluation/` |
 | 接入新模型或供应商 | 改 `model_config.yaml`，业务代码只用逻辑模型名；不要绕过 `model_gateway` |
 | 数据库结构变更 | `rag_agent/infrastructure/db/migrate.py` 加迁移，启动时自动执行 |
 | 前端新增页面 | `frontend/src/routes.tsx` 加一项，接口调用统一走 `src/lib/api.ts` |
@@ -291,8 +292,8 @@ npm run build
 
 ### 6.1 执行轨迹
 
-- 每次问答的节点耗时与摘要写入 `agent_traces` 表，可通过 `GET /chat/traces/{trace_id}` 查看；`done` 事件里带 `trace_id`。
-- 会话历史：`GET /chat/sessions/{session_id}/messages`。
+- 每次问答的节点耗时、摘要与聊天模型 Token 用量写入 `agent_traces` 表，可通过 `GET /chat/traces/{trace_id}` 查看；`done` 事件里带 `trace_id`。
+- 会话历史：`GET /chat/sessions/{session_id}/messages`。会话用量：`GET /chat/sessions/{session_id}/usage`。用量看板：`GET /chat/usage/stats`。
 
 ### 6.2 LangSmith 追踪（可选）
 
@@ -300,7 +301,9 @@ npm run build
 
 ### 6.3 批量评测
 
-评测在进程内构造与 `/chat` 同一张图，**不需要先启动 API**，但需要：PostgreSQL 中已入库资料、`uv sync --extra local`、聊天模型配置、`LANGSMITH_API_KEY`。
+评测体系、指标含义与 RAGAS 执行流程见 [evaluation.md](evaluation.md)。
+
+评测在进程内构造与 `/chat` 同一张图，**不需要先启动 API**，但需要：PostgreSQL 中已入库资料、`uv sync --extra local`、聊天模型配置、`LANGSMITH_API_KEY`。规则检查、裁判与 RAGAS 指标在 `rag_agent.evaluation`，worker 只负责取数、跑问答、上报 LangSmith。同一次实验会同时给出规则分、correctness 和 RAGAS 分。评测进程之间不互斥，可以按分片横向扩展。
 
 1. 把 `dataset/kb_qa_testset_100.csv` 在 LangSmith 里导入为数据集 `kb_qa_testset_100`（输入列 `Inputs`，参考输出列 `Reference Outputs`）。
 2. 运行：
@@ -311,16 +314,29 @@ uv run python -m worker.evaluation --limit 5      # 先小跑几条
 uv run python -m worker.evaluation                # 跑完整数据集
 ```
 
+3. 多进程分片时，先启动一片并记下打印出的实验名，其余进程写入同一实验：
+
+```bash
+uv run python -m worker.evaluation --shard 0 --shards 4
+uv run python -m worker.evaluation --shard 1 --shards 4 --experiment <实验名>
+```
+
+每个评测进程会各自加载一份 BGE-M3。
+
 常用参数：
 
 | 参数 | 说明 |
 |---|---|
 | `--dataset` | LangSmith 数据集名，默认 `kb_qa_testset_100` |
-| `--limit N` | 只跑前 N 条 |
+| `--offset N` | 跳过前 N 条；分片时作用在该分片内 |
+| `--limit N` | 只跑 N 条 |
+| `--shard` / `--shards` | 当前分片编号与分片总数，多进程横向扩展时一起用 |
 | `--prefix` | experiment 名称前缀，默认 `rag-qa` |
-| `--concurrency` | 并发问题数，默认 2 |
+| `--experiment` | 写入已有 experiment，供其余分片汇合 |
+| `--concurrency` | 单进程内并发问题数，默认 2 |
 | `--judge-model` | 裁判模型（逻辑名），默认同聊天模型 |
-| `--no-judge` | 不跑 `correctness`，只跑规则评估器 |
+| `--no-judge` | 不跑 `correctness` |
+| `--no-ragas` | 不跑 RAGAS 指标 |
 | `--keep-sessions` | 保留评测产生的会话与轨迹（默认跑完删除） |
 
 结果到 LangSmith → Datasets & Experiments 查看。一次完整结果的截图见 [README「评测结果」](../README.md#评测结果)。

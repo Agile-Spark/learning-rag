@@ -101,6 +101,22 @@ export interface Citation {
   text: string;
 }
 
+export interface TokenUsage {
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated: boolean;
+}
+
+export interface UsageTotals {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  usage_recorded: boolean;
+  estimated: boolean;
+}
+
 export interface TraceStep {
   node: string;
   status: "ok" | "degraded";
@@ -110,6 +126,8 @@ export interface TraceStep {
   // 节点的输出摘要
   summary: Record<string, unknown>;
   reason?: string;
+  // 这一步调用了聊天模型时才有
+  usage?: TokenUsage;
 }
 
 export interface ChatResponse {
@@ -136,12 +154,40 @@ export interface ChatHistoryMessage {
   trace_id?: string;
 }
 
-export interface ChatSessionItem {
+export interface ChatSessionItem extends UsageTotals {
   session_id: string;
   title: string;
   created_at: string;
   updated_at: string;
   turns: number;
+}
+
+export interface SessionUsageTurn extends UsageTotals {
+  trace_id: string;
+  question: string;
+  created_at: string;
+  latency_ms: number;
+  status: "ok" | "error";
+}
+
+export interface SessionUsage extends UsageTotals {
+  session_id: string;
+  turns: SessionUsageTurn[];
+}
+
+export interface UsageDay extends UsageTotals {
+  date: string;
+  turns: number;
+}
+
+export interface UsageStats extends UsageTotals {
+  sessions: number;
+  turns: number;
+  today: Omit<UsageTotals, "usage_recorded" | "estimated"> & { turns: number };
+  last_7_days: Omit<UsageTotals, "usage_recorded" | "estimated"> & {
+    turns: number;
+  };
+  daily: UsageDay[];
 }
 
 export interface TraceRecord {
@@ -278,6 +324,10 @@ export const api = {
     ),
   chatTrace: (traceId: string) =>
     request<TraceRecord>(`/chat/traces/${traceId}`),
+  chatSessionUsage: (sessionId: string) =>
+    request<SessionUsage>(`/chat/sessions/${sessionId}/usage`),
+  usageStats: (days = 30) =>
+    request<UsageStats>(`/chat/usage/stats?days=${days}`),
   settings: () => request<KbSettings>("/settings"),
   documents: (params: { status?: string; page: number; pageSize: number }) => {
     const q = new URLSearchParams({
@@ -329,3 +379,34 @@ export const formatSize = (bytes: number) =>
 
 export const formatTime = (iso: string | null) =>
   iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false }) : "-";
+
+export const formatTokens = (n: number) => n.toLocaleString("zh-CN");
+
+export const usageText = (usage: {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  usage_recorded?: boolean;
+  estimated?: boolean;
+}) => {
+  if (usage.usage_recorded === false) return "用量未记录";
+  const base = `输入 ${formatTokens(usage.prompt_tokens)} · 输出 ${formatTokens(usage.completion_tokens)} · 合计 ${formatTokens(usage.total_tokens)}`;
+  return usage.estimated ? `${base}（含估算）` : base;
+};
+
+export const sumStepUsage = (
+  steps: { usage?: TokenUsage }[],
+): UsageTotals | null => {
+  const used = steps.filter((s) => s.usage);
+  if (!used.length) return null;
+  return {
+    prompt_tokens: used.reduce((n, s) => n + (s.usage?.prompt_tokens ?? 0), 0),
+    completion_tokens: used.reduce(
+      (n, s) => n + (s.usage?.completion_tokens ?? 0),
+      0,
+    ),
+    total_tokens: used.reduce((n, s) => n + (s.usage?.total_tokens ?? 0), 0),
+    usage_recorded: true,
+    estimated: used.some((s) => s.usage?.estimated),
+  };
+};

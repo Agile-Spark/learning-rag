@@ -22,7 +22,7 @@ from langsmith import traceable
 from langsmith.run_trees import get_cached_client
 
 from rag_agent.config.settings import resolve_env_file
-from rag_agent.models.schemas import ChatMessage, ChatResult, RerankHit
+from rag_agent.models.schemas import ChatMessage, ChatResult, RerankHit, Usage
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,11 @@ def _dump_messages(messages: Sequence[ChatMessage]) -> list[dict[str, str]]:
 
 def _chat_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     return {**inputs, "messages": _dump_messages(inputs["messages"])}
+
+
+def _stream_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
+    visible = {k: v for k, v in inputs.items() if k != "inner_stream"}
+    return {**visible, "messages": _dump_messages(visible["messages"])}
 
 
 def _chat_outputs(result: ChatResult | None) -> dict[str, Any]:
@@ -137,15 +142,16 @@ class TracedChat:
             run_type="llm",
             name="chat.stream",
             metadata=meta,
-            process_inputs=_chat_inputs,
+            process_inputs=_stream_inputs,
             reduce_fn=_stream_outputs,
         )
         def stream(
+            inner_stream: Any,
             messages: list[ChatMessage],
             temperature: float | None = None,
             max_tokens: int | None = None,
         ) -> Iterator[str]:
-            yield from inner.stream(messages, temperature=temperature, max_tokens=max_tokens)
+            yield from inner_stream
 
         self._complete = complete
         self._stream = stream
@@ -165,11 +171,47 @@ class TracedChat:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> Iterator[str]:
-        return self._stream(messages, temperature, max_tokens)
+    ) -> Any:
+        inner_stream = self._inner.stream(messages, temperature=temperature, max_tokens=max_tokens)
+        return _TracedChatStream(self._stream, inner_stream, messages, temperature, max_tokens)
 
     def __getattr__(self, name: str) -> Any:  # 其余属性（如 logical_model）透传
         return getattr(self._inner, name)
+
+
+class _TracedChatStream:
+    """包一层流式调用：迭代时写入 LangSmith，读完后透传内部流的用量。"""
+
+    def __init__(
+        self,
+        traced_stream: Any,
+        inner: Any,
+        messages: list[ChatMessage],
+        temperature: float | None,
+        max_tokens: int | None,
+    ) -> None:
+        self._traced_stream = traced_stream
+        self._inner = inner
+        self._messages = messages
+        self._temperature = temperature
+        self._max_tokens = max_tokens
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self._traced_stream(
+            self._inner, self._messages, self._temperature, self._max_tokens
+        )
+
+    @property
+    def usage(self) -> Usage:
+        return self._inner.usage
+
+    @property
+    def model(self) -> str:
+        return str(self._inner.model)
+
+    @property
+    def estimated(self) -> bool:
+        return bool(getattr(self._inner, "estimated", False))
 
 
 class TracedReranker:

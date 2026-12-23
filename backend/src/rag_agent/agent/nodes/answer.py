@@ -6,7 +6,7 @@ from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.state import AgentState, history_of
-from rag_agent.agent.tracing import emit, traced
+from rag_agent.agent.tracing import emit, traced, with_usage
 from rag_agent.rag.generation.context import assemble_context as build_context
 from rag_agent.rag.generation.context import extractive_fallback
 from rag_agent.rag.generation.prompts import (
@@ -85,10 +85,16 @@ def make_generate_answer(deps: AgentDeps):
         else:
             messages = build_chitchat_messages(state.get("question", ""), history)
         parts: list[str] = []
-        for delta in deps.chat.stream(messages, temperature=0.1):
+        stream = deps.chat.stream(messages, temperature=0.1)
+        for delta in stream:
             parts.append(delta)
             emit({"type": "token", "text": delta})
-        return {"answer": "".join(parts)}
+        return with_usage(
+            {"answer": "".join(parts)},
+            model=stream.model,
+            usage=stream.usage,
+            estimated=stream.estimated,
+        )
 
     return generate
 

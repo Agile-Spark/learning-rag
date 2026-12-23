@@ -11,6 +11,7 @@ import {
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 
+import BrandLogo from "../components/BrandLogo";
 import { AUTH_EVENT, getToken, setToken } from "./api";
 
 // 共享 admin token 登录门：没有 token 或被后端 401 时回到输入页。登录体系后置。
@@ -38,6 +39,7 @@ export default function TokenGate({ children }: { children: ReactNode }) {
     <div className="flex min-h-screen items-center justify-center p-6">
       <Card className="w-full max-w-sm">
         <CardHeader>
+          <BrandLogo className="mb-2 h-12" />
           <CardTitle>管理后台</CardTitle>
           <CardDescription>
             请输入 admin token（后端 RAG_ADMIN_TOKEN）。

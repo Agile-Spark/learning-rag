@@ -1,4 +1,4 @@
-"""评测 worker：拿 LangSmith 数据集跑一遍问答 Agent，结果在 LangSmith 里以 experiment 形式查看。
+"""评测 worker：取 LangSmith 数据集、跑问答 Agent、上报 experiment。
 
-用法见 python -m worker.evaluation --help。
+规则检查、裁判与 RAGAS 指标在 rag_agent.evaluation。用法见 python -m worker.evaluation --help。
 """

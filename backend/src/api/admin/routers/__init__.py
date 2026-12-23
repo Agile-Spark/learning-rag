@@ -1,5 +1,5 @@
 """按业务领域拆分的路由：knowledge_base（知识库概况）、documents（文档管理）、search（检索调试）、
-chat（Agent 对话）。
+chat（Agent 对话与用量）。
 
 新增领域时在这里 include 即可；统一要求 admin token（/health 除外，它在 app.py 里）。
 """

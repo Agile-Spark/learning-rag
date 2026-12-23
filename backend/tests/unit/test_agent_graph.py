@@ -83,6 +83,7 @@ def test_full_path_for_knowledge_question(tmp_path: Path) -> None:
     assert _tokens(events) == response["answer"] == "迟到超过30分钟按旷工半天处理 [1]。"
     assert [c["index"] for c in response["citations"]] == [1]
     assert response["citations"][0]["title"] == "制度1"
+    assert response["contexts"] and "旷工" in response["contexts"][0]
     assert response["intent"] == "knowledge_qa" and response["evidence_sufficient"]
     assert response["validation"]["passed"] and response["degraded"] == []
     assert response["rewritten_query"] == "迟到怎么处理？"
@@ -119,6 +120,10 @@ def test_every_node_records_its_input(tmp_path: Path) -> None:
     assert nodes and all(isinstance(n["input"], dict) for n in nodes)
     initialize = next(n for n in nodes if n["node"] == "initialize")
     assert initialize["input"]["question"] == "迟到怎么处理？"
+    classify = next(n for n in nodes if n["node"] == "classify_intent")
+    generate = next(n for n in nodes if n["node"] == "generate_answer")
+    assert classify["usage"]["total_tokens"] == 16 and generate["usage"]["total_tokens"] == 28
+    assert "usage" not in initialize
 
 
 # ---- 分支 ----
@@ -154,6 +159,7 @@ def test_insufficient_evidence_refuses_without_generation(tmp_path: Path) -> Non
     response = _done(events)["response"]
     assert response["answer"] == NO_EVIDENCE_REPLY
     assert response["evidence_sufficient"] is False and response["citations"] == []
+    assert response["contexts"] == []
     assert response["validation"]["passed"]
     assert chat.stream_calls == []  # 没有依据就不让模型自由发挥
 

@@ -234,6 +234,18 @@ def test_chat_through_real_litellm_router(tmp_path: Path) -> None:
     assert result.finish_reason == "stop"
     assert result.model.startswith("gpt-4o")
     assert result.usage.total_tokens > 0
+    assert result.estimated is False
+
+
+def test_chat_stream_reports_usage(tmp_path: Path) -> None:
+    settings = _settings(
+        tmp_path, embedding_provider="litellm", model_config_path=_config_file(tmp_path)
+    )
+    stream = ModelGateway(settings).chat().stream([ChatMessage("user", "hi")], temperature=0.1)
+    text = "".join(stream)
+    assert text == "你好"
+    assert stream.usage.total_tokens > 0
+    assert stream.estimated is False
 
 
 def test_gateway_requires_model_config_for_litellm_models(tmp_path: Path) -> None:

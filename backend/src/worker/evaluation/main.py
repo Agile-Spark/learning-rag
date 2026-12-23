@@ -8,19 +8,22 @@
 （uv sync --extra local）、聊天模型配置，以及 .env 里的 LANGSMITH_API_KEY。不需要先启动 API。
 每个问题用独立会话，跑完默认删除对应会话与轨迹（--keep-sessions 保留，方便在管理后台里看）。
 
+评测进程之间不互斥，可以按分片横向扩展：先启动一片拿到实验名，其余进程用 --experiment 写入同一实验。
+规则检查、裁判与 RAGAS 指标在 rag_agent.evaluation，本进程只负责取数、跑问答、上报 LangSmith。
+
 数据集默认 kb_qa_testset_100：输入字段 `Inputs`（问题），参考答案字段 `Reference Outputs`。
 评估器：
   - answered / has_citation / validation_passed：不需要模型的规则检查；
-  - correctness：用聊天模型（或 --judge-model）对照参考答案打 0~1 分（--no-judge 关闭）。
+  - correctness：用聊天模型（或 --judge-model）对照参考答案打 0~1 分（--no-judge 关闭）；
+  - RAGAS：faithfulness / answer_relevancy / context_precision / context_recall / answer_correctness
+    （--no-ragas 关闭）。同一实验里和规则检查一起看，做组合验证。
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import logging
-import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -31,11 +34,20 @@ from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, Settings, load_settings
 from rag_agent.config.settings import resolve_env_file
+from rag_agent.evaluation import (
+    Score,
+    answered,
+    build_ragas_metrics,
+    has_citation,
+    judge_correctness,
+    score_ragas_metric,
+    validation_passed,
+)
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.knowledge.documents import DocumentStore
 from rag_agent.model_gateway.chat import ChatClient
 from rag_agent.model_gateway.client import ModelGateway
-from rag_agent.models.schemas import ChatMessage
+from rag_agent.model_gateway.embedding import Embedder
 from rag_agent.observability.traces import TraceStore
 from rag_agent.rag.adapters.embedding import LlamaEmbedding
 from rag_agent.rag.adapters.vector_store import build_vector_store
@@ -47,17 +59,8 @@ DEFAULT_DATASET = "kb_qa_testset_100"
 INPUT_KEY = "Inputs"
 REFERENCE_KEY = "Reference Outputs"
 
-JUDGE_PROMPT = """你是严格的评测员。对照「参考答案」判断「模型答案」是否正确回答了「问题」。
-只看事实是否一致（数字、结论、条件），不看措辞与详略；模型答案漏掉关键事实或与参考答案矛盾要扣分。
-只输出一个 JSON：{{"score": 0 到 1 的小数, "reason": "一句话理由"}}
-评分：1=完全正确；0.5=部分正确；0=错误或没有回答。
 
-问题：{question}
-参考答案：{reference}
-模型答案：{answer}"""
-
-
-def build_runtime(settings: Settings, gateway: ModelGateway) -> AgentRuntime:
+def build_runtime(settings: Settings, gateway: ModelGateway) -> tuple[AgentRuntime, Embedder]:
     vector_store = build_vector_store(
         settings.database_url, settings.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
     )
@@ -85,7 +88,33 @@ def build_runtime(settings: Settings, gateway: ModelGateway) -> AgentRuntime:
         reranker=gateway.reranker() if settings.agent_rerank else None,
         traces=TraceStore(settings.database_url, settings.schema),
     )
-    return AgentRuntime.create(deps)
+    return AgentRuntime.create(deps), embedder
+
+
+def select_examples(
+    examples: Sequence[Any],
+    *,
+    offset: int = 0,
+    limit: int = 0,
+    shard: int | None = None,
+    shards: int | None = None,
+) -> list[Any]:
+    """先按全局下标分片，再在该分片内做 offset / limit。"""
+    if offset < 0:
+        raise ValueError("offset 不能为负")
+    if limit < 0:
+        raise ValueError("limit 不能为负")
+    if (shard is None) != (shards is None):
+        raise ValueError("--shard 与 --shards 要一起用")
+    picked = list(examples)
+    if shards is not None:
+        if shards < 1 or shard is None or not 0 <= shard < shards:
+            raise ValueError("shard 必须满足 0 <= shard < shards")
+        picked = [item for i, item in enumerate(picked) if i % shards == shard]
+    picked = picked[offset:]
+    if limit > 0:
+        picked = picked[:limit]
+    return picked
 
 
 def make_target(runtime: AgentRuntime, *, keep_sessions: bool):
@@ -113,6 +142,14 @@ def make_target(runtime: AgentRuntime, *, keep_sessions: bool):
                 {"index": c["index"], "title": c.get("title", "")}
                 for c in response.get("citations", [])
             ],
+            "contexts": [
+                str(text)
+                for text in (
+                    response.get("contexts")
+                    or [c.get("text", "") for c in response.get("citations", [])]
+                )
+                if str(text).strip()
+            ],
             "intent": response.get("intent", ""),
             "rewritten_query": response.get("rewritten_query", ""),
             "evidence_score": response.get("evidence_score", 0.0),
@@ -123,50 +160,61 @@ def make_target(runtime: AgentRuntime, *, keep_sessions: bool):
     return target
 
 
-# ---- 评估器 ----
+def _feedback(score: Score) -> dict[str, Any]:
+    result: dict[str, Any] = {"key": score.key}
+    if score.score is not None:
+        result["score"] = score.score
+    if score.comment:
+        result["comment"] = score.comment
+    return result
 
 
-def answered(outputs: dict[str, Any]) -> dict[str, Any]:
-    ok = bool(outputs.get("answer", "").strip()) and not outputs.get("error")
-    return {"key": "answered", "score": int(ok), "comment": outputs.get("error", "")}
+def answered_eval(outputs: dict[str, Any]) -> dict[str, Any]:
+    return _feedback(answered(str(outputs.get("answer", "")), str(outputs.get("error", ""))))
 
 
-def has_citation(outputs: dict[str, Any]) -> dict[str, Any]:
-    return {"key": "has_citation", "score": int(bool(outputs.get("citations")))}
+def has_citation_eval(outputs: dict[str, Any]) -> dict[str, Any]:
+    return _feedback(has_citation(outputs.get("citations")))
 
 
-def validation_passed(outputs: dict[str, Any]) -> dict[str, Any]:
-    validation = outputs.get("validation") or {}
-    ok = bool(validation.get("passed")) and not validation.get("fallback")
-    return {
-        "key": "validation_passed",
-        "score": int(ok),
-        "comment": str(validation.get("issues", "")),
-    }
+def validation_passed_eval(outputs: dict[str, Any]) -> dict[str, Any]:
+    return _feedback(validation_passed(outputs.get("validation")))
 
 
 def make_correctness(judge: ChatClient):
     def correctness(
         inputs: dict[str, Any], outputs: dict[str, Any], reference_outputs: dict[str, Any]
     ) -> dict[str, Any]:
-        answer = outputs.get("answer", "").strip()
-        if not answer:
-            return {"key": "correctness", "score": 0, "comment": "没有回答"}
-        prompt = JUDGE_PROMPT.format(
-            question=inputs[INPUT_KEY],
-            reference=reference_outputs[REFERENCE_KEY],
-            answer=answer,
+        return _feedback(
+            judge_correctness(
+                judge,
+                question=str(inputs.get(INPUT_KEY, "")),
+                reference=str(reference_outputs.get(REFERENCE_KEY, "")),
+                answer=str(outputs.get("answer", "")),
+            )
         )
-        result = judge.complete([ChatMessage("user", prompt)], temperature=0)
-        match = re.search(r"\{.*\}", result.text, re.S)
-        try:
-            parsed = json.loads(match.group(0)) if match else {}
-            score = max(0.0, min(1.0, float(parsed["score"])))
-        except (ValueError, KeyError, TypeError):
-            return {"key": "correctness", "comment": f"裁判输出无法解析：{result.text[:200]}"}
-        return {"key": "correctness", "score": score, "comment": str(parsed.get("reason", ""))}
 
     return correctness
+
+
+def make_ragas_eval(name: str, metric: Any):
+    def evaluate_one(
+        inputs: dict[str, Any], outputs: dict[str, Any], reference_outputs: dict[str, Any]
+    ) -> dict[str, Any]:
+        contexts = [str(item) for item in outputs.get("contexts") or [] if str(item).strip()]
+        return _feedback(
+            score_ragas_metric(
+                name,
+                metric,
+                question=str(inputs.get(INPUT_KEY, "")),
+                answer=str(outputs.get("answer", "")),
+                contexts=contexts,
+                reference=str(reference_outputs.get(REFERENCE_KEY, "")),
+            )
+        )
+
+    evaluate_one.__name__ = name
+    return evaluate_one
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,13 +224,28 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="LangSmith 数据集名")
-    parser.add_argument("--limit", type=int, default=0, help="只跑前 N 条，0 表示全部")
+    parser.add_argument("--offset", type=int, default=0, help="跳过前 N 条，分片时作用在该分片内")
+    parser.add_argument("--limit", type=int, default=0, help="只跑 N 条，0 表示全部")
+    parser.add_argument("--shard", type=int, default=None, help="当前进程的分片编号，从 0 开始")
+    parser.add_argument("--shards", type=int, default=None, help="分片总数，多进程横向扩展时使用")
     parser.add_argument("--prefix", default="rag-qa", help="experiment 名称前缀")
-    parser.add_argument("--concurrency", type=int, default=2, help="并发问题数")
+    parser.add_argument("--experiment", default="", help="写入已有 experiment，供其余分片汇合")
+    parser.add_argument("--concurrency", type=int, default=2, help="单进程内并发问题数")
     parser.add_argument("--judge-model", default="", help="裁判模型（逻辑名），默认同聊天模型")
     parser.add_argument("--no-judge", action="store_true", help="不跑 correctness 评分")
+    parser.add_argument("--no-ragas", action="store_true", help="不跑 RAGAS 指标")
     parser.add_argument("--keep-sessions", action="store_true", help="评测会话与轨迹不删除")
     args = parser.parse_args(argv)
+    try:
+        select_examples(
+            [],
+            offset=args.offset,
+            limit=args.limit,
+            shard=args.shard,
+            shards=args.shards,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     env_file = resolve_env_file()
@@ -190,31 +253,51 @@ def main(argv: list[str] | None = None) -> int:
         load_dotenv(env_file)
     settings = load_settings()
     gateway = ModelGateway(settings)
-    runtime = build_runtime(settings, gateway)
+    runtime, embedder = build_runtime(settings, gateway)
 
-    evaluators: list[Any] = [answered, has_citation, validation_passed]
+    evaluators: list[Any] = [answered_eval, has_citation_eval, validation_passed_eval]
     if not args.no_judge:
         evaluators.append(make_correctness(gateway.chat(args.judge_model or None)))
+    if not args.no_ragas:
+        metrics = build_ragas_metrics(gateway.chat(args.judge_model or None), embedder)
+        evaluators.extend(make_ragas_eval(name, metric) for name, metric in metrics.items())
 
-    client = Client()
-    data: Any = args.dataset
-    if args.limit > 0:
-        data = list(client.list_examples(dataset_name=args.dataset, limit=args.limit))
     try:
+        client = Client()
+        data: Any = args.dataset
+        sliced = args.offset or args.limit or args.shards is not None
+        if sliced:
+            examples = list(client.list_examples(dataset_name=args.dataset))
+            data = select_examples(
+                examples,
+                offset=args.offset,
+                limit=args.limit,
+                shard=args.shard,
+                shards=args.shards,
+            )
+            if not data:
+                parser.error("当前分片没有可评测的样本")
+        experiment = client.read_project(project_name=args.experiment) if args.experiment else None
         results = evaluate(
             make_target(runtime, keep_sessions=args.keep_sessions),
             data=data,
             evaluators=evaluators,
-            experiment_prefix=args.prefix,
+            experiment_prefix=None if experiment is not None else args.prefix,
+            experiment=experiment,
             max_concurrency=args.concurrency,
             client=client,
             metadata={
                 "chat_model": settings.chat_model,
                 "rewrite_model": settings.rewrite_model,
                 "agent_rerank": settings.agent_rerank,
+                "ragas": not args.no_ragas,
+                "shard": args.shard,
+                "shards": args.shards,
             },
         )
         print(f"实验：{results.experiment_name}，到 LangSmith → Datasets & Experiments 查看。")
+        if isinstance(data, list):
+            print(f"本进程评测 {len(data)} 条。")
     finally:
         runtime.close()
     return 0
