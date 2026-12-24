@@ -183,6 +183,107 @@ def test_invalid_citation_does_not_run_claim_checks() -> None:
     assert result["issues"] == ["invalid_citation", "missing_citation"]
 
 
+def test_negation_and_approval_synonyms_pass() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    answers = (
+        "员工出差住宿费每日上限 500 元，未经批准不允许报销。[1]",
+        "没有批准不允许报销。[1]",
+        "未经批准不准报销住宿费。[1]",
+        "员工出差住宿费每日上限 500 元，经领导批准可以报销。[1]",
+        "经部门批准后可以报销。[1]",
+        "批准后可以报销。[1]",
+        "经批准可以报销。[1]",
+        "未经批准不得报销。[1]",
+        "没有批准不能报销。[1]",
+    )
+    for answer in answers:
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert result["passed"], (answer, result)
+    flipped = validate_answer(
+        "员工出差未经批准可以报销住宿费。[1]", citations, _LODGING, require_citation=True
+    )
+    assert not flipped["passed"] and "negation_flip" in flipped["issues"]
+
+
+def test_polarity_is_bound_to_the_same_clause_and_behavior() -> None:
+    lodging_and_traffic = [
+        {"index": 1, "text": _LODGING},
+        {"index": 2, "text": _TRAFFIC},
+    ]
+    combined = validate_answer(
+        "员工出差住宿费每日上限为 500 元，未经批准不得报销；"
+        "市内交通补贴每日上限为 800 元，可以凭票据报销。[1][2]",
+        lodging_and_traffic,
+        f"{_LODGING}\n{_TRAFFIC}",
+        require_citation=True,
+    )
+    late = "迟到超过30分钟按旷工处理，迟到不得申诉。"
+    consult = validate_answer(
+        "迟到超过30分钟按旷工处理，可以向人事部咨询。[1]",
+        [{"index": 1, "text": late}],
+        late,
+        require_citation=True,
+    )
+    assert combined["passed"], combined
+    assert consult["passed"], consult
+
+
+def test_multi_citation_facts_bind_to_matching_clause_object() -> None:
+    citations = [
+        {"index": 1, "text": _LODGING},
+        {"index": 2, "text": _TRAFFIC},
+    ]
+    leaked = validate_answer(
+        "员工出差住宿费每日上限为 800 元，未经批准不得报销。[1][2]",
+        citations,
+        f"{_LODGING}\n{_TRAFFIC}",
+        require_citation=True,
+    )
+    legal = validate_answer(
+        "员工出差住宿费每日上限为 500 元，未经批准不得报销；市内交通补贴每日上限为 800 元。[1][2]",
+        citations,
+        f"{_LODGING}\n{_TRAFFIC}",
+        require_citation=True,
+    )
+    assert not leaked["passed"], leaked
+    assert legal["passed"], legal
+
+
+def test_comparison_direction_is_local_to_each_fact() -> None:
+    overtime = "加班工资不得低于当地最低工资的 150%。"
+    lodging_first = [
+        {"index": 1, "text": _LODGING},
+        {"index": 2, "text": overtime},
+    ]
+    overtime_first = [
+        {"index": 1, "text": overtime},
+        {"index": 2, "text": _LODGING},
+    ]
+    forward = "加班工资不得低于当地最低工资的 150%，住宿费每日上限为 500 元。[1][2]"
+    reverse = "住宿费每日上限为 500 元，加班工资不得低于当地最低工资的 150%。[1][2]"
+    for citations in (lodging_first, overtime_first):
+        for answer in (forward, reverse):
+            result = validate_answer(
+                answer, citations, f"{_LODGING}\n{overtime}", require_citation=True
+            )
+            assert result["passed"], (citations, answer, result)
+
+
+def test_unconditional_reimburse_synonyms_are_missing_condition() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    for answer in ("员工出差住宿费可报销。[1]", "员工出差住宿费无需批准即可报销。[1]"):
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (answer, result)
+        assert "missing_condition" in result["issues"]
+    for answer in (
+        "经批准可以报销。[1]",
+        "未经批准不得报销。[1]",
+        "没有批准不能报销。[1]",
+    ):
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert result["passed"], (answer, result)
+
+
 def test_require_citation_false_skips_fact_rules() -> None:
     citations = [{"index": 1, "text": _LODGING}]
     fallback = (

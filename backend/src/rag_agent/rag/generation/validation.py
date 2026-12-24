@@ -26,6 +26,10 @@ _RATIO_RE = re.compile(rf"({_NUMBER})%|百分之({_NUMBER})")
 _DAY_TYPE_RE = re.compile(rf"({_NUMBER})个?(工作日|自然日)")
 _DURATION_RE = re.compile(rf"({_NUMBER})(个月|分钟|小时|日|天|月|周)")
 _BARE_NUMBER_RE = re.compile(_NUMBER)
+_GRANTED_APPROVAL_RE = re.compile(
+    r"经.{0,8}(?:批准|审批)|(?:批准|审批)后|已(?:批准|审批)|得到(?:批准|审批)"
+)
+_REIMBURSE_GRANT_RE = re.compile(r"(?:可以|允许|能够|许可|可|即可)报销")
 
 _UPPER_MARKERS = (
     "不得高于",
@@ -45,12 +49,22 @@ _LOWER_MARKERS = (
     "最低",
     "低于",
 )
-_NEG_MARKERS = ("不可以", "不能", "不得", "禁止", "不可", "不许")
-_POS_MARKERS = ("可以", "允许", "能够")
+_NEG_MARKERS = ("不允许", "不可以", "不许可", "不能", "不得", "禁止", "不准", "不可", "不许")
+_POS_MARKERS = ("可以", "允许", "能够", "许可")
 _APPROVAL_MARKERS = ("批准", "审批")
 _UNAPPROVED_MARKERS = ("未经批准", "没有批准", "未批准", "未经审批", "没有审批", "未审批")
-_GRANTED_APPROVAL_MARKERS = ("经批准", "经审批", "已批准", "已审批", "得到批准")
+_WAIVE_APPROVAL_MARKERS = (
+    "无需批准",
+    "无须批准",
+    "不需要批准",
+    "不需批准",
+    "无需审批",
+    "无须审批",
+    "不需要审批",
+    "不需审批",
+)
 _REIMBURSE = "报销"
+_BEHAVIOR_WORDS = ("报销", "申诉", "咨询", "申请", "请假", "旷工")
 
 # 对象词长词优先；同组视为同一适用对象。
 _OBJECT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -71,6 +85,8 @@ class _Fact:
     unit: str
     direction: str
     raw: str
+    start: int
+    end: int
 
 
 def validate_answer(
@@ -119,10 +135,10 @@ def _check_claims(
 
     for claim, cite_ids in _iter_claims(answer, valid):
         support_ids = cite_ids or valid
-        support = "".join(by_index.get(n, "") for n in support_ids)
+        cited_texts = [by_index.get(n, "") for n in support_ids]
         if not _has_key_content(claim) and not cite_ids:
             continue
-        claim_issues, claim_missing = _check_one_claim(claim, support)
+        claim_issues, claim_missing = _check_one_claim(claim, cited_texts)
         issues.extend(claim_issues)
         missing_values.update(claim_missing)
 
@@ -138,13 +154,25 @@ def _iter_claims(answer: str, valid: list[int]) -> list[tuple[str, list[int]]]:
         if not sentence.strip():
             continue
         sentence_cites = [n for n in _citation_ids(sentence) if n in valid_set]
-        for part in re.split(r"[；;]", sentence):
-            if not part.strip():
+        for segment in re.split(r"[；;]", sentence):
+            if not segment.strip():
                 continue
-            part_cites = [n for n in _citation_ids(part) if n in valid_set]
-            inherited = part_cites or sentence_cites
-            claims.append((part, inherited))
+            segment_cites = [n for n in _citation_ids(segment) if n in valid_set]
+            segment_objects = _objects_in(_prepare(segment))
+            for part in re.split(r"[，]", segment):
+                if not part.strip():
+                    continue
+                part_cites = [n for n in _citation_ids(part) if n in valid_set]
+                inherited = part_cites or segment_cites or sentence_cites
+                claims.append((_with_segment_objects(part, segment_objects), inherited))
     return claims
+
+
+def _with_segment_objects(part: str, segment_objects: set[str]) -> str:
+    if _objects_in(_prepare(part)) or not segment_objects:
+        return part
+    # 子声明省略对象时，继承同一分句里的适用对象，避免跨条款套用否定或条件。
+    return f"{'、'.join(sorted(segment_objects))}{part}"
 
 
 def _citation_ids(text: str) -> list[int]:
@@ -162,30 +190,47 @@ def _has_key_content(claim: str) -> bool:
     return bool(_objects_in(prepared))
 
 
-def _check_one_claim(claim: str, support: str) -> tuple[list[str], set[str]]:
+def _check_one_claim(claim: str, cited_texts: list[str]) -> tuple[list[str], set[str]]:
     issues: list[str] = []
     missing: set[str] = set()
     claim_text = _prepare(claim)
-    support_text = _prepare(support)
     if not claim_text:
         return issues, missing
 
+    prepared_sources = [_prepare(text) for text in cited_texts]
+    matched_support = _support_for_objects(prepared_sources, _objects_in(claim_text))
     claim_facts = _extract_facts(claim_text)
-    support_facts = _extract_facts(support_text)
     for fact in claim_facts:
-        status = _align_fact(fact, support_facts)
+        fact_objects = _objects_near(claim_text, fact.start, fact.end) or _objects_in(claim_text)
+        fact_support = _support_for_objects(prepared_sources, fact_objects)
+        status = _align_fact(fact, _extract_facts(fact_support))
         if status == "missing":
             missing.add(_format_number(fact.value))
         elif status == "mismatch":
             issues.append("unsupported_fact")
 
-    if _is_negation_flip(claim_text, support_text):
+    if _is_negation_flip(claim_text, matched_support):
         issues.append("negation_flip")
-    if _is_missing_condition(claim_text, support_text):
+    if _is_missing_condition(claim_text, matched_support):
         issues.append("missing_condition")
-    if _is_scope_mismatch(claim_text, support_text):
+    if _is_scope_mismatch(claim_text, "".join(prepared_sources)):
         issues.append("scope_mismatch")
     return issues, missing
+
+
+def _support_for_objects(sources: list[str], objects: set[str]) -> str:
+    if not objects:
+        return "".join(sources)
+    matched = [text for text in sources if _objects_in(text) & objects]
+    if matched:
+        return "".join(matched)
+    return "".join(sources)
+
+
+def _objects_near(text: str, start: int, end: int) -> set[str]:
+    left = max(0, start - 16)
+    right = min(len(text), end + 8)
+    return _objects_in(text[left:right])
 
 
 def _align_fact(fact: _Fact, support_facts: list[_Fact]) -> str:
@@ -213,7 +258,6 @@ def _units_compatible(claim: _Fact, source: _Fact) -> bool:
 def _extract_facts(text: str) -> list[_Fact]:
     facts: list[_Fact] = []
     consumed = [False] * len(text)
-    direction = _direction(text)
 
     def take(match: re.Match[str], kind: str, value: float, unit: str) -> None:
         start, end = match.span()
@@ -226,8 +270,10 @@ def _extract_facts(text: str) -> list[_Fact]:
                 kind=kind,
                 value=value,
                 unit=unit,
-                direction=direction,
+                direction=_direction_near(text, start, end),
                 raw=_format_number(value),
+                start=start,
+                end=end,
             )
         )
 
@@ -248,25 +294,42 @@ def _extract_facts(text: str) -> list[_Fact]:
     return facts
 
 
+def _direction_near(text: str, start: int, end: int) -> str:
+    best_label = ""
+    best_dist = 10**9
+    occupied = [False] * len(text)
+    ordered = [(marker, "upper") for marker in _UPPER_MARKERS] + [
+        (marker, "lower") for marker in _LOWER_MARKERS
+    ]
+    ordered.sort(key=lambda item: len(item[0]), reverse=True)
+    for marker, label in ordered:
+        pos = 0
+        while True:
+            idx = text.find(marker, pos)
+            if idx < 0:
+                break
+            marker_end = idx + len(marker)
+            if marker in {"最高", "最低"} and text[marker_end:].startswith("工资"):
+                pos = idx + 1
+                continue
+            if not any(occupied[idx:marker_end]):
+                for i in range(idx, marker_end):
+                    occupied[i] = True
+                if marker_end <= start:
+                    dist = start - marker_end
+                elif idx >= end:
+                    dist = idx - end
+                else:
+                    dist = 0
+                if dist < best_dist:
+                    best_dist = dist
+                    best_label = label
+            pos = idx + 1
+    return best_label
+
+
 def _direction(text: str) -> str:
-    upper_at = _first_marker(text, _UPPER_MARKERS)
-    lower_at = _first_marker(text, _LOWER_MARKERS)
-    if upper_at is None and lower_at is None:
-        return ""
-    if lower_at is None or (upper_at is not None and upper_at < lower_at):
-        return "upper"
-    return "lower"
-
-
-def _first_marker(text: str, markers: tuple[str, ...]) -> int | None:
-    found: list[int] = []
-    masked = text
-    for marker in markers:
-        idx = masked.find(marker)
-        if idx >= 0:
-            found.append(idx)
-            masked = masked.replace(marker, " " * len(marker), 1)
-    return min(found) if found else None
+    return _direction_near(text, 0, len(text)) if text else ""
 
 
 def _polarity(text: str) -> str:
@@ -281,22 +344,66 @@ def _polarity(text: str) -> str:
     for marker in _POS_MARKERS:
         if marker in masked:
             return "pos"
+    if _REIMBURSE_GRANT_RE.search(masked):
+        return "pos"
     return ""
 
 
 def _is_negation_flip(claim: str, support: str) -> bool:
     if _polarity(support) != "neg" or _polarity(claim) != "pos":
         return False
-    # 「未经批准不得报销」允许在保留「经批准」条件时改写成许可。
     if _requires_approval(support) and _has_granted_approval(claim):
         return False
-    return True
+    claim_actions = _marker_actions(claim, _POS_MARKERS) | _reimburse_grant_actions(claim)
+    support_actions = _marker_actions(support, _NEG_MARKERS)
+    if claim_actions and support_actions:
+        return bool(claim_actions & support_actions)
+    claim_objects = _objects_in(claim)
+    support_objects = _objects_in(support)
+    return bool(claim_objects and support_objects and not claim_objects.isdisjoint(support_objects))
+
+
+def _reimburse_grant_actions(text: str) -> set[str]:
+    return {"报销"} if _REIMBURSE_GRANT_RE.search(text) else set()
+
+
+def _marker_actions(text: str, markers: tuple[str, ...]) -> set[str]:
+    actions: set[str] = set()
+    masked = text
+    for marker in markers:
+        start = 0
+        while True:
+            idx = masked.find(marker, start)
+            if idx < 0:
+                break
+            window = text[max(0, idx - 4) : idx + len(marker) + 10]
+            hit = next((word for word in _BEHAVIOR_WORDS if word in window), "")
+            if hit:
+                actions.add(hit)
+            else:
+                raw_tail = text[idx + len(marker) : idx + len(marker) + 6]
+                tail = re.sub(r"^[向对给与和及]", "", raw_tail)
+                if len(tail) >= 2:
+                    actions.add(tail[:2])
+            masked = masked[:idx] + (" " * len(marker)) + masked[idx + len(marker) :]
+            start = idx + len(marker)
+    return actions
 
 
 def _has_granted_approval(text: str) -> bool:
     if any(marker in text for marker in _UNAPPROVED_MARKERS):
         return False
-    return any(marker in text for marker in _GRANTED_APPROVAL_MARKERS)
+    if any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
+        return False
+    return bool(_GRANTED_APPROVAL_RE.search(text))
+
+
+def _retains_approval(text: str) -> bool:
+    if any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
+        return False
+    if any(marker in text for marker in _UNAPPROVED_MARKERS):
+        return True
+    return _has_granted_approval(text)
 
 
 def _is_missing_condition(claim: str, support: str) -> bool:
@@ -304,7 +411,7 @@ def _is_missing_condition(claim: str, support: str) -> bool:
         return False
     if not _grants_reimburse(claim):
         return False
-    return not any(marker in claim for marker in _APPROVAL_MARKERS)
+    return not _retains_approval(claim)
 
 
 def _requires_approval(text: str) -> bool:
@@ -313,7 +420,14 @@ def _requires_approval(text: str) -> bool:
 
 
 def _grants_reimburse(text: str) -> bool:
-    return _polarity(text) == "pos" and _REIMBURSE in text
+    if _REIMBURSE not in text:
+        return False
+    if any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
+        return True
+    masked = text
+    for marker in _NEG_MARKERS:
+        masked = masked.replace(marker, " " * len(marker))
+    return bool(_REIMBURSE_GRANT_RE.search(masked) or _polarity(text) == "pos")
 
 
 def _is_scope_mismatch(claim: str, support: str) -> bool:
