@@ -326,6 +326,13 @@ uv run python -m worker.evaluation --shard 1 --shards 4 --experiment <实验名>
 
 每个评测进程会各自加载一份 BGE-M3。
 
+可信问答固定评测集只做结构校验，不需要数据库、客户资料或聊天模型：
+
+```bash
+cd backend
+uv run python -m rag_agent.evaluation.trusted_qa
+```
+
 常用参数：
 
 | 参数 | 说明 |
