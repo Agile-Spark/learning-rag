@@ -21,20 +21,19 @@ import { api, formatTime, formatTokens, usageText } from "../lib/api";
 import { useLoader } from "../lib/usePolling";
 
 export default function SessionsPage() {
-  const { data, error } = useLoader(() => api.chatSessions(), [], 5000);
+  const { data } = useLoader(() => api.chatSessions(true), [], 5000);
   const sessions = data?.sessions ?? [];
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4">
       <Card className="shrink-0">
         <CardHeader>
-          <CardTitle>历史会话</CardTitle>
+          <CardTitle>我的会话</CardTitle>
           <CardDescription>
-            每次问答结束后写入用量。升级前的会话没有记录，合计显示为未记录。
+            只显示当前账号的会话。每次问答结束后写入用量；轨迹未落库时显示未记录。
           </CardDescription>
         </CardHeader>
       </Card>
-      {error && <p className="text-sm text-destructive">{error}</p>}
       <Card className="min-h-0 flex-1">
         <CardContent className="min-h-0 flex-1 overflow-hidden [&_[data-slot=table-container]]:h-full [&_[data-slot=table-container]]:overflow-auto">
           <Table className="min-w-[880px]">

@@ -132,7 +132,6 @@ export default function ChunksDrawer({
           </SheetDescription>
         </SheetHeader>
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4">
-          {error && <p className="text-sm text-destructive">{error}</p>}
           {!data && !error && (
             <p className="text-sm text-muted-foreground">加载中…</p>
           )}

@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from tests.support.fake_agent import (
     FakeChat,
@@ -18,10 +17,13 @@ from tests.support.fake_agent import (
     unavailable,
 )
 
+from rag_agent.agent.authorized import AuthorizedChat, personal_thread_id
 from rag_agent.agent.planning.prompts import PLAN_SYSTEM
 from rag_agent.agent.planning.types import CHITCHAT_FALLBACK
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.rag.generation.prompts import NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY
+
+TEST_USER = "11111111-1111-1111-1111-111111111111"
 
 STANDARD_PATH = [
     "initialize",
@@ -45,8 +47,22 @@ def _runtime(tmp_path: Path, **kwargs: Any) -> AgentRuntime:
     return AgentRuntime(make_deps(tmp_path, **kwargs), InMemorySaver())
 
 
+def _chat(session_id: str = "s-default") -> AuthorizedChat:
+    return AuthorizedChat(
+        user_id=TEST_USER,
+        session_id=session_id,
+        thread_id=personal_thread_id(session_id),
+        request_id="r" + session_id.replace("-", "")[:31].ljust(31, "0"),
+        kind="personal",
+    )
+
+
 def _run(runtime: AgentRuntime, question: str, **kwargs: Any) -> list[dict[str, Any]]:
-    return list(runtime.stream_chat(question, **kwargs))
+    session_id = kwargs.pop("session_id", None) or "s-default"
+    category = kwargs.pop("category", "")
+    if kwargs:
+        raise AssertionError(f"未知参数：{kwargs}")
+    return list(runtime.stream_chat(question, _chat(session_id), category=category))
 
 
 def _nodes(events: list[dict[str, Any]]) -> list[str]:
@@ -465,12 +481,13 @@ def test_history_is_kept_per_session_and_used_for_rewriting(tmp_path: Path) -> N
     plan = _node(events, "plan_request")
     assert plan["summary"]["query"] == "加班的规定"
 
-    history = runtime.history("s-a")
+    history = runtime.history(personal_thread_id("s-a"))
     assert [m["role"] for m in history] == ["user", "assistant", "user", "assistant"]
     assert history[1]["citations"][0]["title"] == "制度1" and history[1]["trace_id"]
-    assert runtime.history("s-b") == []
+    assert runtime.history(personal_thread_id("s-b")) == []
     _run(runtime, "迟到怎么处理？", session_id="s-b")
-    assert len(runtime.history("s-b")) == 2
+    assert len(runtime.history(personal_thread_id("s-b"))) == 2
+    assert runtime.history_via_graph(personal_thread_id("s-a")) == history
 
 
 def test_per_request_state_is_reset_between_turns(tmp_path: Path) -> None:
@@ -493,7 +510,18 @@ def test_empty_question_is_rejected(tmp_path: Path) -> None:
     assert events[-1]["event"] == "error" and events[-1]["data"]["code"] == "internal"
 
 
-@pytest.mark.parametrize("session_id", [None, ""])
-def test_session_id_is_generated_when_missing(tmp_path: Path, session_id: str | None) -> None:
-    events = _run(_runtime(tmp_path), "你好", session_id=session_id)
-    assert len(_done(events)["session_id"]) == 32
+def test_runtime_requires_authorized_context(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path)
+    events = list(
+        runtime.stream_chat(
+            "你好",
+            AuthorizedChat(
+                user_id="",
+                session_id="",
+                thread_id="",
+                request_id="",
+                kind="personal",
+            ),
+        )
+    )
+    assert events[-1]["event"] == "error"

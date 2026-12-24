@@ -1,6 +1,16 @@
-// 管理后台对后端的唯一出口：带 admin token，统一错误。
-const TOKEN_KEY = "rag_admin_token";
+// 管理后台对后端的唯一出口：Cookie 会话、内存 CSRF、统一错误与取消。
+const LEGACY_TOKEN_KEY = "rag_admin_token";
 export const AUTH_EVENT = "rag-auth-required";
+export const FORBIDDEN_EVENT = "rag-auth-forbidden";
+
+export type Role = "employee" | "admin";
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  role: Role;
+  csrf_token: string;
+}
 
 export type DocStatus = "pending" | "queued" | "processing" | "ok" | "failed";
 
@@ -65,7 +75,6 @@ export const SEARCH_MODE_LABEL: Record<SearchMode, string> = {
   hybrid: "混合（向量 + BM25）",
 };
 
-// score 含义随 mode 变化：vector=余弦相似度；bm25=BM25 分数；hybrid=RRF 分数
 export const SCORE_LABEL: Record<SearchMode, string> = {
   vector: "相似度",
   bm25: "BM25",
@@ -91,13 +100,10 @@ export interface SearchHit {
 
 export interface Citation {
   index: number;
-  chunk_id: string;
-  doc_id: string;
   title: string;
   category: string;
   article_no: string;
   page: number | null;
-  score: number;
   text: string;
 }
 
@@ -121,34 +127,16 @@ export interface TraceStep {
   node: string;
   status: "ok" | "degraded";
   duration_ms: number;
-  // 节点收到的输入；旧版后端保存的轨迹没有这个字段
   input?: Record<string, unknown>;
-  // 节点的输出摘要
   summary: Record<string, unknown>;
   reason?: string;
-  // 这一步调用了聊天模型时才有
   usage?: TokenUsage;
 }
 
 export interface ChatResponse {
   answer: string;
   citations: Citation[];
-  intent: string;
-  mode?: string;
-  task?: string;
-  evidence_kind?: string;
   partial?: boolean;
-  rewritten_query: string;
-  evidence_score: number;
-  evidence_sufficient: boolean;
-  validation: {
-    passed: boolean;
-    issues: string[];
-    warnings: string[];
-    fallback: boolean;
-  };
-  retry_count: number;
-  degraded: string[];
 }
 
 export interface ChatHistoryMessage {
@@ -206,10 +194,15 @@ export interface TraceRecord {
   created_at: string;
 }
 
-// POST /chat 的 SSE 事件，与 backend rag_agent.agent.runtime 保持一致
+export interface UserAccount {
+  id: string;
+  username: string;
+  role: Role;
+  enabled: boolean;
+}
+
 export type ChatEvent =
   | { event: "meta"; data: { request_id: string; session_id: string } }
-  | { event: "node"; data: TraceStep }
   | { event: "token"; data: { text: string } }
   | { event: "reset"; data: Record<string, never> }
   | {
@@ -221,7 +214,7 @@ export type ChatEvent =
         latency_ms: number;
       };
     }
-  | { event: "error"; data: { code: string; message: string } };
+  | { event: "error"; data: { code: string; message: string; request_id?: string } };
 
 export class ApiError extends Error {
   status: number;
@@ -231,33 +224,80 @@ export class ApiError extends Error {
   }
 }
 
-export const getToken = () => localStorage.getItem(TOKEN_KEY) ?? "";
-export const setToken = (token: string) =>
-  localStorage.setItem(TOKEN_KEY, token);
-export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
+let csrfToken = "";
+let generation = 0;
+const inflight = new Set<AbortController>();
 
-async function send(path: string, init: RequestInit = {}): Promise<Response> {
+export const getGeneration = () => generation;
+export const abortInflight = () => {
+  generation += 1;
+  for (const controller of inflight) controller.abort();
+  inflight.clear();
+  return generation;
+};
+export const bumpGeneration = () => {
+  abortInflight();
+  csrfToken = "";
+  return generation;
+};
+export const clearCsrfToken = () => {
+  csrfToken = "";
+};
+export const setCsrfToken = (token: string) => {
+  csrfToken = token;
+};
+export const getCsrfToken = () => csrfToken;
+export const clearLegacyToken = () => localStorage.removeItem(LEGACY_TOKEN_KEY);
+
+function track(signal?: AbortSignal): AbortController {
+  const controller = new AbortController();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+  inflight.add(controller);
+  return controller;
+}
+
+async function send(
+  path: string,
+  init: RequestInit & { poll?: boolean; skipAuthEvent?: boolean } = {},
+): Promise<Response> {
+  const started = generation;
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${getToken()}`);
+  if (csrfToken) headers.set("X-CSRF-Token", csrfToken);
+  if (init.poll) headers.set("X-Nexa-Poll", "1");
   if (init.body && !(init.body instanceof FormData))
     headers.set("Content-Type", "application/json");
+  const controller = track(init.signal ?? undefined);
   let resp: Response;
   try {
-    resp = await fetch(`/api${path}`, { ...init, headers });
-  } catch {
+    resp = await fetch(`/api${path}`, {
+      ...init,
+      headers,
+      credentials: "include",
+      signal: controller.signal,
+    });
+  } catch (error) {
+    inflight.delete(controller);
+    if (started !== generation) throw new ApiError(0, "请求已取消。");
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new ApiError(0, "无法连接后端，请确认已启动 backend 服务。");
   }
-  if (resp.status === 401) {
-    clearToken();
+  inflight.delete(controller);
+  if (started !== generation) throw new ApiError(0, "请求已取消。");
+  if (resp.status === 401 && !init.skipAuthEvent) {
     window.dispatchEvent(new Event(AUTH_EVENT));
-    throw new ApiError(401, "token 无效，请重新输入。");
+    throw new ApiError(401, "登录已失效，请重新登录。");
+  }
+  if (resp.status === 403) {
+    window.dispatchEvent(new Event(FORBIDDEN_EVENT));
   }
   if (!resp.ok) {
     let detail = `请求失败（${resp.status}）`;
     try {
       const body = (await resp.json()) as { detail?: unknown };
-      if (typeof body.detail === "string") detail = body.detail;
-      else if (body.detail) detail = JSON.stringify(body.detail);
+      detail = formatApiDetail(body.detail, detail);
     } catch {
       /* 响应体不是 JSON */
     }
@@ -266,12 +306,65 @@ async function send(path: string, init: RequestInit = {}): Promise<Response> {
   return resp;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+const FIELD_LABEL: Record<string, string> = {
+  username: "登录名",
+  password: "密码",
+  new_password: "新密码",
+  role: "角色",
+  question: "问题",
+  session_id: "会话",
+  category: "类别",
+  query: "检索词",
+  title: "标题",
+};
+
+function fieldName(loc: unknown): string {
+  if (!Array.isArray(loc) || loc.length === 0) return "输入";
+  const key = String(loc[loc.length - 1]);
+  return FIELD_LABEL[key] ?? key;
+}
+
+function formatValidationItem(item: unknown): string {
+  if (!item || typeof item !== "object") return "输入不合法。";
+  const entry = item as {
+    type?: string;
+    loc?: unknown;
+    msg?: string;
+    ctx?: { min_length?: number; max_length?: number };
+  };
+  const field = fieldName(entry.loc);
+  if (entry.type === "string_too_short") {
+    const min = entry.ctx?.min_length;
+    if (min === 1) return `${field}不能为空。`;
+    if (typeof min === "number") return `${field}至少 ${min} 个字符。`;
+    return `${field}过短。`;
+  }
+  if (entry.type === "string_too_long") {
+    const max = entry.ctx?.max_length;
+    return typeof max === "number" ? `${field}不能超过 ${max} 个字符。` : `${field}过长。`;
+  }
+  if (entry.type === "missing") return `请填写${field}。`;
+  if (typeof entry.msg === "string" && entry.msg) return `${field}：${entry.msg}`;
+  return `${field}不合法。`;
+}
+
+export function formatApiDetail(detail: unknown, fallback: string): string {
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail.map(formatValidationItem).filter(Boolean);
+    return parts.length ? parts.join(" ") : fallback;
+  }
+  return fallback;
+}
+
+async function request<T>(
+  path: string,
+  init: RequestInit & { poll?: boolean; skipAuthEvent?: boolean } = {},
+): Promise<T> {
   const resp = await send(path, init);
   return resp.status === 204 ? (undefined as T) : ((await resp.json()) as T);
 }
 
-// 一个 SSE 帧：若干 "field: value" 行，以空行结束
 function parseFrame(frame: string): ChatEvent | null {
   let event = "message";
   const data: string[] = [];
@@ -287,15 +380,18 @@ function parseFrame(frame: string): ChatEvent | null {
   }
 }
 
-// fetch 而不是 EventSource：后者不能带 Authorization 头，也不能 POST
 async function chatStream(
   body: { question: string; session_id?: string; category?: string },
   onEvent: (event: ChatEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
+  const started = generation;
+  const payload: Record<string, string> = { question: body.question };
+  if (body.session_id) payload.session_id = body.session_id;
+  if (body.category) payload.category = body.category;
   const resp = await send("/chat", {
     method: "POST",
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
     signal,
   });
   if (!resp.body) throw new ApiError(0, "浏览器不支持流式响应。");
@@ -304,6 +400,10 @@ async function chatStream(
   let buffer = "";
   for (;;) {
     const { done, value } = await reader.read();
+    if (started !== generation) {
+      await reader.cancel();
+      throw new ApiError(0, "请求已取消。");
+    }
     buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, "\n");
     let end = buffer.indexOf("\n\n");
     while (end >= 0) {
@@ -316,10 +416,59 @@ async function chatStream(
   }
 }
 
+export async function login(username: string, password: string): Promise<AuthUser> {
+  const resp = await fetch("/api/auth/login", {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Nexa-Request": "1",
+    },
+    body: JSON.stringify({ username, password }),
+  });
+  if (resp.status === 503) throw new ApiError(503, "认证服务暂不可用，请稍后重试。");
+  if (!resp.ok) {
+    let detail = "用户名或密码不正确。";
+    try {
+      const body = (await resp.json()) as { detail?: unknown };
+      detail = formatApiDetail(body.detail, detail);
+    } catch {
+      /* ignore */
+    }
+    throw new ApiError(resp.status, detail);
+  }
+  return (await resp.json()) as AuthUser;
+}
+
+export async function fetchMe(): Promise<AuthUser> {
+  const started = generation;
+  const resp = await fetch("/api/auth/me", { credentials: "include" });
+  if (started !== generation) throw new ApiError(0, "请求已取消。");
+  if (resp.status === 503) throw new ApiError(503, "认证服务暂不可用，请稍后重试。");
+  if (resp.status === 401) throw new ApiError(401, "未登录。");
+  if (!resp.ok) throw new ApiError(resp.status, "无法确认登录状态。");
+  const user = (await resp.json()) as AuthUser;
+  if (started !== generation) throw new ApiError(0, "请求已取消。");
+  return user;
+}
+
+export async function logout(): Promise<void> {
+  const token = csrfToken;
+  const resp = await fetch("/api/auth/logout", {
+    method: "POST",
+    credentials: "include",
+    headers: token ? { "X-CSRF-Token": token } : undefined,
+  });
+  if (!resp.ok && resp.status !== 401) {
+    throw new ApiError(resp.status, "退出失败，请重试。");
+  }
+  csrfToken = "";
+}
+
 export const api = {
   chatStream,
-  chatSessions: () =>
-    request<{ sessions: ChatSessionItem[] }>("/chat/sessions"),
+  chatSessions: (poll = false) =>
+    request<{ sessions: ChatSessionItem[] }>("/chat/sessions", { poll }),
   deleteChatSession: (sessionId: string) =>
     request<void>(`/chat/sessions/${sessionId}`, { method: "DELETE" }),
   chatHistory: (sessionId: string) =>
@@ -330,16 +479,19 @@ export const api = {
     request<TraceRecord>(`/chat/traces/${traceId}`),
   chatSessionUsage: (sessionId: string) =>
     request<SessionUsage>(`/chat/sessions/${sessionId}/usage`),
-  usageStats: (days = 30) =>
-    request<UsageStats>(`/chat/usage/stats?days=${days}`),
-  settings: () => request<KbSettings>("/settings"),
-  documents: (params: { status?: string; page: number; pageSize: number }) => {
+  usageStats: (days = 30, poll = false) =>
+    request<UsageStats>(`/chat/usage/stats?days=${days}`, { poll }),
+  settings: (poll = false) => request<KbSettings>("/settings", { poll }),
+  documents: (
+    params: { status?: string; page: number; pageSize: number },
+    poll = false,
+  ) => {
     const q = new URLSearchParams({
       page: String(params.page),
       page_size: String(params.pageSize),
     });
     if (params.status) q.set("status", params.status);
-    return request<DocumentList>(`/documents?${q}`);
+    return request<DocumentList>(`/documents?${q}`, { poll });
   },
   upload: (file: File, category: string) => {
     const form = new FormData();
@@ -365,6 +517,22 @@ export const api = {
     request<{ mode: SearchMode; results: SearchHit[] }>("/search", {
       method: "POST",
       body: JSON.stringify({ query, top_k: topK, mode }),
+    }),
+  users: (page = 1) =>
+    request<{ items: UserAccount[]; total: number; page: number; page_size: number }>(
+      `/users?page=${page}&page_size=50`,
+    ),
+  createUser: (body: { username: string; role: Role; password: string }) =>
+    request<UserAccount>("/users", { method: "POST", body: JSON.stringify(body) }),
+  patchUser: (id: string, body: { enabled?: boolean; role?: Role }) =>
+    request<UserAccount>(`/users/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  resetPassword: (id: string, newPassword: string) =>
+    request<void>(`/users/${id}/reset-password`, {
+      method: "POST",
+      body: JSON.stringify({ new_password: newPassword }),
     }),
 };
 

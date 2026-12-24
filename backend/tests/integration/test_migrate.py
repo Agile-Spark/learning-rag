@@ -18,6 +18,9 @@ def test_migrate_idempotent(database_url: str, temp_schema: str) -> None:
         assert migrate(conn, temp_schema) == []
         assert migrate(conn, temp_schema) == []
         assert table_exists(conn, temp_schema, "documents")
+        assert table_exists(conn, temp_schema, "users")
+        assert table_exists(conn, temp_schema, "auth_sessions")
+        assert table_exists(conn, temp_schema, "chat_sessions")
         assert not table_exists(conn, temp_schema, "chunks")  # 向量表由 LlamaIndex 管理
         with conn.cursor() as cur:
             cur.execute(f'SELECT version FROM "{temp_schema}".schema_migrations ORDER BY version')

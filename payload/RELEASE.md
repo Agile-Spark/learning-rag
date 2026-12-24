@@ -13,7 +13,7 @@
 
 **不在镜像里的东西**（每台服务器各自准备，不随版本发布）：
 
-- `payload/docker/.env`：密码、`RAG_ADMIN_TOKEN`、模型密钥
+- `payload/docker/.env`：数据库密码、模型密钥、可信 Origin
 - `backend/model_config.yaml`：模型接入配置
 - `models/BAAI/bge-m3`：BGE-M3 权重（约 2 GB）
 - `data/`：上传的 PDF
@@ -118,7 +118,7 @@ docker compose -f payload/docker/docker-compose.yml logs -f backend
 curl -fsS http://localhost:8080/api/health          # {"status":"ok"}
 ```
 
-浏览器打开 `http://<服务器>:8080`，输入 `RAG_ADMIN_TOKEN`，依次检查：
+先在 backend 容器执行 `python -m rag_agent.identity` 初始化首位管理员，再打开 `http://<服务器>:8080` 登录，依次检查：
 
 1. 概览页能加载（说明数据库连通、迁移成功）
 2. 文档管理：上传一份小 PDF → 点击「处理」→ 状态变为 `ok`（说明 worker 能拉起、权重挂载正确）

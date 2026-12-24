@@ -30,6 +30,7 @@ from typing import Any
 from dotenv import load_dotenv
 from langsmith import Client, evaluate
 
+from rag_agent.agent.authorized import evaluation_context
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, Settings, load_settings
@@ -122,20 +123,18 @@ def make_target(runtime: AgentRuntime, *, keep_sessions: bool):
         question = str(inputs[INPUT_KEY]).strip()
         response: dict[str, Any] = {}
         error = ""
-        session_id = ""
-        for event in runtime.stream_chat(question):
+        chat = evaluation_context()
+        for event in runtime.stream_chat(question, chat):
             data = event["data"]
-            if event["event"] == "meta":
-                session_id = data["session_id"]
-            elif event["event"] == "done":
+            if event["event"] == "done":
                 response = data["response"]
             elif event["event"] == "error":
                 error = f"{data['code']}: {data['message']}"
-        if session_id and not keep_sessions:
+        if not keep_sessions:
             try:
-                runtime.delete_session(session_id)
+                runtime.delete_evaluation_session(chat)
             except Exception:
-                logger.warning("删除评测会话失败 %s", session_id, exc_info=True)
+                logger.warning("删除评测会话失败 %s", chat.session_id, exc_info=True)
         return {
             "answer": response.get("answer", ""),
             "citations": [

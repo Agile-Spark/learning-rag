@@ -10,7 +10,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge, type badgeVariants } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -50,6 +49,7 @@ import {
   type DocStatus,
   type DocumentItem,
 } from "../lib/api";
+import { notifyError, notifySuccess } from "../lib/notify";
 import { useLoader } from "../lib/usePolling";
 import ChunksDrawer from "./ChunksDrawer";
 
@@ -65,8 +65,6 @@ const STATUS_VARIANT: Record<
   failed: "destructive",
 };
 
-type Notice = { kind: "ok" | "error"; text: string } | null;
-
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export default function DocumentsPage() {
@@ -74,7 +72,6 @@ export default function DocumentsPage() {
   const [status, setStatus] = useState("");
   const [category, setCategory] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [notice, setNotice] = useState<Notice>(null);
   const [uploading, setUploading] = useState(false);
   const [editing, setEditing] = useState<{
     id: string;
@@ -90,9 +87,12 @@ export default function DocumentsPage() {
   const [batchTotal, setBatchTotal] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
 
-  const { data, error, refresh } = useLoader(
+  const { data, refresh } = useLoader(
     () =>
-      api.documents({ status: status || undefined, page, pageSize: PAGE_SIZE }),
+      api.documents(
+        { status: status || undefined, page, pageSize: PAGE_SIZE },
+        true,
+      ),
     [page, status],
     3000,
   );
@@ -124,9 +124,9 @@ export default function DocumentsPage() {
 
   const run = async (action: () => Promise<string>) => {
     try {
-      setNotice({ kind: "ok", text: await action() });
+      notifySuccess(await action());
     } catch (e) {
-      setNotice({ kind: "error", text: errText(e) });
+      notifyError(e);
     }
     refresh();
   };
@@ -146,10 +146,9 @@ export default function DocumentsPage() {
     }
     setUploading(false);
     if (fileInput.current) fileInput.current.value = "";
-    setNotice({
-      kind: failures.length ? "error" : "ok",
-      text: `上传成功 ${ok} 份${failures.length ? `，失败 ${failures.length} 份：${failures.join("；")}` : "。"}`,
-    });
+    const summary = `上传成功 ${ok} 份${failures.length ? `，失败 ${failures.length} 份：${failures.join("；")}` : "。"}`;
+    if (failures.length) notifyError(summary);
+    else notifySuccess(summary);
     refresh();
   };
 
@@ -287,12 +286,6 @@ export default function DocumentsPage() {
               </SelectContent>
             </Select>
           </div>
-          {notice && (
-            <Alert variant={notice.kind === "error" ? "destructive" : "default"}>
-              <AlertDescription>{notice.text}</AlertDescription>
-            </Alert>
-          )}
-          {error && <p className="text-sm text-destructive">{error}</p>}
         </CardContent>
       </Card>
 

@@ -114,7 +114,8 @@ cp .env.example .env
 | `RAG_MODEL_CACHE` | `models/` 的**绝对路径**，下面要有 `BAAI/bge-m3` |
 | `RAG_KB_NAME` | 知识库名称，后台展示用 |
 | `RAG_SPLITTER_PROFILE` | `auto`（推荐）/ `articles` / `sections` / `generic` |
-| `RAG_ADMIN_TOKEN` | 管理后台共享 token，换成足够长的随机串；前端首次打开时输入它 |
+| `RAG_TRUSTED_ORIGINS` | 可选，浏览器 Origin 白名单。本机开发缺省含 `http://localhost:5173` |
+| `RAG_APP_ENV` / `RAG_AUTH_COOKIE_SECURE` | 可选。开发默认非安全 Cookie；生产必须 HTTPS 并启用安全 Cookie |
 
 要使用问答（`/chat`）还需要：
 
@@ -194,7 +195,7 @@ npm ci
 npm run dev                  # http://localhost:5173
 ```
 
-Vite 把 `/api/*` 代理到 `http://localhost:8000` 并去掉前缀。首次打开页面输入 `RAG_ADMIN_TOKEN`，token 只存在浏览器 localStorage。
+Vite 把 `/api/*` 代理到 `http://localhost:8000` 并去掉前缀。首次使用先在 `backend/` 执行 `uv run python -m rag_agent.identity` 初始化首位管理员，再用登录名和密码进入。会话靠 HttpOnly Cookie，前端内存保存 CSRF。
 
 ### 4.3 端到端体验
 
@@ -206,7 +207,7 @@ sequenceDiagram
     participant WK as 入库 worker
     participant PG as PostgreSQL
 
-    Dev->>FE: 输入 RAG_ADMIN_TOKEN
+    Dev->>FE: 使用管理员账号登录
     Dev->>FE: 「文档管理」上传 PDF
     FE->>API: POST /documents
     API->>PG: documents.status = pending
@@ -217,21 +218,23 @@ sequenceDiagram
     Dev->>FE: 「检索调试」验证 vector / bm25 / hybrid
     Dev->>FE: 「智能问答」提问
     FE->>API: POST /chat（SSE）
-    API-->>FE: 节点进度 + 流式答案 + 引用
+    API-->>FE: 精简 SSE（meta / token / done）+ 引用
 ```
 
 1. 「文档管理」上传 PDF（只收 PDF，按内容 SHA256 去重，重复返回 409）。
 2. 勾选文档点「处理」。同一时刻全局只有一个 worker，已有任务时再触发返回 409，不排队；首次加载 BGE-M3 较慢。
 3. 状态变为 `ok` 后，可在「块预览」检查切分结果，在「检索调试」对比 `vector / bm25 / hybrid`。
-4. 在「智能问答」提问，可看到各节点执行过程、流式答案和引用来源；同一会话支持多轮。
+4. 在「智能问答」提问，可看到流式答案和引用来源；管理员可另查本人执行轨迹。同一会话支持多轮。
 
-也可以直接用接口调试（除 `/health` 外都要 token）：
+接口调试需先登录拿到 Cookie 与 CSRF，不能再用共享 Bearer。登录示例：
 
 ```bash
-curl --noproxy '*' -N http://127.0.0.1:8000/chat \
-  -H "Authorization: Bearer $RAG_ADMIN_TOKEN" \
+curl --noproxy '*' -c /tmp/nexa.ck -b /tmp/nexa.ck \
+  -H 'Origin: http://localhost:5173' \
+  -H 'X-Nexa-Request: 1' \
   -H 'Content-Type: application/json' \
-  -d '{"question": "公司的考勤制度是怎么规定的？"}'
+  -d '{"username":"admin","password":"..."}' \
+  http://127.0.0.1:8000/auth/login
 ```
 
 ## 5. 日常开发
@@ -354,7 +357,7 @@ uv run python -m worker.evaluation --shard 1 --shards 4 --experiment <实验名>
 | 触发处理返回 409 | 已有 worker 在运行，等其结束再触发 |
 | 删除文档返回 409 | 文档处于 `queued / processing`，等处理完成 |
 | `curl localhost` 返回 502 | 系统代理干扰，加 `--noproxy '*'` |
-| 前端请求 401 | token 与 `RAG_ADMIN_TOKEN` 不一致；清除浏览器 localStorage 后重新输入 |
+| 前端请求 401 | 未登录、登录过期、账号被停用或密码已重置；重新登录 |
 | 前端请求连不上后端 | 确认后端在 8000 端口；Vite 的 `/api` 代理目标是 `localhost:8000` |
 | 重排失败 | 不会中断问答，会自动降级为不重排，轨迹里标 `degraded`；检查 rerank 模型配置 |
 | LiteLLM 真实供应商报错 | LiteLLM 部分只离线测过（chat 用 `mock_response`），配好真实模型后需要自己跑通一次 |

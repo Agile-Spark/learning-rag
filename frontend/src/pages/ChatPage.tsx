@@ -59,10 +59,9 @@ import {
 
 import Markdown from "../components/Markdown";
 import StepTimeline from "../components/StepTimeline";
-import { NODE_LABEL } from "../lib/nodes";
 import {
   api,
-  sumStepUsage,
+  ApiError,
   usageText,
   type ChatEvent,
   type ChatResponse,
@@ -71,13 +70,9 @@ import {
   type TraceStep,
   type UsageTotals,
 } from "../lib/api";
+import { useAuth } from "../lib/auth";
 import { useChatContext } from "../lib/chatContext";
-
-const INTENT_LABEL: Record<string, string> = {
-  knowledge_qa: "知识问答",
-  chitchat: "闲聊",
-  out_of_scope: "超出范围",
-};
+import { notifyError } from "../lib/notify";
 
 // 限定检索的文档类别；空字符串表示不限。可选值与上传时填写的「类别」一致
 const ALL_CATEGORIES = "all";
@@ -118,7 +113,7 @@ function CitationList({ citations }: { citations: Citation[] }) {
       <div className="text-xs text-muted-foreground">引用来源</div>
       {citations.map((c) => (
         <Collapsible
-          key={c.chunk_id}
+          key={c.index}
           className="rounded-lg border p-2.5 text-xs"
         >
           <CollapsibleTrigger className="w-full cursor-pointer text-left">
@@ -126,9 +121,6 @@ function CitationList({ citations }: { citations: Citation[] }) {
             {c.title}
             {c.article_no ? ` · ${c.article_no}` : ""}
             {c.page != null ? ` · 第 ${c.page} 页` : ""}
-            <Badge className="ml-2 bg-sky-50 text-sky-700 dark:bg-sky-950 dark:text-sky-300">
-               得分 {c.score.toFixed(3)}
-            </Badge>
           </CollapsibleTrigger>
           <CollapsibleContent>
             <p className="mt-2 rounded-md bg-muted p-2 leading-relaxed whitespace-pre-wrap">
@@ -141,18 +133,15 @@ function CitationList({ citations }: { citations: Citation[] }) {
   );
 }
 
-// 历史消息没有现成的步骤，点开时才去取这条回答的执行轨迹
 function TraceLoader({ traceId }: { traceId: string }) {
   const [steps, setSteps] = useState<TraceStep[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const load = async () => {
     setLoading(true);
-    setError(null);
     try {
       setSteps((await api.chatTrace(traceId)).steps);
     } catch (e) {
-      setError(errorText(e));
+      notifyError(e);
     } finally {
       setLoading(false);
     }
@@ -169,7 +158,6 @@ function TraceLoader({ traceId }: { traceId: string }) {
       >
         {loading ? "加载中…" : "加载详情"}
       </Button>
-      {error && <span className="text-destructive">{error}</span>}
     </div>
   );
 }
@@ -178,23 +166,20 @@ function turnUsage(
   message: ChatMessage,
   sessionUsage: SessionUsage | null,
 ): UsageTotals | null {
-  return (
-    sumStepUsage(message.steps) ??
-    sessionUsage?.turns.find((t) => t.trace_id === message.traceId) ??
-    null
-  );
+  return sessionUsage?.turns.find((t) => t.trace_id === message.traceId) ?? null;
 }
 
 function AssistantMessage({
   message,
   usage,
+  showTrace,
 }: {
   message: ChatMessage;
   usage: UsageTotals | null;
+  showTrace: boolean;
 }) {
   const { response } = message;
   const waiting = message.status === "streaming" && !message.content;
-  const last = message.steps[message.steps.length - 1];
   return (
     <Message>
       <MessageContent className="min-w-0 py-1">
@@ -204,9 +189,7 @@ function AssistantMessage({
               <TraceIcon>
                 <LoaderCircle className="animate-spin" />
               </TraceIcon>
-              <TraceTitle>
-                {last ? `${NODE_LABEL[last.node] ?? last.node}完成…` : "思考中…"}
-              </TraceTitle>
+              <TraceTitle>思考中…</TraceTitle>
             </TraceLine>
           </Trace>
         ) : (
@@ -216,44 +199,18 @@ function AssistantMessage({
           <p className="mt-2 text-sm text-destructive">{message.error}</p>
         )}
         <CitationList citations={message.citations} />
-        {response && (
+        {(response || usage || message.latencyMs != null) && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            <Badge>{INTENT_LABEL[response.intent] ?? response.intent}</Badge>
-            {response.mode && <Badge variant="outline">{response.mode}</Badge>}
-            {response.task && <Badge variant="outline">{response.task}</Badge>}
-            {response.partial && <Badge variant="warning">部分作答</Badge>}
-            {response.evidence_score > 0 && (
-              <Badge
-                variant={response.evidence_sufficient ? "success" : "warning"}
-              >
-                证据 {response.evidence_score.toFixed(3)}
-              </Badge>
-            )}
-            {response.validation.fallback && (
-              <Badge variant="warning">已降级为原文摘录</Badge>
-            )}
-            {response.retry_count > 0 && (
-              <Badge variant="secondary">重试 {response.retry_count} 次</Badge>
-            )}
+            {response?.partial && <Badge variant="warning">部分作答</Badge>}
             {message.latencyMs != null && (
               <Badge variant="secondary">
                 {(message.latencyMs / 1000).toFixed(1)}s
               </Badge>
             )}
-            {usage && (
-              <Badge variant="outline">{usageText(usage)}</Badge>
-            )}
-            {response.rewritten_query && (
-              <span className="text-xs text-muted-foreground">
-                改写为：{response.rewritten_query}
-              </span>
-            )}
+            {usage && <Badge variant="outline">{usageText(usage)}</Badge>}
           </div>
         )}
-        {!response && usage && (
-          <p className="mt-2 text-xs text-muted-foreground">{usageText(usage)}</p>
-        )}
-        {(message.steps.length > 0 || message.traceId) && (
+        {showTrace && message.traceId && (
           <Trace className="mt-3">
             <TraceCollapsible>
               <TraceCollapsibleTrigger>
@@ -263,9 +220,6 @@ function AssistantMessage({
                   </TraceIcon>
                   <TraceTitle>
                     执行过程
-                    {message.steps.length
-                      ? `（${message.steps.length} 步）`
-                      : ""}
                     {message.traceId ? ` · ${message.traceId.slice(0, 8)}` : ""}
                   </TraceTitle>
                 </TraceLine>
@@ -288,23 +242,33 @@ function AssistantMessage({
 export default function ChatPage() {
   const { sessionId } = useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
   const { touchSession, refreshSessions } = useChatContext();
+  const isAdmin = user?.role === "admin";
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [category, setCategory] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [sessionUsage, setSessionUsage] = useState<SessionUsage | null>(null);
-  // 当前对话的会话 id；空表示还没发过消息的新对话
   const sessionRef = useRef("");
-  // 在本页通过发送消息新建的会话：消息已在内存里，URL 随之变化时不用再从服务端加载
   const localSessionRef = useRef("");
   const questionRef = useRef("");
   const abortRef = useRef<AbortController | null>(null);
 
-  // URL 里的会话变化（点侧边栏、新对话、浏览器前进后退）时切换对话内容
+  const leaveMissingSession = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    sessionRef.current = "";
+    localSessionRef.current = "";
+    setMessages([]);
+    setSessionUsage(null);
+    setBusy(false);
+    notifyError("会话不存在或已删除。");
+    navigate("/chat");
+  }, [navigate]);
+
   useEffect(() => {
     if (sessionId && sessionId === localSessionRef.current) {
       sessionRef.current = sessionId;
@@ -315,7 +279,6 @@ export default function ChatPage() {
     sessionRef.current = sessionId ?? "";
     localSessionRef.current = "";
     setBusy(false);
-    setError(null);
     setMessages([]);
     setSessionUsage(null);
     if (!sessionId) {
@@ -341,13 +304,23 @@ export default function ChatPage() {
         setSessionUsage(usage);
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(errorText(e));
+        if (controller.signal.aborted) return;
+        if (e instanceof ApiError && e.message === "请求已取消。") return;
+        if (e instanceof ApiError && e.status === 404) {
+          leaveMissingSession();
+          return;
+        }
+        if (e instanceof ApiError && e.status === 409) {
+          notifyError("该会话正在生成回答，请稍后再试。");
+          return;
+        }
+        notifyError(e);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingHistory(false);
       });
     return () => controller.abort();
-  }, [sessionId]);
+  }, [sessionId, leaveMissingSession]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -370,9 +343,6 @@ export default function ChatPage() {
           }
           touchSession(ev.data.session_id, questionRef.current);
           break;
-        case "node":
-          patchLast((m) => ({ steps: [...m.steps, ev.data] }));
-          break;
         case "token":
           patchLast((m) => ({ content: m.content + ev.data.text }));
           break;
@@ -382,7 +352,6 @@ export default function ChatPage() {
         case "done":
           patchLast(() => ({
             status: "done",
-            // 以服务端最终答案为准（校验失败重试、降级后可能与流式草稿不同）
             content: ev.data.response.answer,
             citations: ev.data.response.citations,
             traceId: ev.data.trace_id,
@@ -403,7 +372,6 @@ export default function ChatPage() {
     if (!question || busy) return;
     questionRef.current = question;
     setInput("");
-    setError(null);
     setBusy(true);
     setMessages((prev) => [
       ...prev,
@@ -438,12 +406,25 @@ export default function ChatPage() {
         handleEvent,
         controller.signal,
       );
-      // 连接正常结束却没有 done / error（例如被中间层截断）
       patchLast((m) =>
         m.status === "streaming" ? { status: "error", error: "连接意外中断。" } : {},
       );
     } catch (e) {
       if (controller.signal.aborted) return;
+      if (e instanceof ApiError && e.message === "请求已取消。") return;
+      if (e instanceof ApiError && e.status === 404) {
+        leaveMissingSession();
+        return;
+      }
+      if (e instanceof ApiError && e.status === 409) {
+        notifyError("该会话正在生成回答，请稍后再试。");
+        patchLast(() => ({
+          status: "error",
+          error: "该会话正在生成回答，请稍后再试。",
+        }));
+        return;
+      }
+      notifyError(e);
       patchLast(() => ({ status: "error", error: errorText(e) }));
     } finally {
       if (abortRef.current === controller) {
@@ -562,35 +543,7 @@ export default function ChatPage() {
     </div>
   );
 
-  const errorLine = error && (
-    <p className="mb-2 text-sm text-destructive">{error}</p>
-  );
-
-  const assistantTurns = messages.filter((m) => m.role === "assistant");
-  const liveTotals = assistantTurns.reduce<UsageTotals>(
-    (acc, m) => {
-      const usage = turnUsage(m, sessionUsage);
-      if (!usage) return acc;
-      return {
-        prompt_tokens: acc.prompt_tokens + usage.prompt_tokens,
-        completion_tokens: acc.completion_tokens + usage.completion_tokens,
-        total_tokens: acc.total_tokens + usage.total_tokens,
-        usage_recorded: acc.usage_recorded || usage.usage_recorded,
-        estimated: acc.estimated || usage.estimated,
-      };
-    },
-    {
-      prompt_tokens: 0,
-      completion_tokens: 0,
-      total_tokens: 0,
-      usage_recorded: false,
-      estimated: false,
-    },
-  );
-  const shownUsage =
-    liveTotals.usage_recorded || liveTotals.total_tokens > 0
-      ? liveTotals
-      : sessionUsage;
+  const shownUsage = sessionUsage;
   const usageLine = shownUsage && messages.length > 0 && (
     <p className="text-xs text-muted-foreground">
       本会话用量：{usageText(shownUsage)}
@@ -613,7 +566,6 @@ export default function ChatPage() {
             </EmptyHeader>
           </Empty>
           <div className="flex flex-col gap-3">
-            {errorLine}
             {suggestions}
             {composer}
           </div>
@@ -657,6 +609,7 @@ export default function ChatPage() {
                       <AssistantMessage
                         message={m}
                         usage={turnUsage(m, sessionUsage)}
+                        showTrace={isAdmin}
                       />
                     )}
                   </MessageScrollerItem>
@@ -670,7 +623,6 @@ export default function ChatPage() {
       <div className="shrink-0 px-4 pb-4">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
           {usageLine}
-          {errorLine}
           {composer}
         </div>
       </div>

@@ -1,11 +1,12 @@
 # nexa-agent 的 Docker 部署：db（PostgreSQL + pgvector）、backend（FastAPI + 入库 worker）、web（nginx + 前端）。
 #
 # 用法（在仓库根或本目录均可）：
-#   cp payload/docker/.env.example payload/docker/.env        # 按注释修改，至少改密码与 RAG_ADMIN_TOKEN
+#   cp payload/docker/.env.example payload/docker/.env        # 按注释修改数据库密码
 #   cp backend/model_config.example.yaml backend/model_config.yaml   # 配好 chat 模型
 #   # 把 BGE-M3 权重放到 models/BAAI/bge-m3（容器运行时不联网下载）
 #   docker compose -f payload/docker/docker-compose.yml up -d --build
-#   打开 http://localhost:8080，首次输入 RAG_ADMIN_TOKEN
+#   docker compose -f payload/docker/docker-compose.yml exec backend python -m rag_agent.identity
+#   打开 http://localhost:8080，用首位管理员登录名和密码登录
 #
 # payload/docker/.env 同时用于：compose 变量替换，以及作为 backend 容器的环境变量文件。
 name: nexa-agent

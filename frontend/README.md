@@ -23,12 +23,12 @@ npm run build      # 产物在 dist/
 - `public/logo.png`：系统标识，侧边栏、登录页和浏览器图标都用它
 - `src/layouts/AdminLayout.tsx`：侧边栏 + 内容区布局
 - `src/routes.tsx`：菜单与路由共用的配置，新增页面在此加一项
-- `src/lib/api.ts`：对后端的唯一出口（带 admin token）；`src/lib/auth.tsx`：token 输入门
-- `src/pages/`：概览（用量看板与只读设置）、历史会话（会话列表与 Token 用量）、文档管理（上传、多选、批量处理、块预览、编辑、删除）、检索调试、智能问答（`/chat`，fetch 解析 SSE：流式答案、引用来源、节点执行过程与本会话用量；刷新后从后端恢复历史）
+- `src/lib/api.ts`：对后端的唯一出口（Cookie 会话、内存 CSRF、登录代次）；`src/lib/auth.tsx`：登录页与身份状态
+- `src/pages/`：概览、我的会话、文档管理、检索调试、账号管理、智能问答（精简 SSE：流式答案、按 `index` 的引用、本会话用量；管理员可按需加载本人轨迹）
 
 ## 联调
 
-后端在 `backend/` 下启动：`uv run uvicorn api.admin.app:app --port 8000`（需要 `backend/.env`，见其 README）。首次打开页面输入后端的 `RAG_ADMIN_TOKEN`，token 只存在浏览器 localStorage。
+后端在 `backend/` 下启动：`uv run uvicorn api.admin.app:app --port 8000`（需要 `backend/.env`，见其 README）。先在 `backend/` 执行 `uv run python -m rag_agent.identity` 初始化首位管理员，再用登录名和密码进入。员工只能访问问答，管理员还可进入后台。
 
 智能问答需要后端配置 chat 模型（`backend/.env` 的 `RAG_MODEL_CONFIG`），否则 `/chat` 返回 503。
 

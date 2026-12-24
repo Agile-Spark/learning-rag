@@ -285,7 +285,7 @@ npm ci
 npm run dev      # http://localhost:5173 ，/api 代理到 localhost:8000
 ```
 
-首次打开页面输入 `backend/.env` 里的 `RAG_ADMIN_TOKEN`。
+首次使用先在 `backend/` 执行 `uv run python -m rag_agent.identity` 创建首位管理员，再打开页面登录。
 
 ## 更多文档
 

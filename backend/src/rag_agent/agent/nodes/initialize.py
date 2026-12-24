@@ -11,8 +11,6 @@ from langchain_core.messages import HumanMessage
 from rag_agent.agent.state import AgentState
 from rag_agent.agent.tracing import traced
 
-DEFAULT_USER_ID = "admin"
-
 
 def _summary(update: dict[str, Any]) -> dict[str, Any]:
     return {"request_id": update["request_id"], "session_id": update["session_id"]}
@@ -28,10 +26,15 @@ def initialize(state: AgentState) -> dict[str, Any]:
     question = (state.get("question") or "").strip()
     if not question:
         raise ValueError("question 不能为空")
+    user_id = (state.get("user_id") or "").strip()
+    session_id = (state.get("session_id") or "").strip()
+    request_id = (state.get("request_id") or "").strip()
+    if not user_id or not session_id or not request_id:
+        raise ValueError("缺少可信执行上下文")
     return {
-        "request_id": state.get("request_id") or uuid.uuid4().hex,
-        "user_id": state.get("user_id") or DEFAULT_USER_ID,
-        "session_id": state.get("session_id") or uuid.uuid4().hex,
+        "request_id": request_id,
+        "user_id": user_id,
+        "session_id": session_id,
         "question": question,
         "category": (state.get("category") or "").strip(),
         "started_at": time.time(),

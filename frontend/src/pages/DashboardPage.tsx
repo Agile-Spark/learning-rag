@@ -52,15 +52,11 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 export default function DashboardPage() {
-  const { data, error } = useLoader(() => api.settings(), [], 5000);
-  const usage = useLoader(() => api.usageStats(14), [], 5000);
+  const { data } = useLoader(() => api.settings(true), [], 5000);
+  const usage = useLoader(() => api.usageStats(14, true), [], 5000);
 
   return (
     <div className="flex w-full flex-col gap-4">
-      {error && <p className="text-sm text-destructive">{error}</p>}
-      {usage.error && (
-        <p className="text-sm text-destructive">{usage.error}</p>
-      )}
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>

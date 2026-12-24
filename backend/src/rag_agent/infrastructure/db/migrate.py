@@ -136,11 +136,114 @@ def _v3_agent_traces(cur: Cursor, schema: str) -> None:
     )
 
 
+def _v4_identity_and_chat_sessions(cur: Cursor, schema: str) -> None:
+    """个人账号、登录会话与问答会话归属。不改写旧轨迹、检查点或文档。"""
+    ident = sql.Identifier(schema)
+    cur.execute(
+        sql.SQL(
+            """
+            CREATE TABLE {}.users (
+                id UUID PRIMARY KEY,
+                username TEXT NOT NULL,
+                username_key TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('employee', 'admin')),
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT {username_key_unique} UNIQUE (username_key),
+                CONSTRAINT {username_key_nonempty} CHECK (username_key <> '')
+            )
+            """
+        ).format(
+            ident,
+            username_key_unique=sql.Identifier(f"{schema}_users_username_key"),
+            username_key_nonempty=sql.Identifier(f"{schema}_users_username_key_nonempty"),
+        )
+    )
+    cur.execute(
+        sql.SQL(
+            """
+            CREATE TABLE {}.auth_sessions (
+                token_digest TEXT PRIMARY KEY,
+                user_id UUID NOT NULL REFERENCES {}.users(id),
+                csrf_token TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                expires_at TIMESTAMPTZ NOT NULL,
+                revoked_at TIMESTAMPTZ
+            )
+            """
+        ).format(ident, ident)
+    )
+    cur.execute(
+        sql.SQL("CREATE INDEX {} ON {}.auth_sessions (user_id, revoked_at)").format(
+            sql.Identifier(f"{schema}_auth_sessions_user_idx"), ident
+        )
+    )
+    cur.execute(
+        sql.SQL("CREATE INDEX {} ON {}.auth_sessions (expires_at)").format(
+            sql.Identifier(f"{schema}_auth_sessions_expires_idx"), ident
+        )
+    )
+    cur.execute(
+        sql.SQL(
+            """
+            CREATE TABLE {}.chat_sessions (
+                session_id TEXT PRIMARY KEY,
+                owner_id UUID NOT NULL REFERENCES {}.users(id),
+                title TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL CHECK (
+                    state IN ('running', 'ready', 'deleting', 'deleted')
+                ),
+                active_request_id TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT {running_lock} CHECK (
+                    (state = 'running' AND active_request_id IS NOT NULL)
+                    OR (state <> 'running' AND active_request_id IS NULL)
+                )
+            )
+            """
+        ).format(
+            ident,
+            ident,
+            running_lock=sql.Identifier(f"{schema}_chat_sessions_running_lock"),
+        )
+    )
+    cur.execute(
+        sql.SQL(
+            "CREATE INDEX {} ON {}.chat_sessions (owner_id, updated_at DESC, session_id DESC)"
+        ).format(sql.Identifier(f"{schema}_chat_sessions_owner_idx"), ident)
+    )
+    cur.execute(
+        sql.SQL(
+            """
+            CREATE TABLE {}.account_audit (
+                id BIGSERIAL PRIMARY KEY,
+                actor_id UUID,
+                target_id UUID,
+                action TEXT NOT NULL,
+                result TEXT NOT NULL,
+                request_id TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        ).format(ident)
+    )
+    cur.execute(
+        sql.SQL("CREATE INDEX {} ON {}.agent_traces (session_id, user_id)").format(
+            sql.Identifier(f"{schema}_agent_traces_owner_idx"), ident
+        )
+    )
+
+
 # (版本号, 说明, 执行函数)。只追加，不修改已发布的版本。
 MIGRATIONS: list[tuple[int, str, Callable[[Cursor, str], None]]] = [
     (1, "documents 与 chunks", _v1_documents_and_chunks),
     (2, "向量表交给 LlamaIndex，documents 增加 chunk_count", _v2_llamaindex_vector_table),
     (3, "agent_traces：Agent 执行轨迹", _v3_agent_traces),
+    (4, "users、auth_sessions、chat_sessions 与账号审计", _v4_identity_and_chat_sessions),
 ]
 
 

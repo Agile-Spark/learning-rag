@@ -24,7 +24,7 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "schema": "ingest_test_agent",
         "kb_name": "测试知识库",
         "splitter_profile": "auto",
-        "admin_token": "t",
+        "trusted_origins": ("http://testserver",),
     }
     values.update(overrides)
     return Settings(**values)

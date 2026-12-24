@@ -38,6 +38,14 @@ class ConfigError(Exception):
     """配置缺失或不合法。"""
 
 
+DEFAULT_TRUSTED_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+)
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -46,7 +54,6 @@ class Settings:
     schema: str
     kb_name: str
     splitter_profile: str
-    admin_token: str
     kb_description: str = ""
     company_id: str = ""
     max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB
@@ -61,6 +68,10 @@ class Settings:
     rerank_model: str = DEFAULT_RERANK_MODEL
     agent_rerank: bool = False
     agent_evidence_threshold: float = DEFAULT_AGENT_EVIDENCE_THRESHOLD
+    app_env: str = "development"
+    trusted_origins: tuple[str, ...] = DEFAULT_TRUSTED_ORIGINS
+    cookie_secure: bool = False
+    cookie_name: str = "nexa_session"
 
     @property
     def upload_dir(self) -> Path:
@@ -92,6 +103,9 @@ class _EnvValues(BaseSettings):
     rag_splitter_profile: str | None = None
     rag_company_id: str | None = None
     rag_admin_token: str | None = None
+    rag_app_env: str | None = None
+    rag_trusted_origins: str | None = None
+    rag_auth_cookie_secure: str | None = None
     rag_max_upload_mb: str | None = None
     rag_bm25_tokenizer: str | None = None
     rag_embedding_provider: str | None = None
@@ -212,11 +226,31 @@ def load_settings() -> Settings:
         raise ConfigError(
             f"RAG_SPLITTER_PROFILE 只能是 {'、'.join(SPLITTER_PROFILES)}，收到 {profile}。"
         )
-    admin_token = _require_value("RAG_ADMIN_TOKEN", values.rag_admin_token)
+    if (values.rag_admin_token or "").strip():
+        logger.warning("RAG_ADMIN_TOKEN 已停用，共享令牌不能调用业务接口，该变量被忽略。")
     if (values.rag_embed_backend or "").strip():
         logger.warning("RAG_EMBED_BACKEND 已移除，运行时只使用 %s，该变量被忽略。", REAL_MODEL_NAME)
     if (values.rag_schema or "").strip():
         logger.warning("RAG_SCHEMA 已移除，运行时 schema 固定由模型名与维度推导，该变量被忽略。")
+    app_env = (values.rag_app_env or "").strip().lower() or "development"
+    if app_env not in ("development", "production"):
+        raise ConfigError("RAG_APP_ENV 只能是 development 或 production。")
+    origins_raw = (values.rag_trusted_origins or "").strip()
+    trusted_origins = (
+        tuple(item.strip() for item in origins_raw.split(",") if item.strip())
+        if origins_raw
+        else DEFAULT_TRUSTED_ORIGINS
+    )
+    if not trusted_origins:
+        raise ConfigError("RAG_TRUSTED_ORIGINS 不能为空。")
+    cookie_secure = _bool(
+        "RAG_AUTH_COOKIE_SECURE",
+        values.rag_auth_cookie_secure or "",
+        app_env == "production",
+    )
+    if app_env == "production" and not cookie_secure:
+        raise ConfigError("生产环境必须启用安全 Cookie（RAG_AUTH_COOKIE_SECURE=true）。")
+    cookie_name = "__Host-nexa_session" if cookie_secure else "nexa_session"
     from rag_agent.infrastructure.schema_bind import assert_schema_binding, default_schema
 
     schema = default_schema(REAL_MODEL_NAME, EMBEDDING_DIM)
@@ -244,7 +278,6 @@ def load_settings() -> Settings:
         kb_description=(values.rag_kb_description or "").strip(),
         splitter_profile=profile,
         company_id=(values.rag_company_id or "").strip(),
-        admin_token=admin_token,
         max_upload_mb=_positive_int(
             "RAG_MAX_UPLOAD_MB", values.rag_max_upload_mb or "", DEFAULT_MAX_UPLOAD_MB
         ),
@@ -265,4 +298,8 @@ def load_settings() -> Settings:
             values.rag_agent_evidence_threshold or "",
             DEFAULT_AGENT_EVIDENCE_THRESHOLD,
         ),
+        app_env=app_env,
+        trusted_origins=trusted_origins,
+        cookie_secure=cookie_secure,
+        cookie_name=cookie_name,
     )

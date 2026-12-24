@@ -63,7 +63,6 @@ def _settings(tmp_path: Path, **overrides: Any) -> Settings:
         "schema": "ingest_test_x",
         "kb_name": "t",
         "splitter_profile": "auto",
-        "admin_token": "t",
     }
     values.update(overrides)
     return Settings(**values)

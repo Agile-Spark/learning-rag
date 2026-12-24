@@ -28,7 +28,7 @@ frontend/Dockerfile · frontend/nginx.conf · frontend/.dockerignore
 在仓库根执行：
 
 ```bash
-# 1. 配置：至少修改 POSTGRES_PASSWORD、RAG_ADMIN_TOKEN、RAG_KB_NAME，并填入所用模型的密钥
+# 1. 配置：至少修改 POSTGRES_PASSWORD、RAG_KB_NAME，并填入所用模型的密钥
 cp payload/docker/.env.example payload/docker/.env
 
 # 2. 模型接入配置（chat / rerank）：沿用 model_config.yaml 的写法，密钥用 os.environ/NAME 引用，值写在 payload/docker/.env
@@ -43,7 +43,7 @@ docker compose -f payload/docker/docker-compose.yml up -d --build
 docker compose -f payload/docker/docker-compose.yml logs -f backend
 ```
 
-打开 <http://localhost:8080>，首次输入 `RAG_ADMIN_TOKEN`。后端启动时会自动迁移表结构。
+后端启动后执行 `docker compose -f payload/docker/docker-compose.yml exec backend python -m rag_agent.identity` 初始化首位管理员，再打开 <http://localhost:8080> 登录。后端启动时会自动迁移表结构。当前 Compose 对外是 HTTP；正式试点需在受信入口终止 TLS，并限制直接访问后端。
 
 常用命令：
 

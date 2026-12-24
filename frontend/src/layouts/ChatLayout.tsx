@@ -38,7 +38,9 @@ import {
 
 import BrandLogo from "../components/BrandLogo";
 import ThemeToggle from "../components/ThemeToggle";
-import { api, type ChatSessionItem } from "../lib/api";
+import { api, ApiError, type ChatSessionItem } from "../lib/api";
+import { notifyError } from "../lib/notify";
+import { useAuth } from "../lib/auth";
 import type { ChatOutletContext } from "../lib/chatContext";
 
 const GROUPS = ["今天", "昨天", "过去 7 天", "过去 30 天", "更早"] as const;
@@ -80,21 +82,23 @@ function FloatingControls() {
 export default function ChatLayout() {
   const [sessions, setSessions] = useState<ChatSessionItem[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ChatSessionItem | null>(
     null,
   );
   const activeId = useMatch("/chat/:sessionId")?.params.sessionId;
   const navigate = useNavigate();
+  const { user, signOut } = useAuth();
 
   const refreshSessions = useCallback(() => {
     api
       .chatSessions()
       .then((res) => {
         setSessions(res.sessions);
-        setError(null);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+      .catch((e) => {
+        if (e instanceof ApiError && e.message === "请求已取消。") return;
+        notifyError(e);
+      })
       .finally(() => setLoaded(true));
   }, []);
 
@@ -129,7 +133,17 @@ export default function ChatLayout() {
       try {
         await api.deleteChatSession(s.session_id);
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (e instanceof ApiError && e.message === "请求已取消。") return;
+        if (e instanceof ApiError && e.status === 404) {
+          setSessions((prev) => prev.filter((x) => x.session_id !== s.session_id));
+          if (s.session_id === activeId) navigate("/chat");
+          return;
+        }
+        if (e instanceof ApiError && e.status === 409) {
+          notifyError("该会话正在生成回答，请稍后再试。");
+          return;
+        }
+        notifyError(e);
         return;
       }
       setSessions((prev) => prev.filter((x) => x.session_id !== s.session_id));
@@ -172,10 +186,7 @@ export default function ChatLayout() {
           </SidebarMenu>
         </SidebarHeader>
         <SidebarContent aria-label="会话历史">
-          {error && (
-            <p className="px-4 py-2 text-xs text-destructive">{error}</p>
-          )}
-          {loaded && !error && sessions.length === 0 && (
+          {loaded && sessions.length === 0 && (
             <p className="px-4 py-2 text-xs text-muted-foreground">
               还没有历史对话
             </p>
@@ -211,17 +222,29 @@ export default function ChatLayout() {
           ))}
         </SidebarContent>
         <SidebarFooter>
-          <div className="flex items-center gap-1">
-            <SidebarMenu className="flex-1">
-              <SidebarMenuItem>
-                <SidebarMenuButton asChild>
-                  <Link to="/overview">
-                    <span>管理后台</span>
-                  </Link>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            </SidebarMenu>
-            <ThemeToggle />
+          <div className="flex flex-col gap-2">
+            <p className="px-2 text-xs text-muted-foreground">
+              {user?.username} · {user?.role === "admin" ? "系统管理员" : "员工"}
+            </p>
+            <div className="flex items-center gap-1">
+              <SidebarMenu className="flex-1">
+                {user?.role === "admin" && (
+                  <SidebarMenuItem>
+                    <SidebarMenuButton asChild>
+                      <Link to="/overview">
+                        <span>管理后台</span>
+                      </Link>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                )}
+                <SidebarMenuItem>
+                  <SidebarMenuButton onClick={() => void signOut()}>
+                    <span>退出</span>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              </SidebarMenu>
+              <ThemeToggle />
+            </div>
           </div>
         </SidebarFooter>
       </Sidebar>

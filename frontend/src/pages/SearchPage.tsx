@@ -37,6 +37,7 @@ import {
   type SearchHit,
   type SearchMode,
 } from "../lib/api";
+import { notifyError } from "../lib/notify";
 
 const TOP_K_OPTIONS = [3, 5, 10, 20];
 const MODES = Object.keys(SEARCH_MODE_LABEL) as SearchMode[];
@@ -84,20 +85,18 @@ export default function SearchPage() {
   const [mode, setMode] = useState<SearchMode>("hybrid");
   const [resultMode, setResultMode] = useState<SearchMode>("hybrid");
   const [hits, setHits] = useState<SearchHit[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   const run = async () => {
     const text = query.trim();
     if (!text || loading) return;
     setLoading(true);
-    setError(null);
     try {
       const res = await api.search(text, topK, mode);
       setHits(res.results);
       setResultMode(res.mode);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      notifyError(e);
     } finally {
       setLoading(false);
     }
@@ -168,7 +167,6 @@ export default function SearchPage() {
                 </SelectContent>
               </Select>
             </Field>
-            {error && <p className="text-sm text-destructive">{error}</p>}
           </FieldGroup>
         </CardContent>
         <CardFooter>

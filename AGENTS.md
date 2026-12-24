@@ -35,7 +35,8 @@ npm run dev
 - 环境变量见 `backend/.env.example`；`backend/.env` 已 gitignore。本地模型放仓库根 `models/`（不要放进 `backend/`），数据放 `data/`，都不入库。
 - 数据库由人创建并装好 `vector` 扩展，程序只检查不创建，表结构启动时自动迁移。运行时 schema 固定 `ingest_bge_m3_1024`，测试只用 `ingest_test_*` 临时 schema。
 - 模型调用统一经 `model_gateway`（进程内 LiteLLM Router，配置见 `backend/model_config.example.yaml`，`RAG_MODEL_CONFIG` 指定）。Embedding 默认本地 BGE-M3（`RAG_EMBEDDING_PROVIDER=local`），改 `litellm` 时必须是 BGE-M3 / 1024 维；Chat / Reranker 只能走 LiteLLM。LiteLLM 仅离线测过（`mock_response`），没连过真实供应商。
-- `POST /chat`（SSE）的图在 `rag_agent/agent/graphs/rag_qa.py`；未配 `RAG_MODEL_CONFIG` / `RAG_CHAT_MODEL` 返回 503。会话记忆用 Postgres checkpointer，`checkpoints*` 与 `agent_traces`（迁移 v3）在业务 schema 里，测试对话数据也会写入。
+- 业务接口用 Cookie 会话，不再使用 `RAG_ADMIN_TOKEN`。首位管理员：`cd backend && uv run python -m rag_agent.identity`。写请求校验 Origin 与 CSRF；轮询带 `X-Nexa-Poll: 1`，不续空闲时效。
+- `POST /chat`（SSE）的图在 `rag_agent/agent/graphs/rag_qa.py`；未配 `RAG_MODEL_CONFIG` / `RAG_CHAT_MODEL` 返回 503。会话记忆用 Postgres checkpointer，`checkpoints*` 与 `agent_traces`（迁移 v3）以及 `users` / `auth_sessions` / `chat_sessions`（迁移 v4）在业务 schema 里，测试对话数据也会写入。个人线程键为 `chat:v1:<session_id>`。
 - LangSmith 默认关闭；`.env` 设 `LANGSMITH_TRACING=true` + `LANGSMITH_API_KEY` 开启，开启后问题与原文会发往 LangSmith。
 - `build_vector_store` 构造时就初始化 `PGVectorStore`：其惰性初始化非线程安全，Agent 向量路与 BM25 路并行会撞车，不要改回惰性。
 - 全局只有一个 worker（`python -m worker.ingestion`，由 API 按需拉起）；已有任务时触发返回 409，不排队。

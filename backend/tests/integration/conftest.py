@@ -4,14 +4,18 @@ import os
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from llama_index.vector_stores.postgres import PGVectorStore
+from starlette.datastructures import Headers
 from tests.support.fake_embedder import FakeEmbedder
 
 from api.admin.app import create_app
 from rag_agent.config import Settings
+from rag_agent.identity.bootstrap import bootstrap_admin
+from rag_agent.identity.errors import ConflictError
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.infrastructure.db.migrate import migrate
 from rag_agent.infrastructure.db.schema import drop_schema, vector_extension_installed
@@ -20,8 +24,10 @@ from rag_agent.knowledge.documents import DocumentStore
 from rag_agent.knowledge.jobs import run_worker
 from rag_agent.rag.adapters.vector_store import build_vector_store, close_vector_store
 
-TOKEN = "test-token"
-AUTH = {"Authorization": f"Bearer {TOKEN}"}
+TEST_ORIGIN = "http://testserver"
+ADMIN_USER = "admin1"
+ADMIN_PASSWORD = "password12"
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
 def _database_url() -> str | None:
@@ -87,10 +93,12 @@ def kb_settings(database_url: str, temp_schema: str, tmp_path: Path) -> Settings
         schema=temp_schema,
         kb_name="测试库",
         splitter_profile="auto",
-        admin_token=TOKEN,
         kb_description="测试描述",
         company_id="T01",
         max_upload_mb=1,
+        trusted_origins=(TEST_ORIGIN,),
+        cookie_secure=False,
+        cookie_name="nexa_session",
     )
 
 
@@ -135,12 +143,73 @@ def worker(kb_settings: Settings) -> InlineWorker:
     return InlineWorker(kb_settings)
 
 
+class BrowserClient:
+    """带 Origin / CSRF 的测试客户端，模拟浏览器同源请求。"""
+
+    def __init__(self, inner: TestClient) -> None:
+        self.inner = inner
+        self.app = inner.app
+        self.csrf_token = ""
+
+    def request(self, method: str, url: str, **kwargs: Any):
+        headers = Headers(kwargs.pop("headers", None))
+        mutable = dict(headers)
+        if method.upper() in WRITE_METHODS:
+            mutable.setdefault("origin", TEST_ORIGIN)
+        if self.csrf_token:
+            mutable.setdefault("x-csrf-token", self.csrf_token)
+        kwargs["headers"] = mutable
+        return self.inner.request(method, url, **kwargs)
+
+    def get(self, url: str, **kwargs: Any):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any):
+        return self.request("POST", url, **kwargs)
+
+    def patch(self, url: str, **kwargs: Any):
+        return self.request("PATCH", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any):
+        return self.request("DELETE", url, **kwargs)
+
+    def login(self, username: str, password: str):
+        response = self.inner.post(
+            "/auth/login",
+            json={"username": username, "password": password},
+            headers={
+                "Origin": TEST_ORIGIN,
+                "X-Nexa-Request": "1",
+                "Content-Type": "application/json",
+            },
+        )
+        if response.status_code == 200:
+            self.csrf_token = response.json()["csrf_token"]
+        return response
+
+
+def ensure_admin(settings: Settings) -> None:
+    try:
+        bootstrap_admin(
+            settings.database_url,
+            settings.schema,
+            username=ADMIN_USER,
+            password=ADMIN_PASSWORD,
+        )
+    except ConflictError as exc:
+        if "已初始化" not in str(exc):
+            raise
+
+
 @pytest.fixture
-def client(kb_settings: Settings, worker: InlineWorker) -> Iterator[TestClient]:
+def client(kb_settings: Settings, worker: InlineWorker) -> Iterator[BrowserClient]:
+    ensure_admin(kb_settings)
     app = create_app(
         kb_settings,
         spawn_worker=worker,
         embedder_factory=lambda _settings: FakeEmbedder(),
     )
-    with TestClient(app, headers=AUTH) as test_client:
-        yield test_client
+    with TestClient(app) as inner:
+        browser = BrowserClient(inner)
+        assert browser.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
+        yield browser

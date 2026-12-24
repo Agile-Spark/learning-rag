@@ -5,18 +5,27 @@
 
 from __future__ import annotations
 
-import hmac
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from llama_index.vector_stores.postgres import PGVectorStore
 
+from api.admin.security import (
+    WRITE_METHODS,
+    auth_service,
+    load_principal,
+    require_trusted_origin,
+    should_touch,
+)
+from rag_agent.agent.checkpoints import open_checkpointer
 from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, ConfigError, Settings
+from rag_agent.identity.errors import AuthStoreError
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.infrastructure.storage import LocalStorage, Storage
 from rag_agent.knowledge.documents import DocumentStore
@@ -36,18 +45,31 @@ def get_settings(request: Request) -> Settings:
     return settings
 
 
-def require_token(request: Request) -> None:
-    settings = get_settings(request)
-    header = request.headers.get("authorization", "")
-    scheme, _, token = header.partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(
-        token.strip().encode("utf-8"), settings.admin_token.encode("utf-8")
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="缺少或无效的 admin token。",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+def require_login(request: Request) -> None:
+    load_principal(request, touch=False, csrf=True)
+    if request.method in WRITE_METHODS:
+        require_trusted_origin(request, get_settings(request))
+    if should_touch(request):
+        try:
+            auth_service(request).touch(request.state.principal.token_digest)
+        except AuthStoreError as exc:
+            raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
+
+
+def require_admin(request: Request) -> None:
+    require_login(request)
+    if not request.state.principal.is_admin:
+        raise HTTPException(status_code=403, detail="没有权限执行该操作。")
+
+
+def get_checkpointer(request: Request) -> BaseCheckpointSaver:
+    checkpointer = getattr(request.app.state, "checkpointer", None)
+    if checkpointer is None:
+        settings = get_settings(request)
+        pool, saver = open_checkpointer(settings.database_url, settings.schema)
+        request.app.state.checkpoint_pool = pool
+        request.app.state.checkpointer = saver
+    return request.app.state.checkpointer
 
 
 @contextmanager
@@ -151,9 +173,17 @@ def get_agent(request: Request) -> AgentRuntime:
                     reranker=reranker,
                     traces=TraceStore(settings.database_url, settings.schema),
                 )
-                app.state.agent = app.state.agent_factory(deps)
-            except (ModelGatewayError, ConfigError) as exc:
-                raise HTTPException(status_code=503, detail=f"对话模型不可用：{exc}") from None
+                factory = app.state.agent_factory
+                if factory is default_agent:
+                    app.state.agent = AgentRuntime.create(
+                        deps, checkpointer=get_checkpointer(request), pool=None
+                    )
+                else:
+                    app.state.agent = factory(deps)
+            except (ModelGatewayError, ConfigError):
+                raise HTTPException(
+                    status_code=503, detail="对话模型暂不可用，请稍后重试。"
+                ) from None
         return app.state.agent
 
 
@@ -162,3 +192,5 @@ VectorStoreDep = Annotated[PGVectorStore, Depends(get_vector_store)]
 StorageDep = Annotated[Storage, Depends(get_storage)]
 SearchServiceDep = Annotated[SearchService, Depends(get_search_service)]
 AgentDep = Annotated[AgentRuntime, Depends(get_agent)]
+LoginDep = Annotated[None, Depends(require_login)]
+AdminDep = Annotated[None, Depends(require_admin)]

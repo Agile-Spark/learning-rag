@@ -18,7 +18,7 @@ import {
 
 import BrandLogo from "../components/BrandLogo";
 import ThemeToggle from "../components/ThemeToggle";
-import { clearToken, AUTH_EVENT } from "../lib/api";
+import { useAuth } from "../lib/auth";
 import { routes } from "../routes";
 
 const NAV_ITEMS: { path: string; label: string; icon: LucideIcon }[] = [
@@ -29,6 +29,7 @@ const NAV_ITEMS: { path: string; label: string; icon: LucideIcon }[] = [
 export default function AdminLayout() {
   const { pathname } = useLocation();
   const current = NAV_ITEMS.find((r) => pathname.startsWith(r.path));
+  const { user, signOut } = useAuth();
 
   return (
     <SidebarProvider className="h-svh min-h-0 overflow-hidden">
@@ -63,14 +64,12 @@ export default function AdminLayout() {
         <SidebarFooter>
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton
-                onClick={() => {
-                  clearToken();
-                  window.dispatchEvent(new Event(AUTH_EVENT));
-                }}
-              >
+              <div className="px-2 pb-1 text-xs text-muted-foreground">
+                {user?.username} · 系统管理员
+              </div>
+              <SidebarMenuButton onClick={() => void signOut()}>
                 <LogOut />
-                <span>退出（清除 token）</span>
+                <span>退出</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
           </SidebarMenu>

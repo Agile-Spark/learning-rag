@@ -72,7 +72,10 @@ src/
 | `RAG_MODEL_CACHE` | 必填，指向主检出 `models/`。BGE-M3 权重目录为 `$RAG_MODEL_CACHE/BAAI/bge-m3`，只从本地加载，不联网下载。 |
 | `RAG_KB_NAME` | 必填，知识库名称，供后台展示。 |
 | `RAG_SPLITTER_PROFILE` | 必填，`auto`、`articles`、`sections` 或 `generic`。`auto` 按文档内容择一：至少 3 行「第X条」用 articles，至少 3 行「一、」用 sections，否则 generic。 |
-| `RAG_ADMIN_TOKEN` | 必填，管理后台共享 token。除 `/health` 外所有接口需请求头 `Authorization: Bearer <token>`。 |
+| `RAG_APP_ENV` | 可选，`development`（默认）或 `production`。生产必须启用安全 Cookie，并关闭公开 API 文档。 |
+| `RAG_TRUSTED_ORIGINS` | 可选，逗号分隔的浏览器 Origin。缺省含本机 `http://localhost:5173` 与 `http://localhost:8080`。 |
+| `RAG_AUTH_COOKIE_SECURE` | 可选。开发默认 `false`（Cookie 名 `nexa_session`）；生产必须 `true`（`__Host-nexa_session`）。 |
+| `RAG_ADMIN_TOKEN` | 已停用。即使设置也会被忽略，不能再凭共享令牌调用业务接口。 |
 | `RAG_EMBEDDING_PROVIDER` | 可选，`local`（默认，进程内 BGE-M3）或 `litellm`（经 Router，必须同时配置 `RAG_MODEL_CONFIG`）。 |
 | `RAG_MODEL_CONFIG` | 可选，LiteLLM 模型配置 YAML 的绝对路径（见 `model_config.example.yaml`）。使用 Chat / Reranker 或 `litellm` embedding 时必填。 |
 | `RAG_AGENT_RERANK` | 可选，`true` 时问答流程在融合后调用 Reranker 重排，默认 `false`；需要 `RAG_MODEL_CONFIG` 里有 rerank 模型，失败时自动降级为不重排。 |
@@ -94,7 +97,9 @@ Orca worktree 没有 `data/`、`models/`，必须把 `RAG_DATA_DIR`、`RAG_MODEL
 ```bash
 uv sync --extra local
 uv run uvicorn api.admin.app:app --port 8000
-# curl -s http://127.0.0.1:8000/health
+# curl --noproxy '*' -s http://127.0.0.1:8000/health
+# 首次初始化首位管理员（交互式，密码隐藏输入；用户表非空则拒绝）：
+# uv run python -m rag_agent.identity
 ```
 
 启动时自动执行库内迁移（`ingest_bge_m3_1024.documents` / `chunks` / `schema_migrations`），可重复启动；若该 schema 里是旧版结构会报错并要求先清理。启动时还会把上次 worker 异常中断遗留的 `queued` / `processing` 文档置为 `failed`。
@@ -105,7 +110,10 @@ uv run uvicorn api.admin.app:app --port 8000
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /health` | 健康检查，免 token。 |
+| `GET /health` | 健康检查，匿名可用。 |
+| `POST /auth/login` | JSON 登录，需 `Origin` 白名单与 `X-Nexa-Request: 1`。成功设置 HttpOnly Cookie。 |
+| `GET /auth/me` | 当前登录用户与 CSRF 令牌。 |
+| `POST /auth/logout` | 退出当前登录，返回 204。 |
 | `GET /settings` | 知识库设置（只读）、文档数、块数、状态计数、是否有任务在执行。 |
 | `GET /documents` | 文档列表，支持 `status`、`page`、`page_size`。 |
 | `POST /documents` | 上传 PDF（multipart：`file`，可选 `title`、`category`）。只收 PDF，校验魔数与大小，按内容 SHA256 去重（重复返回 409）。 |
@@ -116,12 +124,14 @@ uv run uvicorn api.admin.app:app --port 8000
 | `GET /documents/{id}/chunks` | 块预览，分页。 |
 | `POST /search` | 调试检索：只返回 top_k 块、分数、元数据，不做问答。请求体 `mode`：`vector`（默认）、`bm25`、`hybrid`（向量 + BM25，RRF 融合）。 |
 
-| `POST /chat` | 智能问答，SSE 流式（`text/event-stream`）。请求体 `{"question", "session_id"?, "category"?}`；不传 `session_id` 则新建会话，同一 `session_id` 多轮共享历史。事件：`meta`（request_id、session_id）、`node`（每个节点的状态、耗时、输入、摘要；调用了聊天模型的步骤还带 `usage`）、`token`（答案增量）、`reset`（重新生成，清掉草稿）、`done`（最终 `response`、`trace_id`、耗时）、`error`（`code`、`message`）。需要 `RAG_MODEL_CONFIG` 里配置 chat 模型，未配置返回 503。 |
-| `GET /chat/sessions` | 会话列表（标题、轮次、最近活跃时间，以及该会话的 Token 合计）。 |
-| `GET /chat/sessions/{session_id}/messages` | 会话历史（用户与助手消息，助手消息带引用与 `trace_id`）。 |
-| `GET /chat/sessions/{session_id}/usage` | 一个会话的用量合计，以及每一轮的 Token。 |
-| `GET /chat/usage/stats` | 用量看板：累计、今日、近 7 天，以及最近若干天的按日序列（`days` 默认 30）。 |
-| `GET /chat/traces/{trace_id}` | 一次问答的执行轨迹（各节点耗时、摘要与用量，成功与失败都会落库）。 |
+| `POST /chat` | 智能问答，SSE。需登录。请求体仅 `question`、可选 `category`、续问时的 `session_id`；省略 ID 才新建。公开事件只有 `meta` / `token` / `reset` / `done` / `error`，引用不含分数或内部 ID。需要 chat 模型，未配置返回 503。 |
+| `GET /chat/sessions` | 当前账号的会话列表与用量合计。 |
+| `GET /chat/sessions/{session_id}/messages` | 本人会话历史。非本人或不存在为 404。 |
+| `GET /chat/sessions/{session_id}/usage` | 本人会话用量。 |
+| `DELETE /chat/sessions/{session_id}` | 删除本人空闲会话。忙时 409，完成后 204。 |
+| `GET /chat/usage/stats` | 管理员：全局用量，只统计仍可见的个人会话。 |
+| `GET /chat/traces/{trace_id}` | 管理员查看本人轨迹。员工 403，他人轨迹 404。 |
+| `GET/POST /users` 等 | 管理员开户、启停、改角色、重置密码。没有自助注册。 |
 
 文档状态：`pending`（已上传）→ `queued` → `processing` → `ok` / `failed`。
 

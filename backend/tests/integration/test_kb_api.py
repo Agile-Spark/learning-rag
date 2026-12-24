@@ -4,7 +4,14 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from tests.integration.conftest import InlineWorker
+from tests.integration.conftest import (
+    ADMIN_PASSWORD,
+    ADMIN_USER,
+    TEST_ORIGIN,
+    BrowserClient,
+    InlineWorker,
+    ensure_admin,
+)
 from tests.support.fake_embedder import FakeEmbedder
 from tests.support.pdfs import ARTICLE_PAGES, GENERIC_PAGES, make_pdf
 
@@ -44,7 +51,11 @@ def _unique_article_pdf(tmp_path: Path, marker: str) -> bytes:
 
 def test_auth_required_except_health(kb_settings: Settings, worker: InlineWorker) -> None:
     from api.admin.app import create_app
+    from rag_agent.identity.bootstrap import bootstrap_admin
 
+    bootstrap_admin(
+        kb_settings.database_url, kb_settings.schema, username=ADMIN_USER, password=ADMIN_PASSWORD
+    )
     app = create_app(kb_settings, spawn_worker=worker, embedder_factory=lambda _s: FakeEmbedder())
     with TestClient(app) as anonymous:
         assert anonymous.get("/health").status_code == 200
@@ -54,8 +65,12 @@ def test_auth_required_except_health(kb_settings: Settings, worker: InlineWorker
         assert bad.status_code == 401
         basic = anonymous.get("/documents", headers={"Authorization": "Basic test-token"})
         assert basic.status_code == 401
-        ok = anonymous.get("/api/documents", headers={"Authorization": "Bearer test-token"})
-        assert ok.status_code == 200
+        leftover = anonymous.get("/api/documents", headers={"Authorization": "Bearer test-token"})
+        assert leftover.status_code == 401
+        browser = BrowserClient(anonymous)
+        assert browser.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
+        assert browser.get("/api/documents").status_code == 200
+        assert TEST_ORIGIN
 
 
 def test_settings_endpoint(client: TestClient) -> None:
@@ -259,8 +274,11 @@ def test_worker_start_failure_rolls_back_queue(kb_settings: Settings, tmp_path: 
     def boom() -> None:
         raise OSError("no python")
 
+    ensure_admin(kb_settings)
     app = create_app(kb_settings, spawn_worker=boom, embedder_factory=lambda _s: FakeEmbedder())
-    with TestClient(app, headers={"Authorization": "Bearer test-token"}) as client:
+    with TestClient(app) as inner:
+        client = BrowserClient(inner)
+        assert client.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
         doc_id = _upload(client, _pdf_bytes(tmp_path, ARTICLE_PAGES), "a.pdf").json()["doc_id"]
         response = _process(client, doc_id)
         assert response.status_code == 500
@@ -274,9 +292,12 @@ def test_startup_recovers_stale_and_migrates(
 ) -> None:
     from api.admin.app import create_app
 
+    ensure_admin(kb_settings)
     worker.enabled = False
     app = create_app(kb_settings, spawn_worker=worker, embedder_factory=lambda _s: FakeEmbedder())
-    with TestClient(app, headers={"Authorization": "Bearer test-token"}) as first:
+    with TestClient(app) as inner:
+        first = BrowserClient(inner)
+        assert first.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
         doc_id = _upload(first, _pdf_bytes(tmp_path, ARTICLE_PAGES), "a.pdf").json()["doc_id"]
         _process(first, doc_id)
     conn = connect(kb_settings.database_url)
@@ -290,7 +311,9 @@ def test_startup_recovers_stale_and_migrates(
     finally:
         conn.close()
     app2 = create_app(kb_settings, spawn_worker=worker, embedder_factory=lambda _s: FakeEmbedder())
-    with TestClient(app2, headers={"Authorization": "Bearer test-token"}) as second:
+    with TestClient(app2) as inner:
+        second = BrowserClient(inner)
+        assert second.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
         assert second.get(f"/documents/{doc_id}").json()["status"] == "failed"
 
 

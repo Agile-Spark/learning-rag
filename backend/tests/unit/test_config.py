@@ -24,7 +24,7 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("RAG_MODEL_CACHE", str(model_cache))
     monkeypatch.setenv("RAG_KB_NAME", "测试知识库")
     monkeypatch.setenv("RAG_SPLITTER_PROFILE", "auto")
-    monkeypatch.setenv("RAG_ADMIN_TOKEN", "test-token")
+    monkeypatch.delenv("RAG_ADMIN_TOKEN", raising=False)
     for name in (
         "RAG_EMBED_BACKEND",
         "RAG_SCHEMA",
@@ -56,7 +56,7 @@ def _write_fake_env(path: Path, tmp_path: Path, database_url: str) -> None:
                 f"RAG_MODEL_CACHE={model_cache}",
                 "RAG_KB_NAME=文件里的库",
                 "RAG_SPLITTER_PROFILE=generic",
-                "RAG_ADMIN_TOKEN=file-token",
+                "RAG_TRUSTED_ORIGINS=http://localhost:5173",
                 "RAG_EMBED_DEVICE=cpu",
                 "",
             ]
@@ -103,7 +103,8 @@ def test_load_settings_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     assert settings.upload_dir == settings.data_dir / "uploads"
     assert settings.kb_name == "测试知识库"
     assert settings.splitter_profile == "auto"
-    assert settings.admin_token == "test-token"
+    assert not hasattr(settings, "admin_token")
+    assert settings.cookie_name == "nexa_session"
     assert settings.kb_description == ""
     assert settings.company_id == ""
     assert settings.max_upload_mb == 50
@@ -123,7 +124,6 @@ def test_env_overrides_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setenv("RAG_MODEL_CACHE", str(model_cache))
     monkeypatch.setenv("RAG_KB_NAME", "env 库")
     monkeypatch.delenv("RAG_SPLITTER_PROFILE", raising=False)
-    monkeypatch.delenv("RAG_ADMIN_TOKEN", raising=False)
     settings = load_settings()
     assert settings.kb_name == "env 库"
     assert settings.splitter_profile == "generic"
@@ -143,11 +143,11 @@ def test_dotenv_used_when_env_absent(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         "RAG_SCHEMA",
         "RAG_KB_NAME",
         "RAG_SPLITTER_PROFILE",
-        "RAG_ADMIN_TOKEN",
+        "RAG_TRUSTED_ORIGINS",
     ):
         monkeypatch.delenv(name, raising=False)
     settings = load_settings()
-    assert settings.admin_token == "file-token"
+    assert "http://localhost:5173" in settings.trusted_origins
     assert settings.database_url == "postgresql://from-file.invalid/db"
     assert settings.data_dir == (tmp_path / "data-from-file").resolve()
     assert settings.embed_device == "cpu"
@@ -221,12 +221,22 @@ def test_embed_batch_size_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: 
             load_settings()
 
 
-@pytest.mark.parametrize("name", ["RAG_KB_NAME", "RAG_SPLITTER_PROFILE", "RAG_ADMIN_TOKEN"])
+@pytest.mark.parametrize("name", ["RAG_KB_NAME", "RAG_SPLITTER_PROFILE"])
 def test_required_kb_variables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str) -> None:
     _set_valid_env(monkeypatch, tmp_path)
     monkeypatch.delenv(name, raising=False)
     with pytest.raises(ConfigError, match=name):
         load_settings()
+
+
+def test_legacy_admin_token_is_ignored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RAG_ADMIN_TOKEN", "leftover-token")
+    settings = load_settings()
+    assert not hasattr(settings, "admin_token")
+    assert "RAG_ADMIN_TOKEN" in caplog.text
 
 
 def test_splitter_profile_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
