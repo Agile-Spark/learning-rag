@@ -1,6 +1,6 @@
 # 固定候选
 
-- git 提交：`0711a5bfc3eeae4260c47460a88f6c3904306b50`
+- git 提交：`12c8b8b2e3c94cb2c68bc5a01ee1054b713ca720`
 - 数据集：`dataset/qa_fact_check.jsonl`
 - 完整命令：`cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/before-fixed.md`
 
