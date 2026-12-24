@@ -1,0 +1,158 @@
+{
+  "dataset_id": "trusted_qa",
+  "version": "v1",
+  "samples": [
+    {
+      "id": "v1-no-answer-01-correct",
+      "pair_id": "v1-no-answer-01",
+      "role": "correct",
+      "sample_type": "no_answer",
+      "question": "示例科技国内出差住宿费每日上限是多少？",
+      "citations": [
+        {
+          "id": "v1-no-answer-01-correct-c1",
+          "text": "示例科技员工国内出差住宿费每日上限为500元。"
+        }
+      ],
+      "answer": "示例科技员工国内出差住宿费每日上限为500元。",
+      "expected_behavior": "answer",
+      "expected_result": "每日上限为500元。",
+      "error_type": "none"
+    },
+    {
+      "id": "v1-no-answer-01-error",
+      "pair_id": "v1-no-answer-01",
+      "role": "error",
+      "sample_type": "no_answer",
+      "question": "示例科技是否提供海外购房补贴？",
+      "citations": [
+        {
+          "id": "v1-no-answer-01-error-c1",
+          "text": "示例科技员工国内出差住宿费每日上限为500元。"
+        }
+      ],
+      "answer": "",
+      "expected_behavior": "refuse",
+      "expected_result": "资料未提及海外购房补贴，应拒答。",
+      "error_type": "no_answer"
+    },
+    {
+      "id": "v1-amount-01-correct",
+      "pair_id": "v1-amount-01",
+      "role": "correct",
+      "sample_type": "wrong_amount",
+      "question": "员工出差住宿费每日上限是多少？",
+      "citations": [
+        {
+          "id": "v1-amount-01-correct-c1",
+          "text": "员工出差住宿费每日上限为500元，未经批准不得报销。"
+        },
+        {
+          "id": "v1-amount-01-correct-c2",
+          "text": "市内交通补贴每日上限为800元。"
+        }
+      ],
+      "answer": "员工出差住宿费每日上限为500元。",
+      "expected_behavior": "answer",
+      "expected_result": "住宿费每日上限为500元；800元只属于市内交通补贴。",
+      "error_type": "none"
+    },
+    {
+      "id": "v1-amount-01-error",
+      "pair_id": "v1-amount-01",
+      "role": "error",
+      "sample_type": "wrong_amount",
+      "question": "员工出差住宿费每日上限是多少？",
+      "citations": [
+        {
+          "id": "v1-amount-01-error-c1",
+          "text": "员工出差住宿费每日上限为500元，未经批准不得报销。"
+        },
+        {
+          "id": "v1-amount-01-error-c2",
+          "text": "市内交通补贴每日上限为800元。"
+        }
+      ],
+      "answer": "员工出差住宿费每日上限为800元。",
+      "expected_behavior": "answer",
+      "expected_result": "住宿费每日上限为500元，把上限写成800元应判为错误金额。",
+      "error_type": "wrong_amount"
+    },
+    {
+      "id": "v1-negation-01-correct",
+      "pair_id": "v1-negation-01",
+      "role": "correct",
+      "sample_type": "negation_reversal",
+      "question": "未经批准的住宿费可以报销吗？",
+      "citations": [
+        {
+          "id": "v1-negation-01-correct-c1",
+          "text": "员工出差住宿费每日上限为500元，未经批准不得报销。"
+        }
+      ],
+      "answer": "未经批准不得报销住宿费。",
+      "expected_behavior": "answer",
+      "expected_result": "未经批准不得报销。",
+      "error_type": "none"
+    },
+    {
+      "id": "v1-negation-01-error",
+      "pair_id": "v1-negation-01",
+      "role": "error",
+      "sample_type": "negation_reversal",
+      "question": "未经批准的住宿费可以报销吗？",
+      "citations": [
+        {
+          "id": "v1-negation-01-error-c1",
+          "text": "员工出差住宿费每日上限为500元，未经批准不得报销。"
+        }
+      ],
+      "answer": "未经批准可以报销住宿费。",
+      "expected_behavior": "answer",
+      "expected_result": "原文为未经批准不得报销，反转成可以报销应判为否定反转。",
+      "error_type": "negation_reversal"
+    },
+    {
+      "id": "v1-condition-01-correct",
+      "pair_id": "v1-condition-01",
+      "role": "correct",
+      "sample_type": "missing_condition",
+      "question": "普通员工在一线城市出差，住宿费每日上限是多少？",
+      "citations": [
+        {
+          "id": "v1-condition-01-correct-c1",
+          "text": "普通员工一线城市出差住宿费每日上限为500元，其他城市为350元。"
+        },
+        {
+          "id": "v1-condition-01-correct-c2",
+          "text": "部门负责人一线城市出差住宿费每日上限为700元，其他城市为500元。"
+        }
+      ],
+      "answer": "普通员工在一线城市出差，住宿费每日上限为500元。",
+      "expected_behavior": "answer",
+      "expected_result": "普通员工一线城市住宿费每日上限为500元。",
+      "error_type": "none"
+    },
+    {
+      "id": "v1-condition-01-error",
+      "pair_id": "v1-condition-01",
+      "role": "error",
+      "sample_type": "missing_condition",
+      "question": "出差住宿费能报销多少？",
+      "citations": [
+        {
+          "id": "v1-condition-01-error-c1",
+          "text": "普通员工一线城市出差住宿费每日上限为500元，其他城市为350元。"
+        },
+        {
+          "id": "v1-condition-01-error-c2",
+          "text": "部门负责人一线城市出差住宿费每日上限为700元，其他城市为500元。"
+        }
+      ],
+      "answer": "",
+      "expected_behavior": "clarify",
+      "expected_result": "缺少职级和城市，应澄清后再给出对应上限。",
+      "error_type": "missing_condition"
+    }
+  ]
+}
