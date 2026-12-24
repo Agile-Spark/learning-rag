@@ -42,7 +42,7 @@ model_gateway              Chat / Embedding，RAGAS 不自己连供应商
 | 评测入口 | `backend/src/worker/evaluation/main.py` |
 | 规则 / 裁判 / RAGAS | `backend/src/rag_agent/evaluation/` |
 | 问答图 | `backend/src/rag_agent/agent/graphs/rag_qa.py` |
-| 本地测试集 | `dataset/kb_qa_testset_100.csv` |
+| 本地测试集 | `dataset/kb_qa_testset_100.csv`、`dataset/trusted_qa_v1.json` |
 
 ## 3. 数据集
 
@@ -55,6 +55,16 @@ model_gateway              Chat / Embedding，RAGAS 不自己连供应商
 | `type` / `source_doc` / `category` / `page` / `chapter` | 样本标注，评测打分不读这些列 |
 
 先把 CSV 导入 LangSmith，输入列选 `Inputs`，参考输出列选 `Reference Outputs`。
+
+可信问答固定评测集在 `dataset/trusted_qa_v1.json`（`dataset_id=trusted_qa`，`version=v1`）。样本是合成制度条款，记录问题、引用片段、候选答案、预期行为和错误类型。覆盖无答案、错误金额、否定反转、缺少必要条件，以及各自成对的正确样本；预期行为区分正常回答、澄清与拒答。结构校验不读真实客户资料，也不调用外部模型：
+
+```bash
+cd backend
+uv run python -m rag_agent.evaluation.trusted_qa
+uv run python -m rag_agent.evaluation.trusted_qa --sample-id v1-amount-01-error
+```
+
+缺少预期结果，或同一样本内引用标识重复时，命令以非零状态退出。
 
 ## 4. 一次实验的流程
 

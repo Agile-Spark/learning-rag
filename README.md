@@ -247,7 +247,7 @@ nexa-agent/
 │   ├── model_config.example.yaml # 模型接入配置示例
 │   └── README.md                 # 后端详细说明（环境变量、接口、检索、模型接入）
 ├── frontend/                     # React 19 + TS + Vite + Tailwind v4 + HeroUI v3（npm）
-├── dataset/                      # 评测数据集（kb_qa_testset_100.csv）
+├── dataset/                      # 评测数据集（kb_qa_testset_100.csv、trusted_qa_v1.json）
 ├── docs/                         # 需求与决策（requirements/）、开发指南（development.md）
 ├── public/judge/                 # 评测结果截图
 ├── data/                         # 本地资料与上传文件（不入库）
