@@ -67,6 +67,7 @@ class AgentState(TypedDict, total=False):
     context: str
     citations: list[dict[str, Any]]
     answer: str
+    high_risk: bool
     validation_result: dict[str, Any]
     retry_count: int
     retrieval_retry: int

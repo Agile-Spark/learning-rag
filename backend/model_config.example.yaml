@@ -5,6 +5,7 @@
 model_list:
   # 逻辑模型 chat-default：业务代码只认这个名字。同名的多个条目是多个部署，Router 在它们之间
   # 负载均衡，失败时按 router_settings 重试或降级。
+  # RAG_JUDGE_MODEL 若设置，必须是本文件 model_list 里的逻辑模型名，写法与 RAG_REWRITE_MODEL 相同。
   - model_name: chat-default
     litellm_params:
       model: deepseek/deepseek-chat

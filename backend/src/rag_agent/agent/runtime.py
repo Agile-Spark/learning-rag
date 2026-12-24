@@ -245,10 +245,15 @@ def _with_traced_models(deps: AgentDeps) -> AgentDeps:
     rewrite_chat = deps.rewrite_chat
     if rewrite_chat is not None and not isinstance(rewrite_chat, TracedChat):
         rewrite_chat = TracedChat(rewrite_chat, settings.rewrite_model)
+    judge_chat = deps.judge_chat
+    if judge_chat is not None and not isinstance(judge_chat, TracedChat):
+        judge_chat = TracedChat(judge_chat, settings.judge_model or settings.chat_model)
     reranker = deps.reranker
     if reranker is not None and not isinstance(reranker, TracedReranker):
         reranker = TracedReranker(reranker, settings.rerank_model)
-    return replace(deps, chat=chat, rewrite_chat=rewrite_chat, reranker=reranker)
+    return replace(
+        deps, chat=chat, rewrite_chat=rewrite_chat, judge_chat=judge_chat, reranker=reranker
+    )
 
 
 def _describe_error(exc: Exception) -> tuple[str, str]:

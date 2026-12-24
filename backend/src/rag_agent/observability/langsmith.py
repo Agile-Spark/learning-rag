@@ -135,8 +135,11 @@ class TracedChat:
             messages: list[ChatMessage],
             temperature: float | None = None,
             max_tokens: int | None = None,
+            timeout: float | None = None,
         ) -> ChatResult:
-            return inner.complete(messages, temperature=temperature, max_tokens=max_tokens)
+            return inner.complete(
+                messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout
+            )
 
         @traceable(
             run_type="llm",
@@ -162,8 +165,9 @@ class TracedChat:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> ChatResult:
-        return self._complete(messages, temperature, max_tokens)
+        return self._complete(messages, temperature, max_tokens, timeout)
 
     def stream(
         self,

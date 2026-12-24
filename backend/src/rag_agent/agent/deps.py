@@ -26,5 +26,6 @@ class AgentDeps:
     chat: ChatClient
     docs: DocStoreFactory
     rewrite_chat: ChatClient | None = None  # 问题改写专用；None 时用 chat
+    judge_chat: ChatClient | None = None  # 语义裁判专用；None 时用 chat
     reranker: RerankClient | None = None
     traces: TraceStore | None = None

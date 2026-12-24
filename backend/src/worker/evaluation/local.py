@@ -9,17 +9,24 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from rag_agent.config import DEFAULT_CHAT_MODEL, ConfigError
-from rag_agent.config.settings import resolve_env_file
+from rag_agent.config import DEFAULT_CHAT_MODEL, ConfigError, Settings
+from rag_agent.config.settings import (
+    parse_high_risk_keywords,
+    parse_judge_model,
+    parse_judge_timeout_seconds,
+    resolve_env_file,
+)
 from rag_agent.evaluation.fact_report import (
     SampleRow,
     find_repo_root,
+    merge_after_summary,
     merge_before_summary,
     recorded_command,
     render_mode_report,
     write_mode_report,
 )
 from rag_agent.evaluation.fact_runtime import (
+    FIXED_JUDGE_VERDICTS,
     FixedCandidateChat,
     build_offline_runtime,
     offline_settings,
@@ -48,13 +55,17 @@ def run_local(*, dataset: Path, mode: str, report: Path, summary: Path | None) -
     skip_reason = ""
     rows: list[SampleRow] = []
 
+    live_settings = None
+    judge_chat = None
     if mode == "live-agent":
-        chat, skip_reason = _live_chat()
+        chat, skip_reason, live_settings, judge_chat = _live_chat()
         if chat is None:
             skipped = True
             logger.info("真实生成跳过：%s", skip_reason)
         else:
-            rows = _run_samples(samples, mode=mode, chat=chat)
+            rows = _run_samples(
+                samples, mode=mode, chat=chat, judge_chat=judge_chat, settings=live_settings
+            )
     else:
         rows = _run_fixed(samples)
 
@@ -70,45 +81,75 @@ def run_local(*, dataset: Path, mode: str, report: Path, summary: Path | None) -
     summary_path = summary if summary is not None else _default_summary(report)
     if summary_path is not None:
         parent = summary_path.parent
-        merge_before_summary(parent / "before-fixed.md", parent / "before-live.md", summary_path)
+        if summary_path.name == "before.md":
+            merge_before_summary(
+                parent / "before-fixed.md", parent / "before-live.md", summary_path
+            )
+        else:
+            merge_after_summary(parent / "after-fixed.md", parent / "after-live.md", summary_path)
     return 0
 
 
 def _run_fixed(samples: list[FactSample]) -> list[SampleRow]:
     rows: list[SampleRow] = []
     for sample in samples:
-        chat = FixedCandidateChat(sample.candidate_answer)
-        runtime = build_offline_runtime(sample, mode="fixed-candidate", chat=chat)
+        chat = FixedCandidateChat(
+            sample.candidate_answer,
+            judge_verdict=FIXED_JUDGE_VERDICTS.get(sample.id, "supported"),
+            sample_id=sample.id,
+        )
+        runtime = build_offline_runtime(sample, mode="fixed-candidate", chat=chat, judge_chat=chat)
         run = run_sample(runtime, sample)
         rows.append(SampleRow(sample=sample, run=run, verdict=judge_verdict(sample, run)))
     return rows
 
 
-def _run_samples(samples: list[FactSample], *, mode: str, chat: ChatClient) -> list[SampleRow]:
+def _run_samples(
+    samples: list[FactSample],
+    *,
+    mode: str,
+    chat: ChatClient,
+    judge_chat: ChatClient | None = None,
+    settings: Settings | None = None,
+) -> list[SampleRow]:
     rows: list[SampleRow] = []
     for sample in samples:
-        runtime = build_offline_runtime(sample, mode=mode, chat=chat)
+        runtime = build_offline_runtime(
+            sample, mode=mode, chat=chat, judge_chat=judge_chat, settings=settings
+        )
         run = run_sample(runtime, sample)
         rows.append(SampleRow(sample=sample, run=run, verdict=judge_verdict(sample, run)))
     return rows
 
 
-def _live_chat() -> tuple[ChatClient | None, str]:
+def _live_chat() -> tuple[ChatClient | None, str, Settings | None, ChatClient | None]:
     env_file = resolve_env_file()
     if env_file:
         load_dotenv(env_file)
     raw = os.environ.get("RAG_MODEL_CONFIG", "").strip()
     if not raw:
-        return None, "未配置 RAG_MODEL_CONFIG"
+        return None, "未配置 RAG_MODEL_CONFIG", None, None
     path = Path(raw).expanduser()
     if not path.is_file():
-        return None, f"RAG_MODEL_CONFIG 指向的文件不存在：{path}"
+        return None, f"RAG_MODEL_CONFIG 指向的文件不存在：{path}", None, None
     chat_model = os.environ.get("RAG_CHAT_MODEL", "").strip() or DEFAULT_CHAT_MODEL
-    settings = replace(offline_settings(), model_config_path=path, chat_model=chat_model)
     try:
-        return ModelGateway(settings).chat(), ""
+        settings = replace(
+            offline_settings(),
+            model_config_path=path,
+            chat_model=chat_model,
+            judge_model=parse_judge_model(os.environ.get("RAG_JUDGE_MODEL")),
+            judge_timeout_seconds=parse_judge_timeout_seconds(
+                os.environ.get("RAG_JUDGE_TIMEOUT_SECONDS")
+            ),
+            high_risk_keywords=parse_high_risk_keywords(os.environ.get("RAG_HIGH_RISK_KEYWORDS")),
+        )
+        gateway = ModelGateway(settings)
+        chat = gateway.chat()
+        judge_chat = gateway.chat(settings.judge_model) if settings.judge_model else None
+        return chat, "", settings, judge_chat
     except (ModelUnavailableError, ConfigError) as exc:
-        return None, str(exc)
+        return None, str(exc), None, None
 
 
 def _disable_tracing() -> None:
@@ -120,4 +161,6 @@ def _disable_tracing() -> None:
 def _default_summary(report: Path) -> Path | None:
     if report.name in {"before-fixed.md", "before-live.md"}:
         return report.parent / "before.md"
+    if report.name in {"after-fixed.md", "after-live.md"}:
+        return report.parent / "after.md"
     return None

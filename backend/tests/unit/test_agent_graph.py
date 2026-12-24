@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from tests.support.fake_agent import (
     FakeChat,
@@ -18,10 +19,11 @@ from tests.support.fake_agent import (
 )
 
 from rag_agent.agent.authorized import AuthorizedChat, personal_thread_id
+from rag_agent.agent.nodes.answer import EMPTY_FALLBACK, quality_gate
 from rag_agent.agent.planning.prompts import PLAN_SYSTEM
 from rag_agent.agent.planning.types import CHITCHAT_FALLBACK
 from rag_agent.agent.runtime import AgentRuntime
-from rag_agent.rag.generation.prompts import NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY
+from rag_agent.rag.generation.prompts import FALLBACK_HEADER, NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY
 
 TEST_USER = "11111111-1111-1111-1111-111111111111"
 
@@ -536,3 +538,183 @@ def test_runtime_requires_authorized_context(tmp_path: Path) -> None:
         )
     )
     assert events[-1]["event"] == "error"
+
+
+# ---- 高风险缓冲与语义裁判 ----
+
+
+def test_low_risk_question_streams_tokens_without_calling_judge(tmp_path: Path) -> None:
+    chat = FakeChat(answers=["迟到超过30分钟按旷工半天处理 [1]。"])
+    runtime = _runtime(tmp_path, chat=chat)
+    events = _run(runtime, "员工迟到超过30分钟怎么处理？")
+
+    response = _done(events)["response"]
+    assert chat.judge_calls == 0
+    assert len(chat.complete_calls) == 1  # 只有快路由
+    assert response["validation"]["passed"] and not response["validation"]["fallback"]
+    assert [c["index"] for c in response["citations"]] == [1]
+    assert "旷工" in response["answer"]
+    token_events = [e for e in events if e["event"] == "token"]
+    assert len(token_events) >= 2  # 低风险仍在生成过程中按 delta 发出
+    assert _tokens(events) == response["answer"]
+
+
+def test_high_risk_pass_buffers_tokens_until_quality_gate(tmp_path: Path) -> None:
+    chat = FakeChat(answers=["迟到超过30分钟按旷工半天处理 [1]。"])
+    runtime = _runtime(tmp_path, chat=chat)
+    events = _run(runtime, "加班怎么处理？")
+
+    response = _done(events)["response"]
+    assert chat.judge_calls == 1
+    assert chat.complete_timeouts[-1] == 20  # 裁判调用带配置的单次超时
+    validate = _node(events, "validate_answer")
+    assert validate["summary"]["semantic_verdict"] == "supported"
+    generate = _node(events, "generate_answer")
+    assert generate["summary"]["high_risk"] is True
+
+    token_events = [(i, e) for i, e in enumerate(events) if e["event"] == "token"]
+    assert len(token_events) == 1  # 通过后一次补发全文
+    validate_index = next(
+        i
+        for i, e in enumerate(events)
+        if e["event"] == "node" and e["data"]["node"] == "validate_answer"
+    )
+    assert token_events[0][0] > validate_index
+    assert _tokens(events) == response["answer"] == "迟到超过30分钟按旷工半天处理 [1]。"
+    assert response["validation"]["passed"] and not response["validation"]["fallback"]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "issue", "other"),
+    [
+        ("contradicted", "semantic_contradiction", "semantic_insufficient"),
+        ("insufficient", "semantic_insufficient", "semantic_contradiction"),
+    ],
+)
+def test_semantic_failure_retries_once_then_falls_back(
+    tmp_path: Path, verdict: str, issue: str, other: str
+) -> None:
+    candidate = "迟到超过30分钟按旷工半天处理 [1]。"
+    chat = FakeChat(answers=[candidate], judge_verdict=verdict)
+    runtime = _runtime(tmp_path, chat=chat)
+    events = _run(runtime, "加班怎么处理？")
+
+    nodes = _nodes(events)
+    assert nodes.count("generate_answer") == 2
+    assert nodes.count("validate_answer") == 2
+    assert chat.judge_calls == 2
+    validations = [
+        e["data"]["summary"]
+        for e in events
+        if e["event"] == "node" and e["data"]["node"] == "validate_answer"
+    ]
+    assert len(validations) == 2
+    for summary in validations:
+        assert issue in summary["issues"] and other not in summary["issues"]
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert response["retry_count"] == 1
+    assert response["answer"].startswith(FALLBACK_HEADER)
+    assert _tokens(events) == response["answer"]
+    assert candidate not in _tokens(events)
+
+
+@pytest.mark.parametrize(
+    "judge_kwargs",
+    [
+        {"judge_error": TimeoutError("slow")},
+        {"judge_error": unavailable()},
+        {"judge_text": "这不是 JSON"},
+        {"judge_text": '{"score": 1.0}'},
+    ],
+)
+def test_judge_unavailable_falls_back_without_retry(
+    tmp_path: Path, judge_kwargs: dict[str, Any]
+) -> None:
+    candidate = "迟到超过30分钟按旷工半天处理 [1]。"
+    chat = FakeChat(answers=[candidate], **judge_kwargs)
+    runtime = _runtime(tmp_path, chat=chat)
+    events = _run(runtime, "加班怎么处理？")
+
+    assert _nodes(events).count("generate_answer") == 1
+    validate = _node(events, "validate_answer")
+    assert "semantic_unavailable" in validate["summary"]["issues"]
+    assert "semantic_contradiction" not in validate["summary"]["issues"]
+    assert "semantic_insufficient" not in validate["summary"]["issues"]
+
+    response = _done(events)["response"]
+    assert response["retry_count"] == 0
+    assert response["validation"]["fallback"] is True
+    assert response["answer"].startswith(FALLBACK_HEADER)
+    assert response["answer"] != candidate
+    assert _tokens(events) == response["answer"]
+    assert candidate not in _tokens(events)
+    assert events[-1]["event"] == "done"
+
+
+def test_judge_unavailable_without_citations_uses_empty_fallback() -> None:
+    update = quality_gate(
+        {
+            "validation_result": {"passed": False, "judge_unavailable": True},
+            "retry_count": 0,
+            "citations": [],
+            "context": "",
+        }
+    )
+    assert update["next_action"] == "fallback"
+    assert update["retry_count"] == 0
+    assert update["answer"] == EMPTY_FALLBACK
+    assert update["validation_result"]["fallback"] is True
+
+
+def test_high_risk_failed_turn_history_and_trace_keep_only_final_answer(tmp_path: Path) -> None:
+    candidate = "迟到超过30分钟按旷工半天处理 [1]。"
+    traces = FakeTraces()
+    chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
+    runtime = _runtime(tmp_path, chat=chat, traces=traces)
+    events = _run(runtime, "加班怎么处理？", session_id="s-hr-fail")
+
+    response = _done(events)["response"]
+    final = response["answer"]
+    assert final.startswith(FALLBACK_HEADER) and final != candidate
+
+    history = runtime.history(personal_thread_id("s-hr-fail"))
+    assistant = [m for m in history if m["role"] == "assistant"]
+    assert len(assistant) == 1
+    assert assistant[0]["content"] == final
+    assert assistant[0]["content"] != candidate
+
+    assert traces.saved and traces.saved[0]["answer"] == final
+    assert traces.saved[0]["answer"] != candidate
+
+
+@pytest.mark.parametrize(
+    ("question", "evidence", "candidate"),
+    [
+        (
+            "员工出差未经批准可以报销住宿费吗？",
+            ["未经批准不得报销。"],
+            "不经批准可以报销。[1]",
+        ),
+        (
+            "住宿费和市内交通补贴每日上限是多少？",
+            ["员工出差住宿费每日上限为 500 元。", "市内交通补贴每日上限为 800 元。"],
+            "住宿费和市内交通补贴每日上限均为 800 元。[2]",
+        ),
+        ("员工能享受年假吗？", ["员工不得享受年假。"], "能享受年假。[1]"),
+    ],
+)
+def test_pr2_leftovers_blocked_by_semantic_judge(
+    tmp_path: Path, question: str, evidence: list[str], candidate: str
+) -> None:
+    hits = [make_hit(index + 1, text=text) for index, text in enumerate(evidence)]
+    chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, question)
+
+    assert chat.judge_calls >= 1  # 当前规则仍放行，进入裁判
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert response["answer"] != candidate
+    assert candidate not in response["answer"]
+    assert candidate not in _tokens(events)

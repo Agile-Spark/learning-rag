@@ -29,6 +29,7 @@ class ChatClient(Protocol):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> ChatResult: ...
 
     def stream(
@@ -141,10 +142,18 @@ class ChatModel:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> ChatResult:
         request = self._request(messages, temperature, max_tokens)
         try:
-            response = self._router.completion(**request)
+            if timeout is None:
+                response = self._router.completion(**request)
+            else:
+                if timeout <= 0:
+                    raise ValueError("timeout 必须是正数")
+                response = self._router.completion(**request, timeout=timeout)
+        except ValueError:
+            raise
         except Exception as exc:
             raise translate_litellm_error(exc) from exc
         try:
