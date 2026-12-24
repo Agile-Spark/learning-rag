@@ -234,3 +234,17 @@ uv run python -m worker.evaluation
 多进程时先跑一片拿到实验名，其余进程加 `--experiment` 写入同一实验。每个进程会再加载一份 BGE-M3，按机器内存决定分片数。
 
 结果到 LangSmith → Datasets & Experiments 查看。历史完整实验截图见 [README「评测结果」](../README.md#评测结果)。
+
+## 9. 本地事实核验（不依赖 LangSmith）
+
+仓库内 `dataset/qa_fact_check.jsonl` 保存合成制度样本。`--local-dataset` 出现时不访问 LangSmith，不要求 `LANGSMITH_API_KEY`，不连业务库、不加载 BGE-M3。固定候选把样本 `candidate_answer` 注入现有校验与质量门；真实生成在配置了可用聊天模型时走多分支 Agent，未配置时退出码 0 并在报告写明跳过。
+
+改造前基线命令（第 3 个 PR 的 after 报告使用同一数据集与同一命令）：
+
+```bash
+cd backend
+env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/before-fixed.md
+uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/before-live.md
+```
+
+两次运行会汇总到 `docs/req/8/reports/before.md`（含「固定候选」「真实生成」两节）。合入 `main` 后用上面的固定候选命令重跑，各条 `verdict` 应与合入前 before 报告一致。

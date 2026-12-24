@@ -12,6 +12,7 @@
 规则检查、裁判与 RAGAS 指标在 rag_agent.evaluation，本进程只负责取数、跑问答、上报 LangSmith。
 
 数据集默认 kb_qa_testset_100：输入字段 `Inputs`（问题），参考答案字段 `Reference Outputs`。
+也可用 --local-dataset 对仓库内 JSONL 做离线事实核验（固定候选或真实生成），此时不访问 LangSmith。
 评估器：
   - answered / has_citation / validation_passed：不需要模型的规则检查；
   - correctness：用聊天模型（或 --judge-model）对照参考答案打 0~1 分（--no-judge 关闭）；
@@ -25,6 +26,7 @@ import argparse
 import logging
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
@@ -234,6 +236,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-judge", action="store_true", help="不跑 correctness 评分")
     parser.add_argument("--no-ragas", action="store_true", help="不跑 RAGAS 指标")
     parser.add_argument("--keep-sessions", action="store_true", help="评测会话与轨迹不删除")
+    parser.add_argument("--local-dataset", default="", help="本地 JSONL 路径；出现时走离线事实核验")
+    parser.add_argument(
+        "--mode",
+        default="",
+        help="本地评测模式：fixed-candidate 或 live-agent（仅 --local-dataset 时需要）",
+    )
+    parser.add_argument(
+        "--report", default="", help="本地评测报告路径（仅 --local-dataset 时需要）"
+    )
+    parser.add_argument("--summary", default="", help="可选，汇总 before.md 的路径")
     args = parser.parse_args(argv)
     try:
         select_examples(
@@ -250,6 +262,20 @@ def main(argv: list[str] | None = None) -> int:
     env_file = resolve_env_file()
     if env_file:
         load_dotenv(env_file)
+    if args.local_dataset:
+        if args.mode not in {"fixed-candidate", "live-agent"}:
+            parser.error("--local-dataset 需要 --mode fixed-candidate 或 live-agent")
+        if not args.report:
+            parser.error("--local-dataset 需要 --report")
+        from worker.evaluation.local import run_local
+
+        summary = Path(args.summary) if args.summary else None
+        return run_local(
+            dataset=Path(args.local_dataset),
+            mode=args.mode,
+            report=Path(args.report),
+            summary=summary,
+        )
     settings = load_settings()
     gateway = ModelGateway(settings)
     runtime, embedder = build_runtime(settings, gateway)

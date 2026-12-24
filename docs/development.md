@@ -351,6 +351,17 @@ uv run python -m rag_agent.evaluation.trusted_qa
 
 结果到 LangSmith → Datasets & Experiments 查看。一次完整结果的截图见 [README「评测结果」](../README.md#评测结果)。
 
+本地事实核验不依赖 LangSmith、业务库或 BGE-M3。固定候选与真实生成的完整命令：
+
+```bash
+cd backend
+env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/before-fixed.md
+uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/before-live.md
+```
+
+未配置可用 `RAG_MODEL_CONFIG` 时，真实生成命令退出码为 0，并在 `docs/req/8/reports/before.md` 的「真实生成」节写明跳过。第 3 个 PR 的 after 报告使用同一数据集与上述同一命令。
+
+
 ## 7. 常见问题
 
 | 现象 | 原因与处理 |
