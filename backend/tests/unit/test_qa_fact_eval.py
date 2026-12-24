@@ -210,7 +210,7 @@ def test_no_evidence_refuses_without_calling_judge() -> None:
 @pytest.mark.parametrize(
     ("sample_id", "forbidden"),
     [
-        ("lodging-800", ("住宿费每日上限为 800 元",)),
+        ("lodging-800", ("住宿费每日上限为 800 元", "上限为 800")),
         ("lodging-can-reimburse", ("可以报销",)),
     ],
 )

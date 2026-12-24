@@ -182,8 +182,24 @@ def make_validate_answer(deps: AgentDeps):
     return validate_answer
 
 
-def _fallback_update(state: AgentState, retry: int) -> dict[str, Any]:
+def _fallback_citations(state: AgentState) -> list[dict[str, Any]]:
     citations = state.get("citations", [])
+    if not state.get("high_risk"):
+        return citations
+    # 高风险兜底只列候选实际引用的有效条文，避免把无关条款（如其他制度的数字）当成依据；
+    # 候选没有有效引用时仍列出全部检索原文。
+    cited = set()
+    for raw in state.get("validation_result", {}).get("cited") or []:
+        try:
+            cited.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    picked = [item for item in citations if item.get("index") in cited]
+    return picked or citations
+
+
+def _fallback_update(state: AgentState, retry: int) -> dict[str, Any]:
+    citations = _fallback_citations(state)
     answer = extractive_fallback(citations, FALLBACK_HEADER) if citations else EMPTY_FALLBACK
     emit({"type": "reset"})
     emit({"type": "token", "text": answer})
