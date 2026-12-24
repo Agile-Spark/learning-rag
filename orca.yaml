@@ -1,0 +1,4 @@
+scripts:
+  # 依赖安装：后端 uv sync（不带 --extra local，避免安装 torch），前端 npm ci。
+  setup: (cd backend && uv sync) && (cd frontend && npm ci)
+setupAgentStartupPolicy: wait-for-setup

@@ -1,0 +1,14 @@
+base_branch: main
+# 仓库根没有 Python/Node 项目；命令从仓库根执行，自行 cd 到 backend/ 或 frontend/。
+# 依赖安装由 orca.yaml 的 scripts.setup 负责（backend: uv sync，frontend: npm ci）。
+# 后端没有独立 build 步骤；前端 build（tsc -b && vite build）已包含类型检查。
+commands:
+  test: cd backend && uv run pytest
+  lint: cd backend && uv run ruff check . && uv run ruff format --check . && cd ../frontend && npm run lint && npm run typecheck
+  build: cd frontend && npm run build
+agents:
+  build: cursor
+  design: codex
+  review: claude
+approval_required_paths: [migrations/, auth/, .github/, backend/src/rag_agent/infrastructure/db/, backend/src/rag_agent/identity/, backend/src/api/admin/routers/auth.py]
+max_fix_rounds: 2
