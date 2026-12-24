@@ -18,6 +18,8 @@ _ARTICLE_NO = re.compile(r"第\d+条")
 _PAGE_NO = re.compile(r"第\d+页")
 _CLAUSE = re.compile(r"[^。！？\n]+")
 _SENTENCE_SPLIT = re.compile(r"(?<=[。！？\n])")
+_SEGMENT_SPLIT = re.compile(r"[；;]")
+_CLAIM_SPLIT = re.compile(r"[，、]|且")
 _FULLWIDTH = str.maketrans("０１２３４５６７８９％．，", "0123456789%.,")
 _NUMBER = r"\d+(?:\.\d+)?"
 
@@ -26,10 +28,20 @@ _RATIO_RE = re.compile(rf"({_NUMBER})%|百分之({_NUMBER})")
 _DAY_TYPE_RE = re.compile(rf"({_NUMBER})个?(工作日|自然日)")
 _DURATION_RE = re.compile(rf"({_NUMBER})(个月|分钟|小时|日|天|月|周)")
 _BARE_NUMBER_RE = re.compile(_NUMBER)
-_GRANTED_APPROVAL_RE = re.compile(
-    r"经.{0,8}(?:批准|审批)|(?:批准|审批)后|已(?:批准|审批)|得到(?:批准|审批)"
+_UNAPPROVED_RE = re.compile(
+    r"(?:未经|没经|没有经过|未经过|没有得到|未得到|没有获|未获)"
+    r".{0,8}(?:批准|审批)"
+    r"|(?:没有|未|没)(?:批准|审批)"
 )
-_REIMBURSE_GRANT_RE = re.compile(r"(?:可以|允许|能够|许可|可|即可)报销")
+_GRANTED_APPROVAL_RE = re.compile(
+    r"(?:获得|已获|得到).{0,8}(?:批准|审批)"
+    r"|(?<![未没])经.{0,8}(?:批准|审批)"
+    r"|(?:需要|须经|须|必须).{0,4}(?:批准|审批)"
+    r"|(?:批准|审批)(?:之后|以后|后)"
+    r"|已(?:经)?(?:批准|审批)"
+)
+_REIMBURSE_GRANT_RE = re.compile(r"(?:可以|允许|能够|许可|可|能|即可)报销")
+_POS_CAPABILITY_RE = re.compile(r"(?:可|能)(?=报销|申诉|申请|请假|咨询)")
 
 _UPPER_MARKERS = (
     "不得高于",
@@ -49,10 +61,21 @@ _LOWER_MARKERS = (
     "最低",
     "低于",
 )
-_NEG_MARKERS = ("不允许", "不可以", "不许可", "不能", "不得", "禁止", "不准", "不可", "不许")
+_NEG_MARKERS = (
+    "不允许",
+    "不可以",
+    "不许可",
+    "不能够",
+    "不能",
+    "不得",
+    "禁止",
+    "不准",
+    "不可",
+    "不许",
+    "未能",
+)
 _POS_MARKERS = ("可以", "允许", "能够", "许可")
 _APPROVAL_MARKERS = ("批准", "审批")
-_UNAPPROVED_MARKERS = ("未经批准", "没有批准", "未批准", "未经审批", "没有审批", "未审批")
 _WAIVE_APPROVAL_MARKERS = (
     "无需批准",
     "无须批准",
@@ -65,6 +88,7 @@ _WAIVE_APPROVAL_MARKERS = (
 )
 _REIMBURSE = "报销"
 _BEHAVIOR_WORDS = ("报销", "申诉", "咨询", "申请", "请假", "旷工")
+_CAPABILITY_BLOCKLIST = ("可能", "能力", "可靠", "可见", "可观", "功能", "性能")
 
 # 对象词长词优先；同组视为同一适用对象。
 _OBJECT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -154,25 +178,29 @@ def _iter_claims(answer: str, valid: list[int]) -> list[tuple[str, list[int]]]:
         if not sentence.strip():
             continue
         sentence_cites = [n for n in _citation_ids(sentence) if n in valid_set]
-        for segment in re.split(r"[；;]", sentence):
+        for segment in _SEGMENT_SPLIT.split(sentence):
             if not segment.strip():
                 continue
             segment_cites = [n for n in _citation_ids(segment) if n in valid_set]
-            segment_objects = _objects_in(_prepare(segment))
-            for part in re.split(r"[，]", segment):
+            last_objects: set[str] = set()
+            for part in _CLAIM_SPLIT.split(segment):
                 if not part.strip():
                     continue
                 part_cites = [n for n in _citation_ids(part) if n in valid_set]
                 inherited = part_cites or segment_cites or sentence_cites
-                claims.append((_with_segment_objects(part, segment_objects), inherited))
+                part_objects = _objects_in(_prepare(part))
+                if part_objects:
+                    last_objects = part_objects
+                    claims.append((part, inherited))
+                elif last_objects:
+                    claims.append((_with_objects(part, last_objects), inherited))
+                else:
+                    claims.append((part, inherited))
     return claims
 
 
-def _with_segment_objects(part: str, segment_objects: set[str]) -> str:
-    if _objects_in(_prepare(part)) or not segment_objects:
-        return part
-    # 子声明省略对象时，继承同一分句里的适用对象，避免跨条款套用否定或条件。
-    return f"{'、'.join(sorted(segment_objects))}{part}"
+def _with_objects(part: str, objects: set[str]) -> str:
+    return f"{'、'.join(sorted(objects))}{part}"
 
 
 def _citation_ids(text: str) -> list[int]:
@@ -255,6 +283,10 @@ def _units_compatible(claim: _Fact, source: _Fact) -> bool:
     return claim.kind == source.kind and claim.unit == source.unit
 
 
+def _normalize_duration_unit(unit: str) -> str:
+    return "日" if unit == "天" else unit
+
+
 def _extract_facts(text: str) -> list[_Fact]:
     facts: list[_Fact] = []
     consumed = [False] * len(text)
@@ -285,7 +317,7 @@ def _extract_facts(text: str) -> list[_Fact]:
     for match in _DAY_TYPE_RE.finditer(text):
         take(match, "day_type", float(match.group(1)), match.group(2))
     for match in _DURATION_RE.finditer(text):
-        take(match, "duration", float(match.group(1)), match.group(2))
+        take(match, "duration", float(match.group(1)), _normalize_duration_unit(match.group(2)))
     for match in _BARE_NUMBER_RE.finditer(text):
         start, end = match.span()
         if any(consumed[start:end]):
@@ -332,21 +364,31 @@ def _direction(text: str) -> str:
     return _direction_near(text, 0, len(text)) if text else ""
 
 
-def _polarity(text: str) -> str:
+def _mask_markers(text: str, markers: tuple[str, ...]) -> tuple[str, bool]:
     masked = text
-    negated = False
-    for marker in _NEG_MARKERS:
+    found = False
+    for marker in markers:
         if marker in masked:
-            negated = True
+            found = True
             masked = masked.replace(marker, " " * len(marker))
+    return masked, found
+
+
+def _polarity(text: str) -> str:
+    masked, negated = _mask_markers(text, _NEG_MARKERS)
     if negated:
         return "neg"
-    for marker in _POS_MARKERS:
-        if marker in masked:
-            return "pos"
-    if _REIMBURSE_GRANT_RE.search(masked):
+    for blocked in _CAPABILITY_BLOCKLIST:
+        masked = masked.replace(blocked, " " * len(blocked))
+    if any(marker in masked for marker in _POS_MARKERS):
+        return "pos"
+    if _POS_CAPABILITY_RE.search(masked) or _REIMBURSE_GRANT_RE.search(masked):
         return "pos"
     return ""
+
+
+def _permission_markers() -> tuple[str, ...]:
+    return _POS_MARKERS + ("可", "能")
 
 
 def _is_negation_flip(claim: str, support: str) -> bool:
@@ -354,7 +396,7 @@ def _is_negation_flip(claim: str, support: str) -> bool:
         return False
     if _requires_approval(support) and _has_granted_approval(claim):
         return False
-    claim_actions = _marker_actions(claim, _POS_MARKERS) | _reimburse_grant_actions(claim)
+    claim_actions = _marker_actions(claim, _permission_markers()) | _reimburse_grant_actions(claim)
     support_actions = _marker_actions(support, _NEG_MARKERS)
     if claim_actions and support_actions:
         return bool(claim_actions & support_actions)
@@ -364,18 +406,27 @@ def _is_negation_flip(claim: str, support: str) -> bool:
 
 
 def _reimburse_grant_actions(text: str) -> set[str]:
-    return {"报销"} if _REIMBURSE_GRANT_RE.search(text) else set()
+    masked, _ = _mask_markers(text, _NEG_MARKERS)
+    return {"报销"} if _REIMBURSE_GRANT_RE.search(masked) else set()
 
 
 def _marker_actions(text: str, markers: tuple[str, ...]) -> set[str]:
     actions: set[str] = set()
     masked = text
-    for marker in markers:
+    for blocked in _CAPABILITY_BLOCKLIST:
+        masked = masked.replace(blocked, " " * len(blocked))
+    ordered = tuple(sorted(markers, key=len, reverse=True))
+    for marker in ordered:
         start = 0
         while True:
             idx = masked.find(marker, start)
             if idx < 0:
                 break
+            if marker in {"可", "能"}:
+                nxt = text[idx + 1 : idx + 3]
+                if not any(nxt.startswith(word) for word in _BEHAVIOR_WORDS):
+                    start = idx + 1
+                    continue
             window = text[max(0, idx - 4) : idx + len(marker) + 10]
             hit = next((word for word in _BEHAVIOR_WORDS if word in window), "")
             if hit:
@@ -390,10 +441,14 @@ def _marker_actions(text: str, markers: tuple[str, ...]) -> set[str]:
     return actions
 
 
-def _has_granted_approval(text: str) -> bool:
-    if any(marker in text for marker in _UNAPPROVED_MARKERS):
-        return False
+def _is_unapproved(text: str) -> bool:
     if any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
+        return False
+    return bool(_UNAPPROVED_RE.search(text))
+
+
+def _has_granted_approval(text: str) -> bool:
+    if _is_unapproved(text) or any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
         return False
     return bool(_GRANTED_APPROVAL_RE.search(text))
 
@@ -401,7 +456,7 @@ def _has_granted_approval(text: str) -> bool:
 def _retains_approval(text: str) -> bool:
     if any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
         return False
-    if any(marker in text for marker in _UNAPPROVED_MARKERS):
+    if _is_unapproved(text):
         return True
     return _has_granted_approval(text)
 
@@ -424,9 +479,7 @@ def _grants_reimburse(text: str) -> bool:
         return False
     if any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
         return True
-    masked = text
-    for marker in _NEG_MARKERS:
-        masked = masked.replace(marker, " " * len(marker))
+    masked, _ = _mask_markers(text, _NEG_MARKERS)
     return bool(_REIMBURSE_GRANT_RE.search(masked) or _polarity(text) == "pos")
 
 
@@ -458,11 +511,11 @@ def _objects_in(text: str) -> set[str]:
 def _prepare(text: str) -> str:
     stripped = _CITATION.sub("", text)
     stripped = _LIST_NUMBER.sub("", stripped)
-    stripped = _ARTICLE_NO.sub("", stripped)
-    stripped = _PAGE_NO.sub("", stripped)
     normalized = stripped.translate(_FULLWIDTH)
-    normalized = normalized.replace(",", "").replace("，", "")
-    return re.sub(r"\s+", "", normalized)
+    collapsed = re.sub(r"\s+", "", normalized)
+    collapsed = _ARTICLE_NO.sub("", collapsed)
+    collapsed = _PAGE_NO.sub("", collapsed)
+    return collapsed.replace(",", "").replace("，", "")
 
 
 def _format_number(value: float) -> str:

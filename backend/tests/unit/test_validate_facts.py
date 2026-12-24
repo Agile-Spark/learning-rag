@@ -284,6 +284,144 @@ def test_unconditional_reimburse_synonyms_are_missing_condition() -> None:
         assert result["passed"], (answer, result)
 
 
+def test_unapproved_phrases_are_not_treated_as_granted() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    phrases = (
+        "未经领导批准可以报销",
+        "未经部门批准可以报销",
+        "未经公司审批可以报销",
+        "未得到批准可以报销",
+        "没有经过批准可以报销",
+        "没经批准可以报销",
+    )
+    for phrase in phrases:
+        answer = f"员工出差住宿费每日上限为 500 元，{phrase}。[1]"
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (answer, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+
+
+def test_granted_approval_synonyms_pass() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    phrases = (
+        "获得批准可以报销",
+        "已获批准可以报销",
+        "需要批准才可报销",
+        "须批准才可报销",
+        "批准之后可以报销",
+        "得到领导批准可以报销",
+    )
+    for phrase in phrases:
+        answer = f"员工出差住宿费每日上限为 500 元，{phrase}。[1]"
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert result["passed"], (answer, result)
+
+
+def test_bare_ke_and_neng_permission_are_detected() -> None:
+    late = "迟到超过30分钟按旷工处理，迟到不得申诉。"
+    lodging = [{"index": 1, "text": _LODGING}]
+    blocked = (
+        ("迟到超过30分钟按旷工处理，迟到可申诉。[1]", [{"index": 1, "text": late}], late),
+        ("迟到超过30分钟按旷工处理，迟到能申诉。[1]", [{"index": 1, "text": late}], late),
+        ("员工出差住宿费能报销。[1]", lodging, _LODGING),
+        ("员工出差未经批准能报销住宿费。[1]", lodging, _LODGING),
+    )
+    for answer, citations, context in blocked:
+        result = validate_answer(answer, citations, context, require_citation=True)
+        assert not result["passed"], (answer, result)
+    safe_answers = (
+        "员工出差住宿费每日上限为 500 元，可能需要说明。[1]",
+        "住宿费能力说明每日上限为 500 元，未经批准不得报销。[1]",
+        "员工出差住宿费可靠票据每日上限为 500 元，未经批准不得报销。[1]",
+    )
+    for answer in safe_answers:
+        safe = validate_answer(answer, lodging, _LODGING, require_citation=True)
+        assert safe["passed"], (answer, safe)
+
+
+def test_comma_separated_multi_object_answer_passes() -> None:
+    citations = [
+        {"index": 1, "text": _LODGING},
+        {"index": 2, "text": _TRAFFIC},
+    ]
+    result = validate_answer(
+        "员工出差住宿费每日上限为 500 元，未经批准不得报销，"
+        "市内交通补贴每日上限为 800 元，允许凭票据报销。[1][2]",
+        citations,
+        f"{_LODGING}\n{_TRAFFIC}",
+        require_citation=True,
+    )
+    assert result["passed"], result
+
+
+def test_dunhao_and_qie_cross_clause_amounts_are_rejected() -> None:
+    citations = [
+        {"index": 1, "text": _LODGING},
+        {"index": 2, "text": _TRAFFIC},
+    ]
+    blocked = (
+        "住宿费每日上限为 800 元且市内交通补贴每日上限为 800 元。[1][2]",
+        "住宿费每日上限为 800 元、市内交通补贴每日上限为 800 元。[1][2]",
+        "住宿费每日上限为 800 元且市内交通补贴凭票据报销。[1][2]",
+    )
+    for answer in blocked:
+        result = validate_answer(
+            answer, citations, f"{_LODGING}\n{_TRAFFIC}", require_citation=True
+        )
+        assert not result["passed"], (answer, result)
+    legal = validate_answer(
+        "住宿费每日上限为 500 元且市内交通补贴每日上限为 800 元。[1][2]",
+        citations,
+        f"{_LODGING}\n{_TRAFFIC}",
+        require_citation=True,
+    )
+    assert legal["passed"], legal
+
+
+def test_day_and_tian_duration_units_are_equivalent() -> None:
+    source = "报销须在费用发生后 30 日内提交。"
+    result = validate_answer(
+        "报销须在费用发生后 30 天内提交。[1]",
+        [{"index": 1, "text": source}],
+        source,
+        require_citation=True,
+    )
+    workday = validate_answer(
+        "请假须提前 3 天申请。[1]",
+        [{"index": 1, "text": "请假须提前 3 个工作日申请。"}],
+        "请假须提前 3 个工作日申请。",
+        require_citation=True,
+    )
+    assert result["passed"], result
+    assert not workday["passed"]
+
+
+def test_spaced_article_and_page_numbers_are_not_facts() -> None:
+    source = "第1条 员工出差住宿费每日上限为 500 元，未经批准不得报销。"
+    citations = [{"index": 1, "text": source}]
+    article = validate_answer(
+        "根据第 1 条，员工出差住宿费每日上限为 500 元，未经批准不得报销。[1]",
+        citations,
+        source,
+        require_citation=True,
+    )
+    page = validate_answer(
+        "员工出差住宿费每日上限为 500 元，未经批准不得报销，详见第 2 页。[1]",
+        citations,
+        source,
+        require_citation=True,
+    )
+    compact = validate_answer(
+        "根据第1 条，员工出差住宿费每日上限为 500 元，未经批准不得报销。[1]",
+        citations,
+        source,
+        require_citation=True,
+    )
+    assert article["passed"], article
+    assert page["passed"], page
+    assert compact["passed"], compact
+
+
 def test_require_citation_false_skips_fact_rules() -> None:
     citations = [{"index": 1, "text": _LODGING}]
     fallback = (
