@@ -247,4 +247,10 @@ env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../d
 uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/before-live.md
 ```
 
-两次运行会汇总到 `docs/req/8/reports/before.md`（含「固定候选」「真实生成」两节）。合入 `main` 后用上面的固定候选命令重跑，各条 `verdict` 应与合入前 before 报告一致。
+两次运行会汇总到 `docs/req/8/reports/before.md`（含「固定候选」「真实生成」两节）。合入 `main` 后用上面的固定候选命令重跑，各条 `verdict` 应与合入前 before 报告一致。before 报告继续作为对照，后续改造不得覆盖它们。
+
+第 2 个 PR 规则强化后的固定候选命令（写出 `after-pr2-fixed.md`，不改写 before 报告）：
+
+```bash
+cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-pr2-fixed.md
+```

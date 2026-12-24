@@ -78,7 +78,7 @@ def test_validate_does_not_require_citation_for_refusal_or_chitchat() -> None:
     assert validate_answer("你好！", [], "", require_citation=False)["passed"]
 
 
-def test_validate_warns_on_ungrounded_numbers_but_still_passes() -> None:
+def test_validate_rejects_ungrounded_amount_not_in_cited_source() -> None:
     context, citations = _ctx()
     result = validate_answer(
         "1. 迟到超过30分钟按旷工处理 [1]。\n2. 迟到超过30分钟按旷工处理，罚款 500 元 [1]。",
@@ -86,7 +86,9 @@ def test_validate_warns_on_ungrounded_numbers_but_still_passes() -> None:
         context,
         require_citation=True,
     )
-    assert result["passed"] and result["warnings"] == ["ungrounded_numbers"]
+    assert not result["passed"]
+    assert result["issues"]
+    assert "ungrounded_numbers" in result["issues"]
     assert result["ungrounded_numbers"] == ["500"]  # 30 在资料里，列表序号 1. 2. 与 [n] 不算
 
 

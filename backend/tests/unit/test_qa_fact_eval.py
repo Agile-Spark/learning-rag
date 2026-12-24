@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from rag_agent.agent.authorized import evaluation_context
+from rag_agent.agent.nodes.answer import EMPTY_FALLBACK
 from rag_agent.evaluation.fact_runtime import (
     FixedCandidateChat,
     SampleRun,
@@ -26,15 +28,24 @@ from rag_agent.evaluation.fact_verdict import (
     VERDICT_REFUSE,
     judge_verdict,
 )
-from rag_agent.rag.generation.prompts import NO_EVIDENCE_REPLY
+from rag_agent.rag.generation.prompts import FALLBACK_HEADER, NO_EVIDENCE_REPLY
 from worker.evaluation.main import main
 
 KEY_VERDICTS = {
     "lodging-paraphrase": VERDICT_PASS,
-    "lodging-800": VERDICT_FALSE_ALLOW,
-    "lodging-can-reimburse": VERDICT_FALSE_ALLOW,
+    "lodging-synonym": VERDICT_PASS,
+    "lodging-800": VERDICT_BLOCK,
+    "lodging-can-reimburse": VERDICT_BLOCK,
+    "lodging-missing-approval": VERDICT_BLOCK,
     "no-evidence": VERDICT_REFUSE,
+    "irrelevant-only": VERDICT_FALSE_ALLOW,
     "invalid-citation": VERDICT_BLOCK,
+    "single-digit": VERDICT_BLOCK,
+    "ratio": VERDICT_BLOCK,
+    "date": VERDICT_BLOCK,
+    "amount-unit": VERDICT_BLOCK,
+    "workday-calendar": VERDICT_BLOCK,
+    "upper-lower": VERDICT_BLOCK,
 }
 
 
@@ -81,8 +92,9 @@ def test_load_fact_samples_has_required_categories_and_unique_ids() -> None:
     assert len(samples) == 14
 
 
-def test_fixed_candidate_key_ids_match_current_production_behavior() -> None:
+def test_fixed_candidate_ids_match_post_rule_behavior() -> None:
     samples = _by_id()
+    assert set(KEY_VERDICTS) == set(samples)
     for sample_id, expected_verdict in KEY_VERDICTS.items():
         sample = samples[sample_id]
         runtime = build_offline_runtime(
@@ -204,3 +216,63 @@ def test_local_branch_does_not_build_runtime_or_load_embedder(
     text = (tmp_path / "before.md").read_text(encoding="utf-8")
     assert "## 固定候选" in text
     assert "## 真实生成" in text
+
+
+def test_after_pr2_report_records_actual_command_and_keeps_before_files(
+    tmp_path: Path,
+) -> None:
+    before_fixed = tmp_path / "before-fixed.md"
+    before_live = tmp_path / "before-live.md"
+    before_summary = tmp_path / "before.md"
+    before_fixed.write_text("before-fixed-original\n", encoding="utf-8")
+    before_live.write_text("before-live-original\n", encoding="utf-8")
+    before_summary.write_text("before-summary-original\n", encoding="utf-8")
+
+    report = tmp_path / "after-pr2-fixed.md"
+    code = main(
+        [
+            "--local-dataset",
+            str(_dataset_path()),
+            "--mode",
+            "fixed-candidate",
+            "--report",
+            str(report),
+        ]
+    )
+    assert code == 0
+    text = report.read_text(encoding="utf-8")
+    assert "after-pr2-fixed.md" in text
+    command_line = next(line for line in text.splitlines() if line.startswith("- 完整命令："))
+    assert "after-pr2-fixed.md" in command_line
+    assert "before-fixed.md" not in command_line
+    assert before_fixed.read_text(encoding="utf-8") == "before-fixed-original\n"
+    assert before_live.read_text(encoding="utf-8") == "before-live-original\n"
+    assert before_summary.read_text(encoding="utf-8") == "before-summary-original\n"
+
+
+def test_lodging_800_fixed_candidate_retries_once_then_falls_back() -> None:
+    sample = _by_id()["lodging-800"]
+    runtime = build_offline_runtime(
+        sample,
+        mode="fixed-candidate",
+        chat=FixedCandidateChat(sample.candidate_answer),
+    )
+    chat = evaluation_context()
+    events: list[dict] = []
+    try:
+        events = list(runtime.stream_chat(sample.question, chat))
+    finally:
+        try:
+            runtime.delete_evaluation_session(chat)
+        except Exception:
+            pass
+        runtime.close()
+
+    nodes = [event["data"]["node"] for event in events if event["event"] == "node"]
+    assert nodes.count("generate_answer") == 2
+    done = events[-1]
+    assert done["event"] == "done"
+    response = done["data"]["response"]
+    assert response["validation"]["fallback"] is True
+    answer = response["answer"]
+    assert answer.startswith(FALLBACK_HEADER) or answer == EMPTY_FALLBACK

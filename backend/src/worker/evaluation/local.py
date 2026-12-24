@@ -12,11 +12,10 @@ from dotenv import load_dotenv
 from rag_agent.config import DEFAULT_CHAT_MODEL, ConfigError
 from rag_agent.config.settings import resolve_env_file
 from rag_agent.evaluation.fact_report import (
-    FIXED_COMMAND,
-    LIVE_COMMAND,
     SampleRow,
     find_repo_root,
     merge_before_summary,
+    recorded_command,
     render_mode_report,
     write_mode_report,
 )
@@ -43,8 +42,8 @@ def run_local(*, dataset: Path, mode: str, report: Path, summary: Path | None) -
         logger.error("%s", exc)
         return 1
 
-    command = FIXED_COMMAND if mode == "fixed-candidate" else LIVE_COMMAND
     repo_root = find_repo_root(dataset)
+    command = recorded_command(mode, report, repo_root)
     skipped = False
     skip_reason = ""
     rows: list[SampleRow] = []

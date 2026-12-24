@@ -19,6 +19,14 @@ _ISSUE_HINTS = {
     "invalid_citation": "引用编号必须对应参考资料里已有的编号。",
     "empty_answer": "回答不能为空。",
     "ungrounded_citation": "结论必须能被所引原文支持，不要张冠李戴。",
+    "ungrounded_numbers": (
+        "回答中的金额、比例、日期或期限必须能在所引原文中找到相同数值，"
+        "其他条款里的数字不能作为依据。"
+    ),
+    "unsupported_fact": "金额单位、比例、工作日或自然日、上限或下限必须与所引原文一致。",
+    "negation_flip": "不得把原文的禁止或否定改成可以或允许。",
+    "missing_condition": "原文要求的批准等必要条件必须保留。",
+    "scope_mismatch": "结论必须针对所引条款的适用对象，不要把其他制度的数量或许可套过来。",
 }
 
 
