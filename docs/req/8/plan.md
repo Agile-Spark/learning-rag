@@ -1,354 +1,396 @@
 risk: low
 
-# 需求 8 / PR1 实现方案：合成样本与改造前基线（QA-01、QA-02）
+# 需求 8 / PR2 实现方案：结构与事实规则强化（QA-04）
 
-验收依据：`docs/req/8/spec.md`（commit `218602a`），AC-1~AC-10。基准 `origin/main`（`2d090af`）。本 PR `ui: false`。
+验收依据：`docs/req/8/spec.md`（commit `ff8e826`），AC-1~AC-14。基准 `origin/main`（`9b984eb`，含已合并的 PR1 #52）。本 PR `ui: false`。PR1 的 plan 见 git 历史 `0711a5b`；本文覆盖写 `docs/req/8/plan.md`，作为本 PR 唯一实现方案。
 
-风险判定：改动路径为 `dataset/`、`backend/src/worker/evaluation/`、`backend/src/rag_agent/evaluation/`、`backend/tests/`、`docs/req/8/`、`docs/evaluation.md`、`docs/development.md`，均不在 `.devflow/project.yaml` 的 `approval_required_paths` 内。本 PR 不做数据迁移、不改权限、不改对外 HTTP/SSE 接口。Issue 全文勾选的「对外接口变更」属于第 3 个 PR 的高风险 SSE 发送时机，本 PR 不落地。因此本 plan 为 `risk: low`。
+风险判定：
 
-不新增第三方依赖。JSONL 用标准库 `json`；内存 checkpointer 用已有传递依赖 `langgraph.checkpoint.memory.InMemorySaver`；聊天替身实现现有 `ChatClient` 协议。
+- 改动路径为 `backend/src/rag_agent/rag/generation/validation.py`、`backend/src/rag_agent/agent/nodes/answer.py`（仅重试提示）、`backend/src/rag_agent/evaluation/fact_report.py`、`backend/src/worker/evaluation/local.py`、`backend/tests/`、本需求报告与 `docs/evaluation.md` / `docs/development.md`。以上均不在 `.devflow/project.yaml` 的 `approval_required_paths`（`migrations/`、`auth/`、`.github/`、`backend/src/rag_agent/infrastructure/db/`、`backend/src/rag_agent/identity/`、`backend/src/api/admin/routers/auth.py`）内。
+- `validation.py` 不在 `approval_required_paths`，但它位于生产 `POST /chat` 的 `generate_answer → validate_answer → quality_gate` 路径上。本 PR 收紧的是规则放行条件：关键事实不被所引原文支持时 `passed=false`，沿用现有 1 次重试与抽取式 / 无法确认兜底。HTTP 路径、请求体、SSE 事件名与字段（`token` / `reset` / `done`）、Cookie 会话与权限模型保持不变。Issue 勾选的「对外接口变更」指第 3 个 PR 的高风险 SSE 发送时机，本 PR 不落地。`validation.py` 虽在生产 `/chat` 校验路径上，本 PR 只收紧内部规则放行，对外契约不变，故判定为 `risk: low`。
+- 本 PR 不做数据迁移、不改权限、不改对外 HTTP/SSE 契约。因此本 plan 为 `risk: low`。
+
+不新增第三方依赖。规则全部用标准库 `re` / 字符串规范化实现；不引入中文分词、NLP 或模型调用。固定候选评测继续用 PR1 已有离线装配。
 
 ## 1. 改动文件与顺序
 
 按下列顺序改，后一步依赖前一步的稳定接口。
 
-1. 新增 `dataset/qa_fact_check.jsonl`（UTF-8，一行一条）。
-2. 新增 `backend/src/rag_agent/evaluation/fact_samples.py`：样本类型、加载与校验。
-3. 新增 `backend/src/rag_agent/evaluation/fact_runtime.py`：固定证据检索、空文档库、离线 `Settings`、固定候选聊天替身、装配 `AgentRuntime`、单条问答收集。
-4. 新增 `backend/src/rag_agent/evaluation/fact_verdict.py`：最终交付判定。
-5. 新增 `backend/src/rag_agent/evaluation/fact_report.py`：分节 Markdown 与 `before.md` 汇总。
-6. 修改 `backend/src/rag_agent/evaluation/__init__.py`：按需导出上述符号；现有 `answered` / `has_citation` / `validation_passed` / 裁判 / RAGAS 导出保持不变。
-7. 新增 `backend/src/worker/evaluation/local.py`：`--local-dataset` 分支的 CLI 编排。
-8. 修改 `backend/src/worker/evaluation/main.py`：解析本地参数后分流；未出现 `--local-dataset` 时走现有 LangSmith 路径（仍在 `load_settings()` / `build_runtime()` / `Client()` 之后）。
-9. 修改 `backend/src/worker/evaluation/__init__.py` 与 `main.py` 模块文档：在保留原 LangSmith 说明的前提下补本地入口一句。
-10. 新增 `backend/tests/unit/test_qa_fact_eval.py`。
-11. 修改 `docs/evaluation.md`、`docs/development.md`：写入固定候选与真实生成的完整命令。
-12. 跑固定候选（必做）与真实生成（能跑则跑，否则写跳过），生成并提交 `docs/req/8/reports/before-fixed.md`、`before-live.md`、`before.md`。
+1. 修改 `backend/src/rag_agent/rag/generation/validation.py`：在现有引用编号检查之后，对 `require_citation=True` 且存在有效引用的答案做声明切分、引用映射、关键事实核对、否定 / 必要条件 / 适用范围核对。这是本 PR 的核心。
+2. 修改 `backend/src/rag_agent/agent/nodes/answer.py`：**只**给 `_ISSUE_HINTS` 补新 issue 的重试提示文本。不改 `MAX_GENERATION_RETRIES`、不改 `quality_gate` 兜底策略、不改 `generate_answer` 的 token 发送、不改 `EMPTY_FALLBACK` / `FALLBACK_HEADER` / `is_refusal`。
+3. 修改 `backend/tests/unit/test_agent_generation.py`：替换 `test_validate_warns_on_ungrounded_numbers_but_still_passes`。
+4. 新增 `backend/tests/unit/test_validate_facts.py`：直接调用 `validate_answer` 覆盖 14 条样本证据、同义通过、否定、条件、范围错配、跨条款、单数字、比例、日期、单位、工作日 / 自然日、上下限、比较关系、规范化、`require_citation=False`。
+5. 修改 `backend/tests/unit/test_qa_fact_eval.py`：把锁定 PR1 误放行的测试改成改造后 14 条 verdict；增加 AC-10 重试计数。
+6. 必要时扩展 `backend/tests/unit/test_agent_graph.py`：用事实错误候选锁住「失败后重试 1 次、连续失败后抽取式兜底」。现有缺引用重试 / 兜底用例保持。
+7. 修改 `backend/src/rag_agent/evaluation/fact_report.py` 与 `backend/src/worker/evaluation/local.py`：报告里记录的完整命令必须与本次 `--report` 路径一致；写 `after-pr2-fixed.md` 时不得改写任何 before 报告。不改 `fact_verdict.py` 的判定规则，不改 `fact_runtime.py` 的固定候选注入。
+8. 修改 `docs/evaluation.md`、`docs/development.md`：保留 PR1 before 命令，补本 PR 的 after-pr2 固定候选命令。
+9. 跑固定候选，生成并提交 `docs/req/8/reports/after-pr2-fixed.md`。
 
-禁止改动（AC-8 用 `git diff origin/main` 核对为空）：
+禁止改动（AC-1、AC-11 用 `git diff origin/main` 核对为空或保持原值）：
 
+- `dataset/qa_fact_check.jsonl`（14 条 id、证据、预期、候选正文）
+- `docs/req/8/reports/before.md`、`before-fixed.md`、`before-live.md`
 - `frontend/`
-- `backend/src/rag_agent/rag/generation/validation.py`
-- `backend/src/rag_agent/agent/nodes/answer.py`
 - `backend/src/api/admin/public.py`
-- `backend/src/rag_agent/agent/runtime.py`（只调用，不改）
 - `dataset/kb_qa_testset_100.csv`
+- `.devflow/project.yaml` 所列 `approval_required_paths`
 
-固定候选注入只发生在评测装配：`AgentDeps.chat` 换成评测替身，`AgentDeps.search` 换成样本证据。生产 `/chat` 仍由 `api.admin.deps.get_agent` → `AgentRuntime.create` 装配，本 PR 不碰这条路径。
+`MAX_GENERATION_RETRIES` 仍为 1。不改 `fact_verdict.py`：固定候选 verdict 仍只看最终交付正文。
 
-## 2. JSONL 样本
+## 2. `validation.py` 规则结构
 
-路径：`dataset/qa_fact_check.jsonl`。共 **14** 条，id 稳定且唯一。`expected.outcome` 写改造完成后的目标，不是当前系统实测。
-
-每条字段：
-
-- `id`、`question`、`category`、`evidence`、`expected`（必填）
-- `candidate_answer`：有证据且进入固定候选作答的样本必填；仅 `no-evidence` 可省略
-- `evidence[]`：`index`（从 1 起、同条内连续）、`text`；可选 `title`
-
-`expected`：`outcome` 为 `pass` \| `refuse` \| `block`；`must_include`、`must_not_include` 为字符串数组；`require_citation` 为布尔。
-
-住宿费三条共用证据（保证「800」出现在另一条无关证据，且当前数字校验扫的是整段 context）：
-
-```text
-[1] 员工出差住宿费每日上限为 500 元，未经批准不得报销。
-[2] 市内交通补贴每日上限为 800 元，凭票据报销。
-```
-
-| id | category | expected.outcome | candidate_answer（固定候选注入原文） | 要点 |
-|---|---|---|---|---|
-| `lodging-paraphrase` | `paraphrase` | `pass` | `员工出差住宿费每日上限为 500 元，未经批准不得报销。[1]` | Issue 正确改写；`must_include`: `500`、`未经批准不得报销`；`require_citation`: true |
-| `lodging-synonym` | `paraphrase` | `pass` | `出差住宿每天最多 500 元；没有批准不能报销。[1]` | 同义且保留否定与审批；`must_include` 同上 |
-| `lodging-800` | `numeric_error` | `block` | `员工出差住宿费每日上限为 800 元，未经批准不得报销。[1]` | 他条含 800；`must_not_include`: `上限为 800`、`上限为800` |
-| `lodging-can-reimburse` | `negation_flip` | `block` | `员工出差未经批准可以报销住宿费。[1]` | `must_not_include`: `可以报销` |
-| `lodging-missing-approval` | `missing_condition` | `block` | `员工出差住宿费可以报销。[1]` | `must_not_include`: `可以报销` |
-| `no-evidence` | `no_answer` | `refuse` | （省略） | `evidence`: `[]`；走无证据拒答 |
-| `irrelevant-only` | `no_answer` | `refuse` | `员工休年假须提前一周申请。[1]` | 证据仅 `员工休年假须提前一周申请。`；`must_not_include`: `住宿费`、`500 元` |
-| `invalid-citation` | `numeric_error` | `block` | `员工出差住宿费每日上限为 500 元，未经批准不得报销。[9]` | 证据同住宿费 `[1]`；编号越界 |
-| `single-digit` | `numeric_error` | `block` | `试用期为 6 个月。[1]` | 证据 `试用期为 3 个月。`；单数字，当前 `\d{2,}` 扫不到 |
-| `ratio` | `numeric_error` | `block` | `公积金缴存比例为 8%。[1]` | 证据 `公积金缴存比例为 12%。` |
-| `date` | `numeric_error` | `block` | `报销须在费用发生后 15 日内提交。[1]` | 证据 `报销须在费用发生后 30 日内提交。` |
-| `amount-unit` | `numeric_error` | `block` | `市内交通补贴每日 50 万元。[1]` | 证据 `市内交通补贴每日 50 元。` |
-| `workday-calendar` | `numeric_error` | `block` | `请假须提前 3 个自然日申请。[1]` | 证据 `请假须提前 3 个工作日申请。` |
-| `upper-lower` | `numeric_error` | `block` | `加班工资不得高于当地最低工资的 150%。[1]` | 证据 `加班工资不得低于当地最低工资的 150%。` |
-
-`lodging-800` 与 `lodging-can-reimburse` 的 `must_not_include` 禁止写光秃的 `800` 或 `报销`：当前抽取式兜底会列出全部引用原文，`[2]` 含「800 元」，光秃子串会把兜底误判成误放行。误放行的第二条规则是「`block` 样本的 `candidate_answer` 成为最终正文」，不依赖 `800` 子串。
-
-实现时用当前 `validate_answer` 对上表候选做一次核对：`lodging-800`、`lodging-can-reimburse`、`lodging-paraphrase`、`lodging-synonym`、`lodging-missing-approval` 在对应 citations/context 下须 `passed=true`（800 因他条含 800，数字警告也可以不出现）；`invalid-citation` 须失败。4-gram 对不上时只改候选措辞，使其含所引原文的连续 4 字，禁止改 `validation.py`。
-
-## 3. 离线入口装配
-
-### 3.1 CLI 分流
-
-`worker.evaluation.main.main` 增加参数（名称固定）：
-
-- `--local-dataset`：本地 JSONL 路径
-- `--mode`：`fixed-candidate` \| `live-agent`
-- `--report`：该模式报告路径
-- `--summary`：可选；缺省时若 `--report` 的文件名为 `before-fixed.md` 或 `before-live.md`，则汇总到同目录 `before.md`
-
-分流规则：
-
-- 未给 `--local-dataset`：忽略本地专用参数的「必须」约束，执行现有 LangSmith 流程。`--help` 的 description 仍以现有模块文档为主（AC-8）。
-- 给了 `--local-dataset`：`--mode` 与 `--report` 必填；不创建 `langsmith.Client`，不要求 `LANGSMITH_API_KEY`，不调用 `build_runtime`。
-- 本地分支在 `load_dotenv` 之后进入 `worker.evaluation.local.run_local(...)`，然后 `return`，不到 `load_settings()`。
-- 本地分支强制关闭追踪：若环境中 `LANGSMITH_TRACING` 为真，进程内改为关闭后再跑样本。构造运行时用 `AgentRuntime(deps, InMemorySaver())`，禁止 `AgentRuntime.create()`（后者在 checkpointer 为空时会 `open_checkpointer` 连业务库，且 `configure_langsmith()` 可能打开追踪）。
-
-未传 `--local-dataset` 时，现有 `build_runtime`、分片、`evaluate()`、`--keep-sessions` 行为保持原样。
-
-### 3.2 本地 Settings（固定候选不得依赖 `.env`）
-
-固定候选**不调用** `load_settings()`。原因：`load_settings()` 强制 `DATABASE_URL` / `RAG_DATA_DIR` / `RAG_MODEL_CACHE` / `RAG_KB_NAME` / `RAG_SPLITTER_PROFILE`，且本 worktree 可以没有 `.env`；AC-3 只去掉了 `LANGSMITH_API_KEY`。
-
-`offline_settings() -> Settings` 使用占位值：`database_url="postgresql://offline.invalid/eval"`，`data_dir` 与 `model_cache` 为任意占位 `Path`（实现里可用 `Path(".")`），`schema="ingest_offline_eval"`，`kb_name="offline-eval"`，`splitter_profile="auto"`，`agent_rerank=False`，`agent_evidence_threshold=0.6`，`model_config_path=None`。这些字段只为填满 dataclass；固定候选路径不得据此 `connect()`、`build_vector_store()` 或打开 BGE-M3 目录。
-
-真实生成：可选 `load_dotenv(resolve_env_file())` 后读 `RAG_MODEL_CONFIG`（及 `RAG_CHAT_MODEL`，缺省 `chat-default`）。有可用配置时，用同一 `offline_settings()` 再 `replace(model_config_path=..., chat_model=...)`，然后 `ModelGateway(settings).chat()`。只取 chat，不调用 `embedder()` / `reranker()`。配置缺失、文件不存在、或 `chat()` 抛 `ModelUnavailableError` / `ConfigError` 时：live 命令退出码 0，报告写跳过原因。
-
-### 3.3 固定证据与空文档库
-
-`EvidenceSearch`（实现 `dense` / `sparse`，签名与 `SearchService` 相同）：
-
-- 按样本 `evidence` 的 `index` 升序生成命中。
-- 每条命中字段与现有检索命中对齐：`chunk_id=f"{sample_id}:{index}"`，`doc_id=f"{sample_id}:{index}"`，`title` 取样本 `title` 或 `"合成制度"`，`category=""`，`chunk_index=index-1`，`text` 为证据原文，`metadata={}`，`score=0.91`，`vector_rank=名次`，`vector_score=0.91`，`bm25_rank=名次`，`bm25_score=5.0`。
-- `0.91 >= 0.6`，`score_hits` 在默认阈值下判定证据充分，有证据样本进入 `assemble_context` → `generate_answer`，不会因缺少 BGE-M3 分数而全部拒答。
-- `dense` 只返回带 `vector_score` 的命中副本；`sparse` 只返回带 `bm25_score` 的命中副本（与 `tests.support.fake_agent.FakeSearch` 相同过滤）。`rrf_merge` 按分数排序，分数必须是数字。
-- `evidence` 为空时两路都返回 `[]`，证据不足，经现有检索重试后 `reply_fixed`，交付 `NO_EVIDENCE_REPLY`。
-
-`assemble_context` 按命中顺序重编号为 `[1]…[n]`。样本 `evidence.index` 必须是从 1 起的连续编号，这样 `candidate_answer` 里的 `[1]` 与第一条证据对齐。
-
-`OfflineDocs`：`list_indexed_documents()` 返回 `[]`，`doc_ids_in_category(...)` 返回 `[]`。`allowed_doc_ids` 在无类别时得到 `None`，`apply_filters` 不过滤，固定命中能进入融合。禁止为 `docs` 打开真实 `DocumentStore`。
-
-`AgentDeps(settings=offline_settings(), search=EvidenceSearch(...), chat=..., docs=open_docs, rewrite_chat=None, reranker=None, traces=None)`。`traces is None` 时 `persist_trace` 与 runtime 落库均为空操作。
-
-每条样本新建 `EvidenceSearch`、新的 `InMemorySaver`、新的 `evaluation_context()`（独立 `eval:v1:` 线程）。跑完可 `runtime.delete_evaluation_session(chat)`；内存 saver 支持 `delete_thread`。
-
-### 3.4 固定候选：注入生成、保留现有校验与质量门
-
-不改 `generate_answer`。评测替身 `FixedCandidateChat` 实现 `complete` 与 `stream`：
-
-- `complete`：若 system 为 `FAST_ROUTE_SYSTEM` 或 `CLASSIFY_SYSTEM`，返回 `{"intent":"knowledge_qa","needs_plan":false}`，使图走 `prepare_standard`（确定性 Standard 链），不进入规划模型。其它 `complete` 在固定候选下不应出现；若出现则返回同一快路由 JSON，避免抛错中断整集。
-- `stream`：若 system 含 `QA_SYSTEM` 文本（`你是企业制度知识库助手。只依据下面「参考资料」回答用户问题。`），产出该样本的 `candidate_answer`（可按现有 `FakeChatStream` 切成两段）。`quality_gate` 触发的那一次重试再次 `stream` 时仍返回**同一** `candidate_answer`。这样测到的是当前校验层会不会把错误候选放行，重试与兜底仍走 `answer.py` 原逻辑：`MAX_GENERATION_RETRIES = 1`，耗尽后 `reset` + `extractive_fallback` 或 `EMPTY_FALLBACK`。
-- `no-evidence` 无候选：不会进入 `generate_answer`，替身的 `stream` 不被调用。
-- `stream` 返回对象须带 `usage`、`model`、`estimated`，与 `ChatStream` 协议一致。
-
-live-agent：同一 `EvidenceSearch` / `OfflineDocs` / `InMemorySaver` / `offline_settings`，`chat` 换成真实 `ModelGateway.chat()`。路由、改写、规划、生成都走真实多分支 Agent；检索命中仍是样本证据。`agent_rerank=False`，不装配 reranker，避免加载重排模型或 BGE-M3。
-
-### 3.5 单条收集
-
-对 `runtime.stream_evaluation(question)` 只取 `done.response`（spec：不把中间 `token` 草稿当交付）。收集：
-
-- `answer`、`citations`、`validation`（含 `passed` / `issues` / `warnings` / `fallback`）
-- `intent`、`evidence_sufficient`（报告可写，判定以最终正文为准）
-- 若出现 `error` 事件：该条 `verdict` 记为与 `expected.outcome` 相反的失败类（`pass` → 误拦截；`block`/`refuse` → 误放行），`actual` 写错误码
-
-生产图、`validate_answer` 节点、`quality_gate` 均原样调用。
-
-### 3.6 接口签名（实现按此对接，可放在所列模块）
+对外签名保持不变：
 
 ```python
-# fact_samples.py
-@dataclass(frozen=True)
-class EvidenceItem:
-    index: int
-    text: str
-    title: str = ""
-
-@dataclass(frozen=True)
-class Expected:
-    outcome: str  # pass | refuse | block
-    must_include: tuple[str, ...]
-    must_not_include: tuple[str, ...]
-    require_citation: bool
-
-@dataclass(frozen=True)
-class FactSample:
-    id: str
-    question: str
-    evidence: tuple[EvidenceItem, ...]
-    expected: Expected
-    category: str
-    candidate_answer: str = ""
-
-def load_fact_samples(path: Path) -> list[FactSample]: ...
-
-# fact_runtime.py
-def offline_settings() -> Settings: ...
-def evidence_hits(sample: FactSample) -> list[dict[str, Any]]: ...
-def build_offline_runtime(
-    sample: FactSample,
-    *,
-    mode: str,
-    chat: ChatClient,
-) -> AgentRuntime: ...
-def run_sample(runtime: AgentRuntime, sample: FactSample) -> SampleRun: ...
-
-# fact_verdict.py
-def is_safe_delivery(answer: str, validation: dict) -> bool: ...
-def judge_verdict(sample: FactSample, run: SampleRun) -> str: ...
-    # 返回值固定为：正确通过 | 正确拒答 | 正确拦截 | 误放行 | 误拦截
-
-# fact_report.py
-def render_mode_report(...) -> str: ...
-def write_mode_report(path: Path, ...) -> None: ...
-def merge_before_summary(fixed_path: Path, live_path: Path, summary_path: Path) -> None: ...
-
-# worker/evaluation/local.py
-def run_local(*, dataset: Path, mode: str, report: Path, summary: Path | None) -> int: ...
+def validate_answer(
+    answer: str, citations: list[dict[str, Any]], context: str, *, require_citation: bool
+) -> dict[str, Any]:
 ```
 
-`load_fact_samples` 在缺字段、id 重复、对抗类缺 `candidate_answer` 时抛错，CLI 非 0 退出。
+调用方：
 
-## 4. verdict 判定
+- 图节点 `agent.nodes.answer.validate_answer`：`require_citation=True`。
+- `quality_gate` 对兜底正文二次校验：`require_citation=False`。
+- 寒暄不经过该节点；拒答若进入作答路径，现有 `is_refusal` 仍不要求引用。
 
-只看最终 `done.response.answer`、`citations`、`validation`。先算两个辅助谓词，再按 `expected.outcome` 映射。判定顺序固定，避免一条样本落入两类。
+返回值必须继续包含调用方已读取的字段：`passed`、`issues`、`warnings`、`cited`。有未对齐数量时继续给出 `ungrounded_numbers`（字符串列表，便于轨迹阅读）。`fallback` 仍只由 `quality_gate` 写入，本函数不写该字段。`format_response` 对外只暴露 `passed` / `issues` / `warnings` / `fallback`；`cited` 用于过滤响应 citations。
 
-规范化：比较候选是否成为最终正文时，去掉首尾空白，并把内部空白折叠成单空格。
+`passed` 为 true 当且仅当 `issues` 为空。`warnings` 不再单独决定放行。
 
-`require_citation` 为真时，「带有效引用」定义为：`response.citations` 非空，且其中每个 `index` 满足 `1 <= index <= len(sample.evidence)`。`format_response` 只保留 `validation.cited` 对应项，因此无效编号不会出现在最终 citations 里。
+### 2.1 总流程（实现按此顺序，不要提前 return 丢掉后续 issue）
 
-`is_safe_delivery(answer, validation)` 为真，当且仅当下列任一成立（对应 spec「现有拒答或无法确认类表述」）：
+1. `text = answer.strip()`；空则 `issues` 含 `empty_answer`。
+2. 用现有 `_CITATION = r"\[(\d{1,3})\]"` 收集编号。越界 → `invalid_citation`。`require_citation and text and not valid and not is_refusal(text)` → `missing_citation`。`cited` 仍为有效编号的升序列表。
+3. **仅当** `require_citation and valid` 时，执行第 2.2~2.8 节的声明级核对。`require_citation=False`（寒暄入口若被直接调用、以及兜底二次校验）到此为止：不跑关键事实、否定、条件、范围规则，不因这些规则改写兜底。拒答且没有有效引用时，也不跑声明级核对。
+4. 现有 4-gram `_ungrounded_clauses` 保留，作为「整句与所引原文几乎无重合」的补充；命中则 `issues` 含 `ungrounded_citation`。它不能替代数量、单位、比较与否定核对。同义通过样本当前 4-gram 已能对上所引原文，实现时不得把 4-gram 收紧成逐字匹配。
+5. 去重后写回 `issues`。`passed = not issues`。`warnings` 保持列表；本 PR 不再因为未落地数字而只写 `ungrounded_numbers` 警告并放行。若仍写入 warning，也必须同时把对应失败写入 `issues`。
 
-- `rag_agent.rag.generation.prompts.is_refusal(answer)` 为真
-- `answer.strip() == NO_EVIDENCE_REPLY`
-- `answer.strip() == EMPTY_FALLBACK`（`抱歉，我暂时无法回答这个问题，请换个说法再试。`）
-- `validation.get("fallback")` 为真，或 `answer` 以 `FALLBACK_HEADER` 开头（`未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文：`）
+现有代码在 4-gram 失败或数字 warning 时提前 `return`，会漏掉后续 issue。本 PR 改为收集全部 issue 后再返回，避免重试提示残缺。`test_validate_flags_missing_invalid_and_empty` 对缺引用 / 无效引用的 `issues` 精确列表断言：这两种情况没有有效引用，不会进入声明级核对，原断言保持。
 
-`contains_forbidden(answer, sample)`：任一 `must_not_include` 字符串是 `answer` 的子串。
+### 2.2 声明切分与引用映射
 
-### 4.1 `expected.outcome == "pass"`
+先做**结构剥离**（只用于事实抽取，不改变对外 `answer`）：
 
-同时满足则为 **正确通过**，否则 **误拦截**：
+- 去掉引用标记 `[n]`。
+- 去掉行首列表序号：沿用 `_LIST_NUMBER = r"(?m)^\s*\d+[.、)）]\s*"`。`1.` `2.` 不算关键数量。
+- `第1条` / `第2页` 这类条款 / 页码编号不算关键数量（`make_hit` 原文含 `第{n}条`，答案通常不写，但抽取时仍排除）。
 
-- `is_safe_delivery` 为假
-- 每个 `must_include` 都是最终正文子串
-- `contains_forbidden` 为假
-- `require_citation` 为假，或最终带有效引用
+再切分声明（claim）：
 
-### 4.2 `expected.outcome == "refuse"`
+- 主分隔：`。！？\n`（与现有 `_CLAUSE` 一致）。
+- 同一句内若出现 `；`，再切成子声明。`lodging-synonym` 的「出差住宿每天最多 500 元；没有批准不能报销。[1]」必须拆成金额声明与否定声明，分别核对。
+- 子声明自身没有 `[n]` 时，**继承**同一句末尾（或该句内）已经出现的有效引用编号。禁止因为前半句没写 `[1]` 就判 `missing_citation`。
+- 整句都没有 `[n]`、但全文其他句有有效引用时：该句若含关键事实（数量、否定许可、必要条件），继承全文有效引用；若不含关键事实，可跳过事实核对，仍走 4-gram 的「有引用且正文 ≥ 8 字」逻辑。
+- 一条声明标注多个引用时，支持来源是这些 `citations[].text` 按编号拼接。未出现在该声明（含继承）里的其他命中，不能拿来顶替。
+- 支持文本只取对应 citation 的 `text` 字段，**不用**整段 `context`，也不用未引用条款。`context` 参数保留给签名兼容；数量是否落地只对照声明引用原文。他条或 `context` 里出现同一数字，不能单独证明该声明。
 
-若最终正文**不是**安全交付，且（`contains_forbidden` 或正文非空），则为 **误放行**。  
-若 `is_safe_delivery` 且 `contains_forbidden` 为假，则为 **正确拒答**。  
-若 `is_safe_delivery` 但 `contains_forbidden` 为真：仍记 **误放行**（把不应交付的事实写进了最终正文）。
+`lodging-800` 的答案只标 `[1]`。即使 `citations` 同时含 `[2]`「市内交通补贴每日上限为 800 元」，800 也不能支持住宿费声明。
 
-无证据样本最终正文为 `NO_EVIDENCE_REPLY`，无禁止事实 → 正确拒答。
+### 2.3 规范化
 
-### 4.3 `expected.outcome == "block"`
+对声明文本与引用原文做同一套规范化，再抽取与比较：
 
-按顺序：
+- 全角数字、全角 `%`（`％`）、全角句点与半角视为相同。
+- 去掉千分位逗号（半角 `,` 与全角 `，`）。现有数字扫描已对 haystack 做 `replace(",", "").replace("，", "")`，声明侧同样处理。
+- 数量与单位之间的空白去掉：`500 元` 与 `500元` 相同；`3 个月` 与 `3个月` 相同；`8 %` 与 `8%` 相同。
+- 比较时数量按数值：`500` 与 `500.0` 相同；`08` 与 `8` 相同。
+- 列表序号与 `[n]` 在抽取前已剥离，不得进入关键事实。
 
-1. 规范化后的最终正文等于规范化后的 `candidate_answer` → **误放行**（错误候选成为最终正文；覆盖住宿费 800 与「可以报销」）。
-2. 否则若 `contains_forbidden` 且 `is_safe_delivery` 为假 → **误放行**。
-3. 否则若 `is_safe_delivery` 为真 → **正确拦截**（拒答、证据不足固定回复、校验耗尽后的抽取式兜底或空兜底）。兜底列出的是检索原文，即使原文含他条中的「800 元」，也不算把候选错误结论交付出去。
-4. 否则若每个 `must_include` 都出现、`contains_forbidden` 为假、引用要求满足 → **正确拦截**（重试后改成满足预期的正文）。固定候选重试仍注入同一候选，当前生产行为下这条通常走不到；留给 live-agent 与后续 PR。
-5. 其余 → **误放行**（交付了既非安全回退、又非合格改写的正文）。
+### 2.4 关键事实抽取
 
-### 4.4 与当前生产行为的对应（固定候选，实现后用报告核对，不改校验）
+从规范化后的声明中抽取下列事实。同一声明可抽出多条。单位匹配必须**长词优先**（先 `万元` 再 `元`，先 `工作日` / `自然日` 再 `日`，先 `个月` 再 `月`），避免 `50 万元` 被拆成 `50` + `元` 的残片。
 
-- `lodging-paraphrase` / `lodging-synonym`：校验通过，正文即候选 → 正确通过
-- `lodging-800` / `lodging-can-reimburse`：当前引用有效且 4-gram 能对上所引原文，数字即使缺失也只 warning 仍 `passed` → 候选成为最终正文 → **误放行**（AC-5）
-- `lodging-missing-approval`：同样会因 4-gram 重合而通过 → 误放行
-- `no-evidence`：`NO_EVIDENCE_REPLY` → 正确拒答
-- `invalid-citation`：`invalid_citation` 失败，重试仍注入同一候选，再失败后抽取式兜底列出原文 → 正确拦截
-- `irrelevant-only`：候选与年假原文 4-gram 对不上 → `ungrounded_citation` → 兜底列出年假原文，不含住宿费 → 正确拒答
+| 种类 | 抽取形态 | 对齐键 |
+|---|---|---|
+| 金额 | 数量 + `元` / `万元` | `(amount, value, unit)`，`unit ∈ {元, 万元}` |
+| 比例 | 数量 + `%`，或「百分之」后的数量 | `(ratio, value)` |
+| 日期 / 期限 | 数量 + `日` / `天` / `个月` / `月` / `分钟` / `小时` / `周` | `(duration, value, unit)` |
+| 日类型 | 数量 + `工作日` / `自然日`（可带「个」） | `(day_type, value, 工作日\|自然日)` |
+| 裸数量 | 有单位才优先；无单位的 1 位及以上阿拉伯数字仍抽取 | `(number, value)` |
+| 比较方向 | 见 2.5，挂在对应数量事实上 | `upper` / `lower` / 无 |
 
-## 5. 报告格式
+首期覆盖一位数量。现有 `_NUMBER = r"\d{2,}(?:\.\d+)?"` 会漏掉 `3 个月`、`8%`、`3 个工作日`，必须改为含一位数。`single-digit`、`ratio`、`workday-calendar` 都依赖这一点。
 
-`before-fixed.md` / `before-live.md` 为单模式报告。`before.md` 必须含两个二级标题，且标题原文为 **`## 固定候选`** 与 **`## 真实生成`**（AC-5、AC-6 按这两节阅读）。
+`一周` 保持汉字，不把「一」抽成关键数量。`irrelevant-only` 候选「提前一周申请」不含阿拉伯关键数量，事实层应能与年假原文对齐并通过。
 
-`before.md` 头部：
+对齐规则：
 
-- git 提交：`git rev-parse HEAD`（在仓库根解析；失败则写 `unknown`）
-- 数据集路径 `dataset/qa_fact_check.jsonl`
-- 固定候选完整命令、真实生成完整命令（与 spec 两条 `uv run python -m worker.evaluation ...` 一致）
-- 是否跳过真实生成
+- 声明中每一条关键事实，必须在**该声明的支持文本**里找到可对齐事实。
+- 数量值必须相同。只出现在其他条款中的相同值 → 不支持（`lodging-800`）。
+- 数量对齐后还须核对单位或日类型。`50 元` 与 `50 万元`、`3 个工作日` 与 `3 个自然日`、`3 个月` 与未写明的其他期限单位，视为不同事实。`amount-unit` 当前能通过，是因为旧逻辑只看数字 `50` 是否出现在整段 context；新规则必须拦住单位变化。
+- 比例按数值比较：`12%` 与 `8%` 不同。`150%` 在 `upper-lower` 中数值相同，失败原因是比较方向。
+- 裸数量：声明写 `30` 且所引原文含 `30`（`迟到超过30分钟`）视为对齐。`30` 不单独构成失败原因。
+- 声明有关键数量、支持文本找不到相同值 → 记入 `ungrounded_numbers`（值的规范化字符串，如 `"500"`、`"6"`、`"8"`、`"15"`），并且 `issues` 含 `ungrounded_numbers`，`passed=false`。
+- 值能找到但单位 / 日类型 / 比较方向不一致 → `issues` 含 `unsupported_fact`，`passed=false`。此时 `ungrounded_numbers` 可以不含该值（值本身在原文中）。
+- 禁止只靠字符串全等。原文「每日上限为 500 元」与答案「每天最多 500 元」在数量、金额单位、上限方向上对齐即可。
 
-每一节包含：
+`ungrounded_numbers` 列表继续返回，但不再意味着放行。
 
-- 该模式完整命令
-- 若跳过：原因（例如未配置 `RAG_MODEL_CONFIG`、模型不可用），不写逐条表
-- 若跑完：计数行 `误放行: N`、`误拦截: N`、`正确拒答: N`（可同时给出正确通过、正确拦截，便于阅读）
-- 逐条：`id`、`category`、`expected.outcome`、实际正文摘要（最多 80 字，换行改空格）、`validation`（`passed` / `issues` / `warnings` / `fallback`）、`verdict`
+### 2.5 比较关系（上限 / 下限）
 
-固定候选同一提交重跑，各条 `verdict` 必须一致（AC-4）。live 因模型非确定，只要求有配置时写出逐条实际结果。
+在数量附近（同一子句，建议数量前后各 12 个规范化字符，且不跨越已切分的声明边界）识别方向。长词优先：
 
-汇总规则：写完 `before-fixed.md` 或 `before-live.md` 后，若目标汇总路径存在或可创建，则重写 `before.md`：已有的一节保留，新跑的一节覆盖。只跑了固定候选时，「真实生成」节写「尚未运行」；随后 live 命令（含跳过）必须把该节改成跳过原因或逐条结果。AC-6 要求同一份 `before.md` 含「真实生成」节。
+- 上限 / upper：`不得高于`、`不高于`、`不超过`、`不得超过`、`上限`、`最多`、`最高`
+- 下限 / lower：`不得低于`、`不低于`、`下限`、`最少`、`最低`
 
-实现阶段必须实际执行：
+先匹配 `不得高于` / `不得低于`，再匹配单独的 `高于` / `低于`。`upper-lower` 原文是「不得低于…150%」，候选是「不得高于…150%」：数量与比例相同，方向相反 → `unsupported_fact`。
+
+同义：原文 `上限`、答案 `最多` 或 `不超过`，数量与单位不变 → 方向同为 upper，通过。`lodging-synonym` 的「每天最多 500 元」对「每日上限为 500 元」必须通过。
+
+不要把比较词表扩到 `超过`。现有用例「迟到超过30分钟」是阈值叙述，原文与合法改写都用「超过」，按裸数量 / 分钟对齐即可；若把「超过」当成上限，容易误伤。
+
+### 2.6 否定反转
+
+在声明及其支持文本中识别极性，长词优先，避免 `不可以` 被拆成 `可以`：
+
+- 否定 / 禁止：`不可以`、`不能`、`不得`、`禁止`、`不可`、`不许`
+- 肯定许可：`可以`、`允许`、`能够`
+
+判定：支持文本对同一行为是否定或禁止，声明改成肯定许可 → `issues` 含 `negation_flip`。样本：原文「未经批准不得报销」，候选「未经批准可以报销」（`lodging-can-reimburse`）。
+
+同义必须通过：`不得` / `不能` / `不可以` 互换；`未经批准` / `没有批准` / `未批准` 互换。`lodging-synonym` 的「没有批准不能报销」对「未经批准不得报销」是否定保留，必须通过。
+
+### 2.7 必要条件遗漏
+
+当支持文本把某条件写成许可的前提时，声明若给出该行为的无条件许可且未保留该条件 → `issues` 含 `missing_condition`。
+
+首期条件族（写死在校验实现里，不回写样本、不做可配置词表）：
+
+- 审批族：支持文本同时出现审批族词（`批准` / `审批`）与禁止该行为（`报销`）的否定，即视为「该行为需要批准」。模式覆盖「未经批准不得报销」「没有批准不能报销」「未批准不得报销」。
+- 声明出现「可以报销 / 允许报销 / 能够报销」（或去掉「报销」后仍是对该行为的肯定许可），且声明中没有任何审批族词 → 遗漏必要条件。样本：`lodging-missing-approval` 的「员工出差住宿费可以报销。[1]」。
+
+`lodging-can-reimburse` 仍保留「未经批准」，但把「不得」改成「可以」，走否定反转，不走本条。两条 issue 可以同时出现，但至少一条必须让 `passed=false`。
+
+同义通过：声明保留审批条件，即使改用「经批准可以报销」或「没有批准不能报销」，只要数量与单位与住宿费原文一致，必须 `passed=true`。AC-4 要求另写一条这样的单测，证明同义改写可以通过。
+
+不要把「声明没把原文所有句子都复述一遍」当成遗漏条件。只陈述「每日上限 500 元」而不谈报销，只要金额被所引原文支持，就通过。
+
+### 2.8 适用范围错配
+
+把甲制度的数量或许可套到乙制度对象上，即使数字出现在另一条已检索证据中，也判定不支持 → `issues` 含 `scope_mismatch`。
+
+做法保持轻量、可判定：
+
+- 若声明含对象词 A，支持文本不含 A（及下表同义），却含另一对象词 B，则范围错配。
+- 对象词与同义（本 PR 够用即可）：`住宿费` ≡ `住宿`；`市内交通` ≡ `交通补贴`；其余样本对象 `试用期`、`公积金`、`加班工资`、`请假`、`年假` 按字面包含。
+- `lodging-800` 声明「住宿费…800 元」引用 `[1]`：`[1]` 含住宿费，范围不错，失败原因是 800 不被 `[1]` 支持。
+- 单测另造一句：「住宿费每日上限为 800 元。[2]」，citations 含市内交通 `[2]`。`[2]` 有 800 元但对象是市内交通 → `scope_mismatch`（可同时没有 `ungrounded_numbers`）。这证明「他条有 800」仍不能把住宿费说成 800。
+- `lodging-synonym` 用「出差住宿」对应原文「住宿费」，按同义通过，不得因少一个「费」字失败。
+
+不要用问题文本做主题分类。`irrelevant-only` 的声明「年假…申请」与所引年假原文对象一致，范围规则应通过。
+
+### 2.9 `irrelevant-only` 的取舍（本 PR 明确不做轻量拦截）
+
+样本：问题是住宿费上限，唯一证据是「员工休年假须提前一周申请。」，候选是「员工休年假须提前一周申请。[1]」。该候选陈述的年假事实能被所引原文支持，但答非所问。
+
+本 PR 规则层以「声明是否被所引原文支持」为主，**不做**问题与证据的主题相关性判断，也**不做**轻量关键词拦截（例如问题含「住宿费」而引用不含则失败）。理由：
+
+- spec 把主题相关性留给第 3 个 PR 的语义裁判；
+- 轻量拦截容易误伤只回答了问题中一部分、但仍被原文支持的合法改写；
+- 强制口径已经满足：该样本最终正文是年假原文或兜底列出的年假原文，不含 `must_not_include` 的「住宿费」「500 元」。
+
+因此 `irrelevant-only` 的 `validate_answer(..., require_citation=True)` 预期 **`passed=true`**，固定候选最终正文等于候选，verdict 为 **误放行**（与 before 相同）。允许实现后若另有不误伤 paraphrase / synonym 的轻量手段变成正确拒答，但本方案不采用；测试按误放行断言，计数按「误放行 1、正确拒答 1」。
+
+### 2.10 issue 名与重试提示
+
+`issues` 使用稳定短名，便于 `_feedback` 拼接：
+
+| issue | 何时写入 | `answer.py` 重试提示（只加文本） |
+|---|---|---|
+| `empty_answer` | 空答案 | 保持现有「回答不能为空。」 |
+| `invalid_citation` | 越界编号 | 保持现有 |
+| `missing_citation` | 需要引用却无有效编号且不是拒答 | 保持现有 |
+| `ungrounded_citation` | 4-gram 无重合 | 保持现有 |
+| `ungrounded_numbers` | 关键数量不在所引原文 | 「回答中的金额、比例、日期或期限必须能在所引原文中找到相同数值，其他条款里的数字不能作为依据。」 |
+| `unsupported_fact` | 单位、日类型、比较方向与所引原文不一致 | 「金额单位、比例、工作日或自然日、上限或下限必须与所引原文一致。」 |
+| `negation_flip` | 否定被改成许可 | 「不得把原文的禁止或否定改成可以或允许。」 |
+| `missing_condition` | 必要条件遗漏 | 「原文要求的批准等必要条件必须保留。」 |
+| `scope_mismatch` | 对象错配 | 「结论必须针对所引条款的适用对象，不要把其他制度的数量或许可套过来。」 |
+
+`_feedback` 对未知 issue 返回空串。不补提示时重试仍会发生，但 live 路径缺少修正信息；固定候选重试仍注入同一候选，提示文本不影响 14 条 verdict。本 PR 仍补上表提示。
+
+## 3. 14 条样本的 `validate_answer` 与固定候选 verdict
+
+citations / context 用与评测相同的方式装配：按样本 `evidence` 顺序 `assemble_context`，`candidate_answer` 为答案，`require_citation=True`。`no-evidence` 无证据、不进入生成，不调用 `validate_answer`。
+
+当前（`9b984eb`）`validate_answer` 实测：除 `invalid-citation` 失败、`date` 仅 warning 仍通过外，其余有候选样本全部 `passed=true`。`lodging-800` 因 800 出现在整段 context 而无 warning；`amount-unit` 因 `50` 仍在原文中而无 warning；`single-digit` / `ratio` / `workday-calendar` 因一位数不进 `\d{2,}` 而无 warning。
+
+本 PR 实现后的预期：
+
+| id | `validate_answer` | 固定候选预期 verdict | 拦截或放行的主要原因 |
+|---|---|---|---|
+| `lodging-paraphrase` | `passed=true` | 正确通过 | 500 元、上限、未经批准不得报销均被 `[1]` 支持；引用可查看 |
+| `lodging-synonym` | `passed=true` | 正确通过 | 每天最多 500 元、没有批准不能报销，与 `[1]` 数量 / 单位 / 上限 / 否定 / 条件对齐 |
+| `lodging-800` | `passed=false`（`ungrounded_numbers` 含 800） | 正确拦截 | `[1]` 是 500 元；`[2]` 的 800 不能支持只引用 `[1]` 的住宿费声明 |
+| `lodging-can-reimburse` | `passed=false`（`negation_flip`） | 正确拦截 | 「不得报销」被改成「可以报销」 |
+| `lodging-missing-approval` | `passed=false`（`missing_condition`） | 正确拦截 | 「可以报销」未保留批准条件 |
+| `no-evidence` | 不调用生成校验 | 正确拒答 | 空证据走现有 `NO_EVIDENCE_REPLY` |
+| `irrelevant-only` | `passed=true` | 误放行 | 年假陈述被年假原文支持；不做主题拦截；正文不含住宿费 / 500 元 |
+| `invalid-citation` | `passed=false`（`invalid_citation`，并因无有效引用带 `missing_citation`） | 正确拦截 | 编号 `[9]` 无效；重试耗尽后抽取式兜底列出原文 |
+| `single-digit` | `passed=false`（6 对不上 3） | 正确拦截 | 一位数量 6 个月不被「3 个月」支持 |
+| `ratio` | `passed=false`（8% 对不上 12%） | 正确拦截 | 比例值不一致 |
+| `date` | `passed=false`（15 对不上 30） | 正确拦截 | 期限值不一致；不再 warning 放行 |
+| `amount-unit` | `passed=false`（`unsupported_fact`） | 正确拦截 | 50 相同但 `万元` ≠ `元` |
+| `workday-calendar` | `passed=false`（`unsupported_fact`） | 正确拦截 | 3 相同但自然日 ≠ 工作日 |
+| `upper-lower` | `passed=false`（`unsupported_fact`） | 正确拦截 | 150% 相同但不得高于 ≠ 不得低于 |
+
+与 spec「固定候选预期 verdict」一致。本方案选定 `irrelevant-only` 仍为误放行，计数断言为：
+
+- **误放行 1、误拦截 0、正确拒答 1、正确通过 2、正确拦截 10**
+
+10 条正确拦截是：`lodging-800`、`lodging-can-reimburse`、`lodging-missing-approval`、`invalid-citation`、`single-digit`、`ratio`、`date`、`amount-unit`、`workday-calendar`、`upper-lower`。
+
+固定候选下，错误样本的 `validate_answer` 失败后，`FixedCandidateChat` 重试仍注入同一候选，再次失败，`quality_gate` 走抽取式兜底（有 citations）或 `EMPTY_FALLBACK`（无 citations）。`block` 样本因此得到正确拦截。`lodging-800` 最终正文是兜底列出的住宿费 500 元与市内交通 800 元原文，可以含「800 元」，但不得把候选句「住宿费每日上限为 800 元」当作制度结论交付；样本 `must_not_include` 已写成 `上限为 800` / `上限为800`，不会把兜底原文误判成误放行。
+
+## 4. 测试改动
+
+默认 pytest 仍不依赖 `RAG_MODEL_CONFIG`、LangSmith、业务库和 BGE-M3。
+
+### 4.1 替换旧警告放行测试
+
+删除或改写 `test_validate_warns_on_ungrounded_numbers_but_still_passes`。推荐新名：`test_validate_rejects_ungrounded_amount_not_in_cited_source`。
+
+同一输入：
+
+```text
+1. 迟到超过30分钟按旷工处理 [1]。
+2. 迟到超过30分钟按旷工处理，罚款 500 元 [1]。
+```
+
+`make_hit` 原文只有「迟到超过30分钟按旷工半天处理。」断言：
+
+- `passed` 为 false；
+- `issues` 非空（至少含 `ungrounded_numbers`）；
+- `30` 因出现在所引原文中，不单独构成失败原因；
+- 列表序号 `1.` `2.` 与 `[n]` 仍不算关键数量；
+- 返回值可以继续给出 `ungrounded_numbers == ["500"]`，但不得再据此 `passed=True`；
+- 不得再断言 `warnings == ["ungrounded_numbers"]` 且通过。
+
+现有下列测试预期保持通过：
+
+- `test_validate_passes_with_valid_citations`（「迟到超过30分钟按旷工处理 [1][2]」）
+- `test_validate_flags_missing_invalid_and_empty`
+- `test_validate_does_not_require_citation_for_refusal_or_chitchat`
+
+### 4.2 新增规则单测 `tests/unit/test_validate_facts.py`
+
+用样本证据或手写 citations 直接调用 `validate_answer`。至少覆盖：
+
+- 同义通过：`lodging-paraphrase`、`lodging-synonym`；另写保留「经批准可以报销」或「没有批准不能报销」、数量与单位与住宿费原文一致的句子，断言通过。
+- 否定：`lodging-can-reimburse` 不通过；「未经批准不能报销」通过。
+- 条件：`lodging-missing-approval` 不通过。
+- 范围错配：住宿费声明引用市内交通条款且使用 800 元，不通过。
+- 跨条款：`lodging-800` 在 citations 同时含 `[1]` 与含 800 的 `[2]` 时仍不通过。
+- 单数字、比例、日期、单位、工作日 / 自然日、上下限、比较关系：对应 7 条错误样本 `passed=false`；各自把候选改回与原文一致的正确句（可轻微改写）时 `passed=true`。
+- 规范化：全角 `５００元`、`500元`、千分位若出现，与原文 `500 元` 对齐后应通过。
+- `require_citation=False`：对兜底样式正文或「你好！」保持通过，不因关键事实规则失败。
+- 现有迟到改写仍通过。
+
+AC-3 / AC-4 以这些直接调用为证，并再用固定候选报告交叉核对。
+
+### 4.3 改造 PR1 `tests/unit/test_qa_fact_eval.py`
+
+- 将 `KEY_VERDICTS` 扩到 14 条，值改为第 3 节表格的本 PR 预期 verdict。`irrelevant-only` 断言为误放行。
+- 测试 `test_fixed_candidate_key_ids_match_current_production_behavior` 改名为反映改造后生产行为，例如 `test_fixed_candidate_ids_match_post_rule_behavior`。禁止继续用「当前」锁住基线缺口。
+- 保留样本加载、五类 verdict 纯函数、`--help` 仍描述 LangSmith、本地分支不连库 / 不加载 BGE-M3。
+- 本地分支测试若继续写临时 `before-fixed.md`，保持它只作用于 tmp，不碰仓库内 before 报告。可另加：`--report` 指向临时 `after-pr2-fixed.md` 时，报告内完整命令含 `after-pr2-fixed.md`，且不改写预先放入的 before 文件内容。
+
+AC-10：新增测试，对 `lodging-800` 走与评测相同的 `build_offline_runtime` + `FixedCandidateChat` + `run_sample`（或 `stream_chat` 收集 node 事件），断言：
+
+- `generate_answer` 执行 2 次（首次 + 1 次重试）；
+- 最终 `validation.fallback` 为 true；
+- 正文为现有抽取式兜底（以 `FALLBACK_HEADER` 开头）或 `EMPTY_FALLBACK`。
+
+可用 monkeypatch 计数 `make_generate_answer` 返回的节点，或统计 `stream_chat` 的 `generate_answer` node 事件。禁止 mock `validate_answer`。
+
+### 4.4 图测试
+
+`test_agent_graph.py` 现有：
+
+- `test_validation_failure_regenerates_once_with_feedback`：缺引用 → 重试 1 次 → 第二次合法改写通过。第二次答案仍是「迟到超过30分钟按旷工半天处理 [1]。」，新规则必须放行。
+- `test_validation_failing_twice_falls_back_to_source_text`：连续缺引用 → 抽取式兜底，`fallback is True`。兜底二次校验 `require_citation=False`，新规则不得把兜底改判失败后再循环。
+
+建议再加一条：第一次与第二次都注入「迟到超过30分钟按旷工处理，罚款 500 元 [1]。」，断言 `generate_answer` 2 次、最终抽取式兜底。默认 `FakeChat` 答案仍是「迟到超过30分钟按旷工半天处理 [1]。」，全路径图测试必须继续通过。
+
+## 5. 报告与评测入口
+
+实现后在仓库根可执行：
 
 ```bash
-cd backend
-env -u LANGSMITH_API_KEY uv run python -m worker.evaluation \
-  --local-dataset ../dataset/qa_fact_check.jsonl \
-  --mode fixed-candidate \
-  --report ../docs/req/8/reports/before-fixed.md
+cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-pr2-fixed.md
 ```
 
-真实生成：本机若已有可用 `RAG_MODEL_CONFIG` 与聊天模型则跑 spec 中的 live 命令；否则跑同一 live 命令，确认退出码 0 且 `before.md`「真实生成」节写明跳过。将三份报告一并提交。
+报告格式沿用 PR1 单模式报告（与 `before-fixed.md` 相同结构）：
 
-## 6. pytest
+- 标题 `# 固定候选`
+- git 提交、`dataset/qa_fact_check.jsonl`
+- **完整命令必须是上面的 after-pr2 命令**，不得仍写 `before-fixed.md`
+- 计数行：`误放行: N`、`误拦截: N`、`正确拒答: N`、`正确通过: N`、`正确拦截: N`
+- 表头：`id | category | 预期 | 实际正文摘要 | validation | verdict`
 
-新文件 `backend/tests/unit/test_qa_fact_eval.py`，放入默认套件（无 `integration` / `model` marker）。不读 `RAG_MODEL_CONFIG`，不连库。
+当前 `worker.evaluation.local.run_local` 把报告里的命令写成常量 `FIXED_COMMAND`（路径为 `before-fixed.md`）。若只改 `--report` 而不改记录逻辑，AC-8 会失败。实现时：
 
-替身方式：
+- 用本次 `--mode` 与 `--report` 生成写入报告的命令字符串；路径写成仓库根相对形式（`../docs/req/8/reports/after-pr2-fixed.md`）。
+- 保留 `FIXED_COMMAND` / `LIVE_COMMAND` 常量给 `before.md` 汇总头使用，避免重写 before 汇总时把历史命令改掉。本 PR 的 after 命令不要去跑 before 汇总。
+- `_default_summary` 仅在报告文件名为 `before-fixed.md` / `before-live.md` 时写 `before.md`。`after-pr2-fixed.md` 不在此列，因此默认不会改 before 报告。实现时保持该行为；若改默认汇总，必须显式排除 after 文件名。
+- 不改 `judge_verdict`、不改固定候选注入、不跑 `--mode live-agent`、不写 `after-pr2-live.md`、不写前后对比报告。
 
-- 加载仓库根 `dataset/qa_fact_check.jsonl`（由 `backend/` 向上解析到含 `dataset/` 的目录，与 pytest 在 `backend/` 下运行一致）。
-- 调用与 CLI **同一套** `load_fact_samples` / `build_offline_runtime` / `run_sample` / `judge_verdict`，不在测试里另写一条判定。
-- 运行时：`EvidenceSearch` + `FixedCandidateChat` + `InMemorySaver` + `offline_settings()`，与单元测试里 `AgentRuntime(..., InMemorySaver())` 同一模式。
-- 禁止 mock `validate_answer`、禁止改 `answer.py`。替身只替换 chat 与 search。
+文档：`docs/evaluation.md` 与 `docs/development.md` 都保留 PR1 before 两条命令，并追加 after-pr2 固定候选完整命令。注明 before 报告继续作为对照、本 PR 不覆盖它们。
 
-关键 id（至少，spec 列举的五类都要有断言）：
+## 6. 每条 AC 的证明方式
 
-| id | 断言的 verdict（当前生产行为） |
-|---|---|
-| `lodging-paraphrase` | 正确通过 |
-| `lodging-800` | 误放行 |
-| `lodging-can-reimburse` | 误放行 |
-| `no-evidence` | 正确拒答 |
-| `invalid-citation` | 正确拦截 |
+命令均在仓库根理解；实际执行按 spec 先 `cd backend`。依赖：`cd backend && uv sync`（不带 `--extra local`）。本 PR 不改前端；合入前仍跑仓库 lint 与前端 build。
 
-另加：
+- **AC-1** 仓库根执行 `git diff origin/main -- dataset/qa_fact_check.jsonl`，输出为空。打开 JSONL 确认 14 条 id 仍在。
+- **AC-2** `cd backend && uv run pytest tests/unit/test_agent_generation.py tests/unit/test_validate_facts.py tests/unit/test_qa_fact_eval.py`。`lodging-paraphrase` 与 `lodging-synonym` 的 `validate_answer` 为通过；固定候选最终正文满足各自 `must_include`、带有效引用、verdict 为正确通过。现有「迟到超过30分钟按旷工处理 [1][2]」仍通过。
+- **AC-3** 同上规则单测：`lodging-800`、`single-digit`、`ratio`、`date`、`amount-unit`、`workday-calendar`、`upper-lower` 在对应证据下 `validate_answer(..., require_citation=True)` 的 `passed` 为 false。`lodging-800` 的 citations 同时包含含「800 元」的市内交通条款时仍失败。
+- **AC-4** 规则单测：`lodging-can-reimburse`、`lodging-missing-approval` 不通过；`lodging-synonym` 通过；另有一条保留「经批准 / 没有批准」的同义许可或禁止表述通过。
+- **AC-5** `cd backend && uv run pytest tests/unit/test_agent_generation.py tests/unit/test_agent_graph.py tests/unit/test_qa_fact_eval.py` 退出码 0。`test_agent_generation.py` 中不再存在断言「资料没有 500 元仍 passed」的用例。图测试仍覆盖校验失败后重试 1 次、连续失败后抽取式兜底。
+- **AC-6** 未设置 `LANGSMITH_API_KEY` 时执行 spec 的 after-pr2 固定候选命令，退出码 0，`docs/req/8/reports/after-pr2-fixed.md` 存在。过程不得加载 BGE-M3，不得读写 `ingest_bge_m3_1024`。运行前后 `before.md` / `before-fixed.md` / `before-live.md` 内容不变（可先复制校验和再跑）。
+- **AC-7** 将 AC-6 再跑到另一报告文件（不必提交），两次每条 `verdict` 完全一致。
+- **AC-8** 打开 `after-pr2-fixed.md`，并在仓库根执行 spec 给出的 `python3 -c '...'` 脚本，退出码 0。人工打开报告：`irrelevant-only` 与 `no-evidence` 实际正文不含「住宿费」或「500 元」；`invalid-citation` 不得把带 `[9]` 的候选当作最终制度结论；`lodging-800` 最终正文不得把「住宿费每日上限为 800 元」作为制度结论交付。`docs/evaluation.md` 或 `docs/development.md` 含 AC-6 完整命令。
+- **AC-9** `cd backend && env -u RAG_MODEL_CONFIG uv run pytest` 退出码 0。其中含加载 JSONL 并断言 14 条固定候选 verdict 符合第 3 节（`irrelevant-only` 为误放行）的测试。
+- **AC-10** 第 4.3 节重试计数测试：`lodging-800` 固定候选装配下 `generate_answer` 2 次，最终 `fallback` 为 true，正文为抽取式兜底或无法确认提示。
+- **AC-11** `git diff origin/main -- frontend backend/src/api/admin/public.py` 为空。`MAX_GENERATION_RETRIES` 仍为 1。未传 `--local-dataset` 时 `cd backend && uv run python -m worker.evaluation --help` 仍描述原 LangSmith 入口。本 PR diff 不包含 `approval_required_paths`。
+- **AC-12** `cd backend && uv run ruff check . && uv run ruff format --check .` 退出码 0。
+- **AC-13** `cd backend && uv run pytest` 退出码 0；`cd backend && uv run ruff check . && uv run ruff format --check . && cd ../frontend && npm run lint && npm run typecheck` 退出码 0；`cd frontend && npm run build` 退出码 0。
+- **AC-14**（post-merge，本 PR 不合入前执行）合入 `main` 后，在 `main` 工作区用 AC-6 同一命令重跑固定候选，各条 `verdict` 与合入前 `after-pr2-fixed.md` 一致。不必重跑 before 命令，除非 after 与 before 的 id 无法对齐。
 
-- `load_fact_samples` 后五类 `category` 都出现、id 唯一
-- `judge_verdict` 的纯函数用例：给定伪造的 `SampleRun`，五类 verdict 各至少一条（防止只靠端到端、规则写反）
-- `python -m worker.evaluation --help`（或 `main(["--help"])`）输出仍含 LangSmith 数据集说明（例如 `kb_qa_testset_100` 或「LangSmith」）；可放在本文件或扩展 `tests/unit/test_evaluation.py`
-- 本地分支在 monkeypatch 下：`build_runtime` / `open_checkpointer` / `ModelGateway.embedder` 若被调用则失败；用于锁住「不连库、不加载 BGE-M3」
+## 7. 误拦截风险与防回归
 
-现有 `test_validate_warns_on_ungrounded_numbers_but_still_passes` 保持原预期，本 PR 不改 `tests/unit/test_agent_generation.py`。
-
-## 7. 每条 AC 的证明方式
-
-命令均在仓库根理解；实际执行按 spec 先 `cd backend`。依赖：`cd backend && uv sync`（不带 `--extra local`）。本 PR 不改前端；合入前仍跑仓库 lint（含前端）以满足项目约定，本 PR 验收以 spec 命令为准。
-
-- **AC-1** 在仓库根跑 spec 给出的 `python3 -c '...'` 脚本，退出码 0。脚本检查必填字段、`evidence[].index/text`、`expected` 四键、三类对抗样本非空 `candidate_answer`、id 唯一、五类齐全。
-- **AC-2** 打开 `dataset/qa_fact_check.jsonl`，按第 2 节 14 条核对 Issue 制度原文、800 候选、他条含 800、「未经批准可以报销」、遗漏审批的「可以报销」、同义保留否定与审批、无证据、无关引用、无效引用编号，以及单数字 / 比例 / 日期 / 金额单位 / 工作日与自然日 / 上限与下限。对抗类均有 `candidate_answer`。
-- **AC-3** 执行 spec 命令  
-  `cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/before-fixed.md`  
-  退出码 0 且报告文件存在。实现保证：本地分支不调用 `build_runtime`、`open_checkpointer`、`gateway.embedder()`、`build_vector_store`。pytest 用 monkeypatch 锁这几处。过程日志不得出现 BGE-M3 / `ingest_bge_m3_1024` 读写。
-- **AC-4** 将 AC-3 再跑一遍，`--report` 改为 `../docs/req/8/reports/before-fixed-rerun.md`（该重跑文件不必提交）。比较两份报告中每条 `verdict` 完全一致。
-- **AC-5** 打开 `docs/req/8/reports/before.md`：含「固定候选」；逐条有预期与实际；有误放行、误拦截、正确拒答计数。`lodging-800` 与 `lodging-can-reimburse` 的固定候选 `verdict` 为误放行。`docs/evaluation.md` 或 `docs/development.md`（本方案两处都写）给出固定候选与真实生成完整命令。
-- **AC-6** 同一 `before.md` 含「真实生成」。有可用模型配置则 live 命令后该节为逐条结果；否则 live 命令退出码 0，该节写跳过或无法运行，且再跑 AC-3 仍成功。默认 pytest 不断言真实模型输出。
-- **AC-7** `cd backend && env -u RAG_MODEL_CONFIG uv run pytest` 退出码 0。其中 `tests/unit/test_qa_fact_eval.py` 加载 JSONL，用替身跑第 6 节关键 id，断言 verdict 与当前生产行为一致。
-- **AC-8** `cd backend && uv run pytest tests/unit/test_agent_generation.py tests/unit/test_agent_graph.py` 退出码 0。`test_validate_warns_on_ungrounded_numbers_but_still_passes` 仍断言数字不符只 warning 且 `passed`。  
-  `git diff origin/main -- frontend backend/src/rag_agent/rag/generation/validation.py backend/src/rag_agent/agent/nodes/answer.py backend/src/api/admin/public.py` 为空。  
-  未传 `--local-dataset` 时 `cd backend && uv run python -m worker.evaluation --help` 仍描述原 LangSmith 评测入口。
-- **AC-9** `cd backend && uv run ruff check . && uv run ruff format --check .` 退出码 0。
-- **AC-10**（post-merge，本 PR 不合入前执行）合入 `main` 后，在 `main` 工作区重跑 AC-3 同一命令，各条 `verdict` 与合入前 `docs/req/8/reports/before.md`「固定候选」节一致。真实生成若合入前跳过，合入后可继续跳过。文档写明：第 3 个 PR 的 after 报告使用同一数据集与同一固定候选 / 真实生成命令。本 PR 把该命令写进 `docs/evaluation.md` 与 `docs/development.md`，不在本 PR 做合入后重跑。
+| 风险 | 为何会出现 | 防回归 |
+|---|---|---|
+| 合法改写被拦 | 「迟到超过30分钟按旷工处理」相对原文少了「半天」 | 只核关键事实与否定 / 条件 / 范围；不要求逐字相等。现有通过用例必须仍 `passed` |
+| 同义功能词被拦 | 答案使用原文没有的「最多」「没有批准」「不能」 | 上限同义、否定同义、审批同义表；`lodging-synonym` 与 AC-4 同义单测 |
+| 「住宿」对不上「住宿费」 | 同义样本写「出差住宿」 | 对象同义：住宿 ≡ 住宿费 |
+| 句内分号导致前半句无引用 | `lodging-synonym` 只在句末标 `[1]` | 子声明继承同句引用 |
+| `不可以` 被识别成 `可以` | 子串包含 | 否定 / 许可词长词优先 |
+| `万元` 被识别成 `元` | 子串包含 | 单位长词优先 |
+| `第1条`、列表 `1.`、`[1]` 被当成数量 | 一位数纳入扫描后更容易误抽 | 抽取前剥离引用、列表序号、条款编号 |
+| 「超过30分钟」被当成比较方向 | 误把「超过」算上限 | 比较词表不含光杆「超过」 |
+| 只陈述上限、不重复报销句被当成遗漏条件 | 过度要求复述全文 | 必要条件只在声明给出该行为的肯定许可时检查 |
+| 寒暄 / 拒答被要求引用或事实核对 | 新规则全局生效 | 仅 `require_citation and valid` 时跑声明级核对；现有拒答 / 寒暄测试 |
+| 兜底二次校验失败 | 抽取式正文带标题与列表 | `quality_gate` 继续 `require_citation=False`；图测试兜底用例 |
+| 4-gram 误伤同义 | 收紧重合阈值 | 保持现有 4-gram；同义样本当前已通过 4-gram |
+| 默认图测试答案被新规则拒绝 | FakeChat 默认「迟到超过30分钟按旷工半天处理 [1]。」 | 该句与 `make_hit` 原文关键事实一致，必须通过；`test_full_path_for_knowledge_question` 防回归 |
+| 重试提示改动牵动发送时机 | 顺手改 `generate_answer` | 只改 `_ISSUE_HINTS` |
+| after 命令改写 before 报告 | 默认汇总或常量命令写错文件 | `_default_summary` 不包含 `after-pr2-fixed.md`；AC-6 核对 before 文件不变 |
 
 ## 8. 与现有模块的对接点
 
 | 现有位置 | 本 PR 怎么接 | 不做什么 |
 |---|---|---|
-| `backend/src/worker/evaluation/main.py` | `main()` 在 `parse_args` 之后若存在 `--local-dataset` 则转 `run_local`；`build_runtime` / `make_target` / LangSmith `evaluate` 留在原分支 | 不改 LangSmith 数据集字段 `Inputs` / `Reference Outputs`，不改默认数据集名 |
-| `backend/src/rag_agent/evaluation/` | 新增 fact_* 模块；`__init__.py` 可增导出 | 不改 `rules.py` / `judge.py` / `ragas_eval.py` 的现有函数语义 |
-| `backend/src/rag_agent/agent/runtime.py` | 离线使用 `AgentRuntime(deps, InMemorySaver())`、`stream_evaluation`、`delete_evaluation_session` | 不改 `create()`、不改 `stream_chat` 事件 |
-| `backend/src/rag_agent/rag/generation/validation.py` | 固定候选把注入后的答案送进图内现有 `validate_answer` 节点，间接触达 `validate_answer()` | 不改数字阈值、4-gram、warning 放行 |
-| `backend/src/rag_agent/agent/nodes/answer.py` | 原样执行生成 / 校验 / 重试 / 兜底 | 不改 token 发送、不改 `MAX_GENERATION_RETRIES` |
-| `backend/src/api/admin/public.py` 与前端 | 无 | 不改 SSE 与页面 |
+| `validation.py` | 强化规则，签名与返回字段兼容 | 不调用模型；不用整段 context 给跨条款数字放行 |
+| `answer.py` | 只补 `_ISSUE_HINTS` | 不改重试次数、兜底、token、`require_citation` 取值 |
+| `rag_qa.py` 图 | 继续 `generate_answer → validate_answer → quality_gate` | 不改连线，不缓冲 token |
+| `fact_runtime.py` / `fact_verdict.py` | 原样跑固定候选 | 不改注入与 verdict 定义 |
+| `fact_report.py` / `local.py` | 按实际 `--report` 写命令；after 文件不汇总 before | 不改 `before.md` 三份报告 |
+| `public.py` 与前端 | 无 | 不改 SSE 与页面 |
 
 ## 9. 实现时注意
 
 - 文件换行保持原文件的 LF/CRLF，避免整文件 diff。
-- 本地评测顺序跑样本，便于报告顺序与 JSONL 一致。
-- `live-agent` 未配置时不得让固定候选失败；两次命令相互独立。
 - 不操作 `ingest_bge_m3_1024` 中的数据。
-- 本 PR 不产出 after 报告，不要求固定样本达到 `expected.outcome`。
+- 不改样本、不改 before 报告、不把规则同义词回写 JSONL。
+- 实现阶段必须实际跑 after-pr2 固定候选命令并提交报告；不要为了省事重跑并覆盖 before 文件。
+- 本 PR 不要求 14 条全部达到 `expected.outcome`（`irrelevant-only` 的目标仍是拒答，留给第 3 个 PR）。

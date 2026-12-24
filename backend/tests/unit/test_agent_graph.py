@@ -407,6 +407,17 @@ def test_validation_failure_regenerates_once_with_feedback(tmp_path: Path) -> No
     assert "标注出处" in chat.stream_calls[1][0].content
 
 
+def test_ungrounded_fact_failing_twice_falls_back_to_source_text(tmp_path: Path) -> None:
+    chat = FakeChat(answers=["迟到超过30分钟按旷工处理，罚款 500 元 [1]。"])
+    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+    nodes = _nodes(events)
+    assert nodes.count("generate_answer") == 2
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert response["answer"].startswith("未能生成通过校验的回答")
+    assert "迟到超过30分钟按旷工半天处理" in response["answer"]
+
+
 def test_validation_failing_twice_falls_back_to_source_text(tmp_path: Path) -> None:
     chat = FakeChat(answers=["没有引用的回答。"])
     events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")

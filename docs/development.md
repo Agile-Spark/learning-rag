@@ -359,7 +359,13 @@ env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../d
 uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/before-live.md
 ```
 
-未配置可用 `RAG_MODEL_CONFIG` 时，真实生成命令退出码为 0，并在 `docs/req/8/reports/before.md` 的「真实生成」节写明跳过。第 3 个 PR 的 after 报告使用同一数据集与上述同一命令。
+未配置可用 `RAG_MODEL_CONFIG` 时，真实生成命令退出码为 0，并在 `docs/req/8/reports/before.md` 的「真实生成」节写明跳过。before 报告继续作为对照，后续改造不得覆盖它们。第 3 个 PR 的 after 报告使用同一数据集。
+
+第 2 个 PR 规则强化后的固定候选命令：
+
+```bash
+cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-pr2-fixed.md
+```
 
 
 ## 7. 常见问题

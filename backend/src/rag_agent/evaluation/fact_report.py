@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections import Counter
 from dataclasses import dataclass
@@ -28,6 +29,33 @@ LIVE_COMMAND = (
     "--report ../docs/req/8/reports/before-live.md"
 )
 DATASET_LABEL = "dataset/qa_fact_check.jsonl"
+
+
+def recorded_command(mode: str, report: Path, repo_root: Path | None = None) -> str:
+    root = repo_root or find_repo_root(report)
+    report_arg = _report_cli_path(report, root)
+    if mode == "fixed-candidate":
+        return (
+            "cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation "
+            f"--local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate "
+            f"--report {report_arg}"
+        )
+    return (
+        "cd backend && uv run python -m worker.evaluation "
+        f"--local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent "
+        f"--report {report_arg}"
+    )
+
+
+def _report_cli_path(report: Path, repo_root: Path) -> str:
+    backend = (repo_root / "backend").resolve()
+    resolved = report.expanduser()
+    if not resolved.is_absolute():
+        resolved = (Path.cwd() / resolved).resolve()
+    else:
+        resolved = resolved.resolve()
+    relative = Path(os.path.relpath(resolved, backend))
+    return relative.as_posix()
 
 
 @dataclass
