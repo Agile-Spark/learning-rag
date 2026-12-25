@@ -6,7 +6,7 @@ import {
   ArrowUp,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useLocation, useNavigate, useParams } from "react-router";
 
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
@@ -73,6 +73,7 @@ import {
 import { useAuth } from "../lib/auth";
 import { useChatContext } from "../lib/chatContext";
 import { notifyError } from "../lib/notify";
+import { createTypewriter } from "../lib/typewriter";
 
 // 限定检索的文档类别；空字符串表示不限。可选值与上传时填写的「类别」一致
 const ALL_CATEGORIES = "all";
@@ -91,6 +92,11 @@ const CHAT_SUGGESTIONS = [
 
 type MessageStatus = "streaming" | "done" | "error";
 type HistoryState = "idle" | "loading" | "generating" | "poll-timeout";
+type DoneData = Extract<ChatEvent, { event: "done" }>["data"];
+type TraceState =
+  | { status: "idle" | "loading" }
+  | { status: "loaded"; steps: TraceStep[] }
+  | { status: "error"; error: string };
 
 interface ChatMessage {
   id: string;
@@ -136,32 +142,80 @@ function CitationList({ citations }: { citations: Citation[] }) {
   );
 }
 
-function TraceLoader({ traceId }: { traceId: string }) {
-  const [steps, setSteps] = useState<TraceStep[] | null>(null);
-  const [loading, setLoading] = useState(false);
-  const load = async () => {
-    setLoading(true);
+function MessageTrace({ traceId, initialSteps }: { traceId: string; initialSteps: TraceStep[] }) {
+  const [open, setOpen] = useState(false);
+  const [trace, setTrace] = useState<TraceState>(() =>
+    initialSteps.length ? { status: "loaded", steps: initialSteps } : { status: "idle" },
+  );
+  const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => () => {
+    requestSeqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
+
+  const loadTrace = async () => {
+    if (abortRef.current) return;
+    const controller = new AbortController();
+    const seq = ++requestSeqRef.current;
+    const isCurrentRequest = () => seq === requestSeqRef.current && !controller.signal.aborted;
+    abortRef.current = controller;
+    setTrace({ status: "loading" });
     try {
-      setSteps((await api.chatTrace(traceId)).steps);
+      const record = await api.chatTrace(traceId, { signal: controller.signal });
+      if (isCurrentRequest()) setTrace({ status: "loaded", steps: record.steps });
     } catch (e) {
-      notifyError(e);
+      if (!isCurrentRequest() || (e instanceof DOMException && e.name === "AbortError")) return;
+      if (e instanceof ApiError && (e.status === 401 || e.message === "请求已取消。")) return;
+      setTrace({ status: "error", error: errorText(e) });
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) abortRef.current = null;
     }
   };
-  if (steps) return <StepTimeline steps={steps} />;
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen);
+    if (nextOpen && trace.status === "idle") void loadTrace();
+  };
+
   return (
-    <div className="flex items-center gap-2 text-xs">
-      <Button
-        variant="link"
-        size="xs"
-        className="px-0"
-        disabled={loading}
-        onClick={() => void load()}
-      >
-        {loading ? "加载中…" : "加载详情"}
-      </Button>
-    </div>
+    <Trace className="mt-3">
+      <TraceCollapsible open={open} onOpenChange={handleOpenChange}>
+        <TraceCollapsibleTrigger>
+          <TraceLine>
+            <TraceIcon>
+              <ListChecks />
+            </TraceIcon>
+            <TraceTitle>执行过程 · {traceId.slice(0, 8)}</TraceTitle>
+          </TraceLine>
+        </TraceCollapsibleTrigger>
+        <TraceCollapsibleContent className="ml-0 border-l-0 pl-0">
+          {trace.status === "loading" && (
+            <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Spinner />
+              加载中…
+            </div>
+          )}
+          {trace.status === "loaded" && (
+            trace.steps.length > 0 ? (
+              <StepTimeline steps={trace.steps} />
+            ) : (
+              <p className="text-xs text-muted-foreground">暂无执行步骤记录。</p>
+            )
+          )}
+          {trace.status === "error" && (
+            <div className="flex items-center gap-2 text-xs">
+              <p className="text-destructive">{trace.error}</p>
+              <Button variant="link" size="xs" className="h-auto px-0" onClick={() => void loadTrace()}>
+                重试
+              </Button>
+            </div>
+          )}
+        </TraceCollapsibleContent>
+      </TraceCollapsible>
+    </Trace>
   );
 }
 
@@ -214,28 +268,7 @@ function AssistantMessage({
           </div>
         )}
         {showTrace && message.traceId && (
-          <Trace className="mt-3">
-            <TraceCollapsible>
-              <TraceCollapsibleTrigger>
-                <TraceLine>
-                  <TraceIcon>
-                    <ListChecks />
-                  </TraceIcon>
-                  <TraceTitle>
-                    执行过程
-                    {message.traceId ? ` · ${message.traceId.slice(0, 8)}` : ""}
-                  </TraceTitle>
-                </TraceLine>
-              </TraceCollapsibleTrigger>
-              <TraceCollapsibleContent className="ml-0 border-l-0 pl-0">
-                {message.steps.length > 0 ? (
-                  <StepTimeline steps={message.steps} />
-                ) : (
-                  <TraceLoader traceId={message.traceId} />
-                )}
-              </TraceCollapsibleContent>
-            </TraceCollapsible>
-          </Trace>
+          <MessageTrace key={message.traceId} traceId={message.traceId} initialSteps={message.steps} />
         )}
       </MessageContent>
     </Message>
@@ -244,6 +277,8 @@ function AssistantMessage({
 
 export default function ChatPage() {
   const { sessionId } = useParams();
+  const { key: locationKey } = useLocation();
+  const blankSessionKey = sessionId ? null : locationKey;
   const navigate = useNavigate();
   const { user } = useAuth();
   const { touchSession, refreshSessions } = useChatContext();
@@ -258,8 +293,9 @@ export default function ChatPage() {
   const [sessionUsage, setSessionUsage] = useState<SessionUsage | null>(null);
   const sessionRef = useRef("");
   const localSessionRef = useRef("");
-  const questionRef = useRef("");
   const abortRef = useRef<AbortController | null>(null);
+  const turnIdRef = useRef(0);
+  const typewriterRef = useRef<ReturnType<typeof createTypewriter<DoneData>> | null>(null);
   const usageSeqRef = useRef(0);
   const waitingForHistory = historyState !== "idle";
 
@@ -272,10 +308,17 @@ export default function ChatPage() {
       .catch(() => undefined);
   }, []);
 
-  const leaveMissingSession = useCallback(() => {
-    usageSeqRef.current += 1;
+  const cancelTurn = useCallback(() => {
+    turnIdRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    typewriterRef.current?.cancel();
+    typewriterRef.current = null;
+  }, []);
+
+  const leaveMissingSession = useCallback(() => {
+    usageSeqRef.current += 1;
+    cancelTurn();
     sessionRef.current = "";
     localSessionRef.current = "";
     setMessages([]);
@@ -284,16 +327,15 @@ export default function ChatPage() {
     setHistoryState("idle");
     notifyError("会话不存在或已删除。");
     navigate("/chat");
-  }, [navigate]);
+  }, [cancelTurn, navigate]);
 
   useEffect(() => {
-    usageSeqRef.current += 1;
     if (sessionId && sessionId === localSessionRef.current) {
       sessionRef.current = sessionId;
       return;
     }
-    abortRef.current?.abort();
-    abortRef.current = null;
+    usageSeqRef.current += 1;
+    cancelTurn();
     sessionRef.current = sessionId ?? "";
     localSessionRef.current = "";
     setBusy(false);
@@ -353,9 +395,12 @@ export default function ChatPage() {
       window.clearTimeout(timerId);
       controller.abort();
     };
-  }, [sessionId, historyReloadSeq, leaveMissingSession, refreshUsage]);
+  }, [sessionId, blankSessionKey, historyReloadSeq, cancelTurn, leaveMissingSession, refreshUsage]);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => () => {
+    cancelTurn();
+    usageSeqRef.current += 1;
+  }, [cancelTurn]);
 
   const patchLast = useCallback((patch: (m: ChatMessage) => Partial<ChatMessage>) => {
     setMessages((prev) => {
@@ -365,8 +410,49 @@ export default function ChatPage() {
     });
   }, []);
 
-  const handleEvent = useCallback(
-    (ev: ChatEvent) => {
+  const refreshTurnData = () => {
+    refreshSessions();
+    if (sessionRef.current) refreshUsage(sessionRef.current);
+  };
+
+  const send = async (preset?: string) => {
+    const question = (preset ?? input).trim();
+    if (!question || busy || typewriterRef.current || waitingForHistory) return;
+    const turnId = ++turnIdRef.current;
+    const isCurrentTurn = () => turnId === turnIdRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const finalizeDone = (data: DoneData) => {
+      patchLast(() => ({
+        status: "done",
+        content: data.response.answer,
+        citations: data.response.citations,
+        traceId: data.trace_id,
+        response: data.response,
+        latencyMs: data.latency_ms,
+      }));
+    };
+    const finishTurn = () => {
+      typewriterRef.current = null;
+      setBusy(false);
+      refreshTurnData();
+    };
+    const typewriter = createTypewriter<DoneData>({
+      onEmit: (chunk) => {
+        if (isCurrentTurn()) patchLast((m) => ({ content: m.content + chunk }));
+      },
+      onComplete: (data) => {
+        if (!isCurrentTurn()) return;
+        finalizeDone(data);
+        if (abortRef.current === controller) controller.abort();
+        finishTurn();
+      },
+    });
+    typewriterRef.current = typewriter;
+
+    const handleEvent = (ev: ChatEvent) => {
+      if (!isCurrentTurn() || typewriterRef.current !== typewriter || controller.signal.aborted) return;
       switch (ev.event) {
         case "meta":
           if (sessionRef.current !== ev.data.session_id) {
@@ -374,36 +460,26 @@ export default function ChatPage() {
             localSessionRef.current = ev.data.session_id;
             navigate(`/chat/${ev.data.session_id}`);
           }
-          touchSession(ev.data.session_id, questionRef.current);
+          touchSession(ev.data.session_id, question);
           break;
         case "token":
-          patchLast((m) => ({ content: m.content + ev.data.text }));
+          typewriter.pushToken(ev.data.text);
           break;
         case "reset":
+          typewriter.cancel();
           patchLast(() => ({ content: "" }));
           break;
         case "done":
-          patchLast(() => ({
-            status: "done",
-            content: ev.data.response.answer,
-            citations: ev.data.response.citations,
-            traceId: ev.data.trace_id,
-            response: ev.data.response,
-            latencyMs: ev.data.latency_ms,
-          }));
+          if (!typewriter.deferDone(ev.data)) finalizeDone(ev.data);
           break;
         case "error":
+          typewriter.cancel();
           patchLast(() => ({ status: "error", error: ev.data.message }));
+          controller.abort();
           break;
       }
-    },
-    [patchLast, navigate, touchSession],
-  );
+    };
 
-  const send = async (preset?: string) => {
-    const question = (preset ?? input).trim();
-    if (!question || busy || waitingForHistory) return;
-    questionRef.current = question;
     setInput("");
     setBusy(true);
     setMessages((prev) => [
@@ -427,8 +503,6 @@ export default function ChatPage() {
         traceId: "",
       },
     ]);
-    const controller = new AbortController();
-    abortRef.current = controller;
     try {
       await api.chatStream(
         {
@@ -439,11 +513,15 @@ export default function ChatPage() {
         handleEvent,
         controller.signal,
       );
-      patchLast((m) =>
-        m.status === "streaming" ? { status: "error", error: "连接意外中断。" } : {},
-      );
+      if (isCurrentTurn() && typewriterRef.current === typewriter && !typewriter.hasPendingDone()) {
+        typewriter.cancel();
+        patchLast((m) =>
+          m.status === "streaming" ? { status: "error", error: "连接意外中断。" } : {},
+        );
+      }
     } catch (e) {
-      if (controller.signal.aborted) return;
+      if (!isCurrentTurn() || typewriterRef.current !== typewriter || controller.signal.aborted) return;
+      typewriter.cancel();
       if (e instanceof ApiError && e.message === "请求已取消。") return;
       if (e instanceof ApiError && e.status === 404) {
         leaveMissingSession();
@@ -462,28 +540,20 @@ export default function ChatPage() {
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
-        setBusy(false);
-        refreshSessions();
-        if (sessionRef.current) {
-          refreshUsage(sessionRef.current);
-        }
+        if (typewriterRef.current === typewriter && !typewriter.hasPendingDone()) finishTurn();
       }
     }
   };
 
   const stop = () => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+    cancelTurn();
     setBusy(false);
     patchLast((m) =>
       m.status === "streaming"
         ? { status: "done", content: m.content || "（已停止生成）" }
         : {},
     );
-    refreshSessions();
-    if (sessionRef.current) {
-      refreshUsage(sessionRef.current);
-    }
+    refreshTurnData();
   };
 
   const suggestions = (
