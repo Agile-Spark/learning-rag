@@ -9,7 +9,7 @@ from rag_agent.agent.state import AgentState, history_of
 from rag_agent.agent.tracing import emit, traced, with_usage
 from rag_agent.rag.generation.context import assemble_context as build_context
 from rag_agent.rag.generation.context import extractive_fallback
-from rag_agent.rag.generation.prompts import FALLBACK_HEADER, build_qa_messages, is_refusal
+from rag_agent.rag.generation.prompts import FALLBACK_HEADER, build_qa_messages, is_pure_refusal
 from rag_agent.rag.generation.risk import is_high_risk
 from rag_agent.rag.generation.semantic_judge import run_semantic_judge
 from rag_agent.rag.generation.validation import validate_answer as check_answer
@@ -139,7 +139,7 @@ def make_validate_answer(deps: AgentDeps):
         if not state.get("high_risk"):
             return {"validation_result": result}
         answer = state.get("answer", "")
-        if is_refusal(answer):
+        if is_pure_refusal(answer):
             return {"validation_result": result}
         outcome = run_semantic_judge(
             deps.judge_chat or deps.chat,

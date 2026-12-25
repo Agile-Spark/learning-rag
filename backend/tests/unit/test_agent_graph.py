@@ -728,9 +728,9 @@ def test_high_risk_failed_turn_history_and_trace_keep_only_final_answer(tmp_path
     ("question", "evidence", "candidate"),
     [
         (
-            "员工出差未经批准可以报销住宿费吗？",
-            ["未经批准不得报销。"],
-            "不经批准可以报销。[1]",
+            "员工能使用年假吗？",
+            ["员工不得使用年假。"],
+            "员工能使用年假。[1]",
         ),
         (
             "住宿费和市内交通补贴每日上限是多少？",
@@ -754,6 +754,302 @@ def test_pr2_leftovers_blocked_by_semantic_judge(
     assert response["answer"] != candidate
     assert candidate not in response["answer"]
     assert candidate not in _tokens(events)
+
+
+LODGING_TEXT = "员工出差住宿费每日上限为 500 元，未经批准不得报销。"
+
+
+def test_rule_failure_is_not_overturned_by_supported_judge(tmp_path: Path) -> None:
+    hits = [make_hit(1, text=LODGING_TEXT)]
+    candidate = "员工出差住宿费每日上限为 500 元，未经批准可以报销。[1]"
+    chat = FakeChat(answers=[candidate], judge_verdict="supported")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+
+    assert chat.judge_calls == 0
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert candidate not in _tokens(events)
+
+
+def test_pure_refusal_skips_judge_but_mixed_refusal_runs_judge(tmp_path: Path) -> None:
+    hits = [make_hit(1, text=LODGING_TEXT)]
+    question = "员工出差住宿费每日上限是多少？"
+
+    pure = "资料中没有找到相关规定。"
+    pure_chat = FakeChat(answers=[pure], judge_verdict="contradicted")
+    pure_runtime = _runtime(tmp_path, chat=pure_chat, search=FakeSearch(dense=hits, sparse=[]))
+    pure_events = _run(pure_runtime, question, session_id="s-pure-refusal")
+    assert pure_chat.judge_calls == 0
+    pure_response = _done(pure_events)["response"]
+    assert pure_response["validation"]["passed"] and not pure_response["validation"]["fallback"]
+    assert pure_response["answer"] == pure
+
+    mixed = "资料中没有找到相关规定，但经批准可以报销住宿费。[1]"
+    mixed_chat = FakeChat(answers=[mixed], judge_verdict="contradicted")
+    mixed_runtime = _runtime(tmp_path, chat=mixed_chat, search=FakeSearch(dense=hits, sparse=[]))
+    mixed_events = _run(mixed_runtime, question, session_id="s-mixed-refusal")
+    assert mixed_chat.judge_calls >= 1
+    mixed_response = _done(mixed_events)["response"]
+    assert mixed_response["validation"]["fallback"] is True
+    assert mixed not in _tokens(mixed_events)
+
+
+@pytest.mark.parametrize(
+    ("question", "evidence", "candidate"),
+    [
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "员工出差住宿费审批通过前可以报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "员工出差住宿费只需提交审批即可报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "员工出差住宿费有审批记录即可报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "有权审批的领导可以报销住宿费。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "员工出差住宿费可凭发票报销。[1]",
+        ),
+        (
+            "员工出差住宿费可以报销吗？",
+            ["出差申请须审批。住宿费一律不得报销。"],
+            "审批通过后可以报销住宿费。[1]",
+        ),
+        (
+            "迟到不得申诉吗？",
+            ["未经批准不得报销。迟到不得申诉。"],
+            "审批通过后可以申诉迟到记录。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "资料中没有找到相关规定，未经批准可以报销住宿费。",
+        ),
+    ],
+)
+def test_rule_failures_are_not_overturned_by_supported_judge(
+    tmp_path: Path, question: str, evidence: list[str], candidate: str
+) -> None:
+    hits = [make_hit(index + 1, text=text) for index, text in enumerate(evidence)]
+    chat = FakeChat(answers=[candidate], judge_verdict="supported")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, question)
+
+    assert chat.judge_calls == 0
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert candidate not in _tokens(events)
+    assert candidate not in response["answer"]
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expect_judge"),
+    [
+        ("没有找到相关规定。建议按照每天 500 元的标准报销[1]。", True),
+        ("没有找到相关规定。病假计入考勤。", False),
+        ("没有找到相关规定但按旷工处理。", False),
+    ],
+)
+def test_mixed_refusal_with_assertion_is_not_treated_as_pure(
+    tmp_path: Path, candidate: str, expect_judge: bool
+) -> None:
+    hits = [make_hit(1, text=LODGING_TEXT)]
+    chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+
+    assert (chat.judge_calls > 0) is expect_judge
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert candidate not in _tokens(events)
+    assert candidate not in response["answer"]
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "资料中没有找到与请假审批有关的规定。",
+        "资料中没有找到住宿费的每日上限。",
+        "无法从资料判断是否可以请假。",
+    ],
+)
+def test_pure_refusal_mentioning_rule_topic_skips_judge(tmp_path: Path, candidate: str) -> None:
+    hits = [make_hit(1, text=LODGING_TEXT)]
+    chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+
+    assert chat.judge_calls == 0
+    response = _done(events)["response"]
+    assert response["validation"]["passed"] and not response["validation"]["fallback"]
+    assert response["answer"] == candidate
+
+
+@pytest.mark.parametrize(
+    ("question", "evidence", "candidate"),
+    [
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "员工出差住宿费可以先报销再经领导批准。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "员工出差住宿费无论审批通过还是驳回均可报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "员工出差住宿费经提交审批即可报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "员工出差住宿费有领导批准的流程即可报销。[1]",
+        ),
+        (
+            "员工出差住宿费可以报销吗？",
+            "出差须审批，住宿费一律不得报销。",
+            "审批通过后可以报销住宿费。[1]",
+        ),
+        (
+            "员工出差住宿费可以报销吗？",
+            "住宿费未经批准不得报销，市内交通费一律不得报销。",
+            "经批准可以报销市内交通费。[1]",
+        ),
+        (
+            "迟到不得申诉吗？",
+            "须经领导批准。迟到不得申诉。",
+            "经领导批准可以申诉迟到记录。[1]",
+        ),
+        (
+            "员工出差住宿费可以报销吗？",
+            "员工出差住宿费须经领导批准后方可报销。",
+            "市内交通费经审批通过后，住宿费可以报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "员工出差住宿费可凭正规增值税发票报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "员工出差住宿费凭发票报销。[1]",
+        ),
+        (
+            "员工出差住宿费可以报销吗？",
+            "员工出差住宿费经领导批准后方可报销。",
+            "员工出差住宿费未经批准可以报销。[1]",
+        ),
+        (
+            "员工可以报销住宿费吗？",
+            "员工可以报销住宿费，但必须获得领导批准。",
+            "员工可以报销住宿费。[1]",
+        ),
+    ],
+)
+def test_fix_round2_rule_failures_blocked_before_judge(
+    tmp_path: Path, question: str, evidence: str, candidate: str
+) -> None:
+    hits = [make_hit(1, text=evidence)]
+    chat = FakeChat(answers=[candidate], judge_verdict="supported")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, question)
+
+    assert chat.judge_calls == 0
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert candidate not in _tokens(events)
+    assert candidate not in response["answer"]
+
+
+@pytest.mark.parametrize(
+    ("question", "evidence", "candidate"),
+    [
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "员工出差住宿费审批通过后，凭发票，可以报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "报销申请审批通过后，可以报销住宿费。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            LODGING_TEXT,
+            "员工出差住宿费经领导批准后，凭正规增值税发票报销。[1]",
+        ),
+        (
+            "员工出差住宿费可以报销吗？",
+            "住宿费未经批准不得报销，市内交通费可凭发票报销。",
+            "经批准可以报销住宿费，市内交通费凭发票报销。[1]",
+        ),
+        (
+            "员工可以报销住宿费吗？",
+            "员工可以报销住宿费，但必须获得领导批准。",
+            "员工可以报销住宿费，但必须获得领导批准。[1]",
+        ),
+    ],
+)
+def test_fix_round2_valid_approval_answers_reach_judge_and_publish(
+    tmp_path: Path, question: str, evidence: str, candidate: str
+) -> None:
+    hits = [make_hit(1, text=evidence)]
+    chat = FakeChat(answers=[candidate], judge_verdict="supported")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, question)
+
+    assert chat.judge_calls >= 1
+    response = _done(events)["response"]
+    assert response["validation"]["passed"] and not response["validation"]["fallback"]
+    assert response["answer"] == candidate
+    assert candidate in _tokens(events)
+
+
+@pytest.mark.parametrize(
+    ("candidate", "is_pure"),
+    [
+        ("资料中没有找到相关规定因此员工可以直接报销住宿费。", False),
+        ("没有找到相关规定但按违纪处理。", False),
+        ("没有找到相关规定。请确认结果为免赔。", False),
+        ("没有找到相关规定。但无法确定能否报销住宿费。", True),
+        ("没有找到相关规定。请提供有关请假审批的制度名称。", True),
+        ("资料中没有找到请假审批、3天期限相关的规定。", True),
+        ("资料中没有找到相关规定。无法确定员工出差住宿费每日上限。[1]", True),
+    ],
+)
+def test_fix_round2_refusal_boundary_chain(tmp_path: Path, candidate: str, is_pure: bool) -> None:
+    hits = [make_hit(1, text=LODGING_TEXT)]
+    chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+
+    assert chat.judge_calls == 0
+    response = _done(events)["response"]
+    if is_pure:
+        assert response["validation"]["passed"] and not response["validation"]["fallback"]
+        assert response["answer"] == candidate
+    else:
+        assert response["validation"]["fallback"] is True
+        assert candidate not in _tokens(events)
+        assert candidate not in response["answer"]
 
 
 # ---- 证据审计：QA-03 判断检索证据是否足以支持回答 ----

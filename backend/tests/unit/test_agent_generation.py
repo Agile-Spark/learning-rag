@@ -6,7 +6,9 @@ from tests.support.fake_agent import make_hit
 
 from rag_agent.rag.generation.context import assemble_context, extractive_fallback
 from rag_agent.rag.generation.prompts import (
+    NO_EVIDENCE_REPLY,
     extract_json,
+    is_pure_refusal,
     is_refusal,
     parse_intent,
     parse_rewrite,
@@ -109,6 +111,94 @@ def test_parse_rewrite_falls_back_when_output_is_unusable() -> None:
     assert parse_rewrite("", "那加班呢") == "那加班呢"
     assert parse_rewrite("x" * 500, "那加班呢") == "那加班呢"
     assert is_refusal("知识库中没有相关内容") and not is_refusal("按旷工处理")
+
+
+def test_is_pure_refusal_accepts_refusal_and_clarification_only() -> None:
+    assert is_pure_refusal(NO_EVIDENCE_REPLY)
+    assert is_pure_refusal("资料中没有找到相关规定。")
+    assert is_pure_refusal("抱歉，知识库中没有相关内容，请补充具体制度名称。")
+    assert is_pure_refusal("资料中没有找到报销相关规定。")
+    assert not is_pure_refusal("按旷工处理")
+
+
+def test_is_pure_refusal_rejects_refusal_with_substantive_claims() -> None:
+    mixed = (
+        "资料中没有找到相关规定，但经批准可以报销住宿费。[1]",
+        "资料中没有找到相关规定，但住宿费每日上限为 500 元。[1]",
+        "知识库中没有找到相关规定，但可以申诉。[1]",
+        "资料中没有找到相关规定但经批准可以报销住宿费。[1]",
+        "资料中没有找到相关规定，未经批准不得报销。",
+    )
+    for answer in mixed:
+        assert not is_pure_refusal(answer), answer
+
+
+def test_is_pure_refusal_rejects_assertion_after_guidance_prefix_and_contrast() -> None:
+    mixed = (
+        "没有找到相关规定。建议按照每天 500 元的标准报销[1]。",
+        "没有找到相关规定。病假计入考勤。",
+        "没有找到相关规定但按旷工处理。",
+    )
+    for answer in mixed:
+        assert not is_pure_refusal(answer), answer
+
+
+def test_is_pure_refusal_accepts_refusals_mentioning_topics_and_quantifiers() -> None:
+    pure = (
+        "资料中没有找到与请假审批有关的规定。",
+        "资料中没有找到住宿费的每日上限。",
+        "无法从资料判断是否可以请假。",
+    )
+    for answer in pure:
+        assert is_pure_refusal(answer), answer
+
+
+def test_is_pure_refusal_rejects_unrecognized_connector_or_advice() -> None:
+    mixed = (
+        "资料中没有找到相关规定因此员工可以直接报销住宿费。",
+        "资料中没有找到相关规定，所以员工可以直接报销住宿费。",
+        "资料中没有找到相关规定。因此员工可以直接报销住宿费。",
+        "没有找到相关规定但按违纪处理。",
+        "没有找到相关规定，但是按违纪处理。",
+        "没有找到相关规定。请确认结果为免赔。",
+        "没有找到相关规定，请确认是否可以免赔。",
+        "没有找到相关规定，请按照每天500元报销。",
+        "没有找到相关规定，无法报销住宿费。",
+    )
+    for answer in mixed:
+        assert not is_pure_refusal(answer), answer
+
+
+def test_is_pure_refusal_accepts_uncertainty_and_meta_requests() -> None:
+    pure = (
+        "没有找到相关规定。但无法确定能否报销住宿费。",
+        "没有找到相关规定。请提供有关请假审批的制度名称。",
+        "资料中没有找到请假审批、3天期限相关的规定。",
+        "资料中没有找到相关规定。无法确定员工出差住宿费每日上限。[1]",
+        "没有找到相关规定。无法判断员工出差住宿费每日上限。",
+        "没有找到相关规定。请补充具体制度名称、场景。",
+        "没有找到相关规定，无法确定能否报销住宿费。",
+    )
+    for answer in pure:
+        assert is_pure_refusal(answer), answer
+
+
+def test_validate_refusal_and_uncertainty_cases_need_no_citation() -> None:
+    context, citations = _ctx()
+    pure_uncertain = validate_answer(
+        "没有找到相关规定。但无法确定能否报销住宿费。",
+        citations,
+        context,
+        require_citation=True,
+    )
+    mixed = validate_answer(
+        "资料中没有找到相关规定因此员工可以直接报销住宿费。",
+        citations,
+        context,
+        require_citation=True,
+    )
+    assert pure_uncertain["passed"], pure_uncertain
+    assert not mixed["passed"] and "missing_citation" in mixed["issues"], mixed
 
 
 # ---- 融合 ----
