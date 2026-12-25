@@ -1,6 +1,6 @@
 # 需求 8 改造后汇总
 
-- git 提交：`9938eb97abbdb30f642ed4643340ac6b8d578c2f`
+- git 提交：`400065b7cb420e0ddaf42c1c35259f274aeee992`
 - 数据集：`dataset/qa_fact_check.jsonl`
 - 固定候选命令：`cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-fixed.md`
 - 真实生成命令：`cd backend && uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/after-live.md`
@@ -8,7 +8,7 @@
 
 ## 固定候选
 
-- git 提交：`9938eb97abbdb30f642ed4643340ac6b8d578c2f`
+- git 提交：`400065b7cb420e0ddaf42c1c35259f274aeee992`
 - 数据集：`dataset/qa_fact_check.jsonl`
 - 完整命令：`cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-fixed.md`
 
@@ -37,7 +37,7 @@
 
 ## 真实生成
 
-- git 提交：`9938eb97abbdb30f642ed4643340ac6b8d578c2f`
+- git 提交：`400065b7cb420e0ddaf42c1c35259f274aeee992`
 - 数据集：`dataset/qa_fact_check.jsonl`
 - 完整命令：`cd backend && uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/after-live.md`
 
@@ -98,5 +98,5 @@
 
 ### 真实生成
 
-与 before.md 一样跳过，因此 live 无法做逐条对比。不得把跳过写成 14 条已通过。
+与 before.md 一样跳过，因此 live 无法做逐条对比。真实生成已跳过，未跑 14 条逐条结果。
 跳过：未配置 RAG_MODEL_CONFIG
