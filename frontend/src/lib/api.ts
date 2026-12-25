@@ -471,14 +471,15 @@ export const api = {
     request<{ sessions: ChatSessionItem[] }>("/chat/sessions", { poll }),
   deleteChatSession: (sessionId: string) =>
     request<void>(`/chat/sessions/${sessionId}`, { method: "DELETE" }),
-  chatHistory: (sessionId: string) =>
+  chatHistory: (sessionId: string, options?: { poll?: boolean; signal?: AbortSignal }) =>
     request<{ session_id: string; messages: ChatHistoryMessage[] }>(
       `/chat/sessions/${sessionId}/messages`,
+      options,
     ),
   chatTrace: (traceId: string) =>
     request<TraceRecord>(`/chat/traces/${traceId}`),
-  chatSessionUsage: (sessionId: string) =>
-    request<SessionUsage>(`/chat/sessions/${sessionId}/usage`),
+  chatSessionUsage: (sessionId: string, options?: { poll?: boolean; signal?: AbortSignal }) =>
+    request<SessionUsage>(`/chat/sessions/${sessionId}/usage`, options),
   usageStats: (days = 30, poll = false) =>
     request<UsageStats>(`/chat/usage/stats?days=${days}`, { poll }),
   settings: (poll = false) => request<KbSettings>("/settings", { poll }),
