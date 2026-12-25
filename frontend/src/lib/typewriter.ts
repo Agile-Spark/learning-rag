@@ -12,7 +12,7 @@ export function createTypewriter<DoneData>({
 }) {
   let queue: string[] = [];
   let cursor = 0;
-  let latchedStep = 0;
+  let framesUsed = 0;
   let timerId: number | null = null;
   let pendingDone: DoneData | null = null;
 
@@ -24,24 +24,30 @@ export function createTypewriter<DoneData>({
     timerId = null;
     queue = [];
     cursor = 0;
-    latchedStep = 0;
+    framesUsed = 0;
     pendingDone = null;
   };
 
   const tick = () => {
     const remaining = queue.length - cursor;
-    const step = Math.max(latchedStep, Math.ceil(remaining / TYPEWRITER_MAX_FRAMES));
+    const framesRemaining = Math.max(1, TYPEWRITER_MAX_FRAMES - framesUsed);
+    const step = Math.max(
+      TYPEWRITER_MIN_STEP,
+      Math.ceil(remaining / framesRemaining),
+    );
     const chunk = queue.slice(cursor, cursor + step).join("");
-    cursor += step;
+    cursor += chunk.length;
+    framesUsed += 1;
     if (cursor >= queue.length) {
       const done = pendingDone;
       cancel();
+      onEmit(chunk);
       if (done !== null) {
         onComplete(done);
         return;
       }
     }
-    onEmit(chunk);
+    if (chunk && cursor < queue.length) onEmit(chunk);
   };
 
   const pushToken = (text: string) => {
@@ -51,13 +57,8 @@ export function createTypewriter<DoneData>({
       onEmit(text);
       return;
     }
+    if (!isDraining()) framesUsed = 0;
     for (const char of chars) queue.push(char);
-    // Keep the minimum pace for this batch as the queue shrinks.
-    latchedStep = Math.max(
-      latchedStep,
-      TYPEWRITER_MIN_STEP,
-      Math.ceil((queue.length - cursor) / TYPEWRITER_MAX_FRAMES),
-    );
     if (timerId === null) timerId = window.setInterval(tick, TYPEWRITER_INTERVAL_MS);
   };
 

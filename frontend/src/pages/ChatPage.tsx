@@ -470,7 +470,10 @@ export default function ChatPage() {
           patchLast(() => ({ content: "" }));
           break;
         case "done":
-          if (!typewriter.deferDone(ev.data)) finalizeDone(ev.data);
+          if (typewriter.deferDone(ev.data)) break;
+          finalizeDone(ev.data);
+          if (abortRef.current === controller) controller.abort();
+          finishTurn();
           break;
         case "error":
           typewriter.cancel();
@@ -521,6 +524,7 @@ export default function ChatPage() {
       }
     } catch (e) {
       if (!isCurrentTurn() || typewriterRef.current !== typewriter || controller.signal.aborted) return;
+      if (typewriter.hasPendingDone()) return;
       typewriter.cancel();
       if (e instanceof ApiError && e.message === "请求已取消。") return;
       if (e instanceof ApiError && e.status === 404) {
