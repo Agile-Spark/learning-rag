@@ -1,8 +1,9 @@
 """多分支问答质量基线：强制 standard / adaptive / agentic，逐样本记录并支持离线核对。
 
 基线固定候选答案，只让三条流水线真实执行路由、取证、生成与校验；报告记录生成时间、
-git 提交、配置版本、数据集版本、运行命令与逐样本规则得分。同一命令复跑后用
-`--compare <baseline.json>` 核对规则得分，差异按分支与样本 id 定位。
+git 提交、配置版本、数据集版本、运行命令与逐样本规则得分。复跑核对命令写独立的
+`*-rerun.md` / `*-rerun.json`，再与基线 JSON 比较，绝不覆盖被对照的基线文件；
+差异按分支与样本 id 定位。
 """
 
 from __future__ import annotations
@@ -346,9 +347,14 @@ def recorded_baseline_command(report: Path, repo_root: Path) -> str:
     )
 
 
-def recorded_rerun_command(report: Path, compare_path: Path, repo_root: Path) -> str:
-    report_arg = report_cli_path(report, repo_root)
-    compare_arg = report_cli_path(compare_path, repo_root)
+def rerun_report_path(report: Path) -> Path:
+    """复跑写独立报告，避免覆盖已提交的基线产物。"""
+    return report.with_name(f"{report.stem}-rerun{report.suffix}")
+
+
+def recorded_rerun_command(report: Path, repo_root: Path) -> str:
+    report_arg = report_cli_path(rerun_report_path(report), repo_root)
+    compare_arg = report_cli_path(manifest_path(report), repo_root)
     return (
         "cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation "
         f"--local-dataset ../{DATASET_LABEL} --mode multi-branch "
@@ -466,7 +472,8 @@ def render_baseline_report(manifest: dict[str, Any]) -> str:
             "分别计入拒答、兜底、错误。澄清按「请补充 / 请说明」类问句单独计量。",
             "",
             "基线固定候选答案，只验证三条流水线的路由、取证、生成与校验是否正常执行；"
-            "同一命令复跑后用上面的复跑核对命令比较规则得分，差异会按分支与样本 id 列出。",
+            "用上面的复跑核对命令另写 `*-rerun.md` / `*-rerun.json` 并与基线 JSON 比较，"
+            "不会覆盖本报告与基线数据；差异会按分支与样本 id 列出。",
             "",
         ]
     )

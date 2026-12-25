@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,9 @@ from rag_agent.evaluation.branch_baseline import (
     BRANCHES,
     BranchForcedChat,
     compare_manifests,
+    manifest_path,
+    recorded_rerun_command,
+    rerun_report_path,
     run_branch,
 )
 from rag_agent.evaluation.fact_runtime import FixedCandidateChat
@@ -161,6 +165,91 @@ def test_rerun_compare_passes_and_locates_changed_sample(
     assert "| agentic |" in out
     assert changed["sample_id"] in out
     assert "rules.has_citation" in out
+
+
+def test_recorded_rerun_command_uses_independent_output_paths(tmp_path: Path) -> None:
+    report = tmp_path / "baseline.md"
+    assert rerun_report_path(report) == tmp_path / "baseline-rerun.md"
+    command = recorded_rerun_command(report, tmp_path.parent)
+    assert "baseline-rerun.md" in command
+    assert "--compare" in command
+    assert command.index("baseline-rerun.md") < command.index("baseline.json")
+    # --report 不再指向基线 Markdown 本身
+    assert "--report " + str(report) not in command
+
+
+def test_recorded_rerun_keeps_baseline_and_locates_tampered_sample(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    baseline = _run_baseline(tmp_path)
+    baseline_json = baseline.with_suffix(".json")
+    report_text = baseline.read_text(encoding="utf-8")
+    rerun_line = next(
+        line for line in report_text.splitlines() if line.startswith("- 复跑核对命令：")
+    )
+    assert "baseline-rerun.md" in rerun_line
+    assert baseline.name not in rerun_line
+    assert rerun_line.count("baseline.json") == 1
+
+    md_bytes = baseline.read_bytes()
+    json_bytes = baseline_json.read_bytes()
+    rerun_report = tmp_path / "baseline-rerun.md"
+    argv = [
+        "--local-dataset",
+        str(_dataset_path()),
+        "--mode",
+        "multi-branch",
+        "--report",
+        str(rerun_report),
+        "--compare",
+        str(baseline_json),
+    ]
+    assert main(argv) == 0
+    assert baseline.read_bytes() == md_bytes
+    assert baseline_json.read_bytes() == json_bytes
+    assert manifest_path(rerun_report).is_file()
+    capsys.readouterr()
+
+    manifest = json.loads(json_bytes)
+    changed = manifest["branches"]["standard"]["samples"][0]
+    changed["rules"]["has_citation"] = 1 - int(changed["rules"]["has_citation"])
+    tampered_bytes = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    baseline_json.write_bytes(tampered_bytes)
+
+    assert main(argv) == 1
+    out = capsys.readouterr().out
+    assert "核对失败" in out
+    assert changed["sample_id"] in out and "rules.has_citation" in out
+    # 被对照的基线文件保持篡改后的内容，没有被本次结果覆盖
+    assert baseline_json.read_bytes() == tampered_bytes
+    assert baseline.read_bytes() == md_bytes
+
+
+def test_same_compare_and_output_json_refuses_without_writing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    baseline = _run_baseline(tmp_path)
+    baseline_json = baseline.with_suffix(".json")
+    md_bytes = baseline.read_bytes()
+    json_bytes = baseline_json.read_bytes()
+
+    caplog.set_level(logging.ERROR)
+    code = main(
+        [
+            "--local-dataset",
+            str(_dataset_path()),
+            "--mode",
+            "multi-branch",
+            "--report",
+            str(baseline),
+            "--compare",
+            str(baseline_json),
+        ]
+    )
+    assert code == 2
+    assert "相同" in caplog.text and "baseline-rerun.md" in caplog.text
+    assert baseline.read_bytes() == md_bytes
+    assert baseline_json.read_bytes() == json_bytes
 
 
 def test_compare_manifests_reports_missing_sample_and_branch() -> None:

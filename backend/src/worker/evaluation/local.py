@@ -19,12 +19,15 @@ from rag_agent.config.settings import (
 from rag_agent.evaluation.branch_baseline import (
     BRANCHES,
     build_manifest,
-    compare_with_file,
+    compare_manifests,
+    compare_notes,
     format_diffs,
+    load_manifest,
     manifest_path,
     recorded_baseline_command,
     recorded_rerun_command,
     render_baseline_report,
+    rerun_report_path,
     run_branch,
     write_manifest,
 )
@@ -119,14 +122,26 @@ def _run_multi_branch(*, dataset: Path, report: Path, compare: Path | None) -> i
     except FactSampleError as exc:
         logger.error("%s", exc)
         return 1
-    if compare is not None and not compare.is_file():
-        logger.error("对照文件不存在：%s", compare)
-        return 1
-
     repo_root = find_repo_root(dataset)
     json_path = manifest_path(report)
+    baseline = None
+    if compare is not None:
+        if not compare.is_file():
+            logger.error("对照文件不存在：%s", compare)
+            return 1
+        if compare.resolve() == json_path.resolve():
+            logger.error(
+                "对照文件与本次输出 JSON 相同（%s），会覆盖基线数据；"
+                "请让 --report 指向独立路径，例如 %s。",
+                json_path,
+                rerun_report_path(report),
+            )
+            return 2
+        # 先读入基线内容，保证比较对象是写入前的那份数据。
+        baseline = load_manifest(compare)
+
     command = recorded_baseline_command(report, repo_root)
-    rerun_command = recorded_rerun_command(report, json_path, repo_root)
+    rerun_command = recorded_rerun_command(report, repo_root)
     branch_rows = {branch: run_branch(samples, branch=branch) for branch in BRANCHES}
     manifest = build_manifest(
         branch_rows=branch_rows,
@@ -139,9 +154,10 @@ def _run_multi_branch(*, dataset: Path, report: Path, compare: Path | None) -> i
     write_manifest(json_path, manifest)
     write_mode_report(report, render_baseline_report(manifest))
 
-    if compare is None:
+    if baseline is None:
         return 0
-    diffs, notes = compare_with_file(compare, manifest)
+    diffs = compare_manifests(baseline, manifest)
+    notes = compare_notes(baseline, manifest)
     for note in notes:
         print(note)
     if diffs:

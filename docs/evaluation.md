@@ -292,7 +292,8 @@ env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../d
 分支记在「分支覆盖」里；若强制分支被降级或没跑到，报告会直接标出。
 
 基线固定候选答案，只验证三条流水线的路由、取证、生成与校验是否正常执行；真实生成仍用
-`--mode live-agent`。同一命令复跑后用 `--compare` 读取既有 JSON 核对规则得分：
+`--mode live-agent`。复跑时用独立的输出路径（如 `baseline-rerun.md`）并通过 `--compare`
+读取既有 JSON 核对规则得分：
 
 ```bash
 cd backend
@@ -304,3 +305,5 @@ env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../d
 核对只比较 `answered` / `refused` / `clarified` / `has_citation` / `validation_passed`、
 交付类型、实际分支与 verdict；延迟与答案正文不参与。完全一致时退出码 0；有差异时打印
 `分支 | 样本 id | 字段 | 基线 | 本次` 的表并以 1 退出，评分差异可以直接定位到样本。
+复跑会另写 `*-rerun.md` 与 `*-rerun.json`，不会覆盖基线文件；`--compare` 与本次输出 JSON
+指向同一路径时直接报错并以 2 退出，避免把基线覆盖后再自比。
