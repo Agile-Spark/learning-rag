@@ -12,7 +12,7 @@ agents:
   spec: antigravity
   design: codex
   plan: antigravity
-  implement: claude
+  implement: codex
   review: codex
   verify: claude
 
@@ -21,7 +21,7 @@ models:
   spec: gemini-4-neon
   design: gpt-6.2-sol
   plan: gemini-4-neon
-  implement: "deepseek-v4-1-flash-261214[1m]"
+  implement: gpt-6.2-sol
   review: gpt-6.2-sol
   verify: "deepseek-v4-1-flash-261214[1m]"
 
@@ -29,6 +29,7 @@ effort:
   spec: medium
   design: high
   plan: medium
+  implement: medium
   review: high
 
 approval_required_paths: [migrations/, auth/, .github/, backend/src/rag_agent/infrastructure/db/, backend/src/rag_agent/identity/, backend/src/api/admin/routers/auth.py]
