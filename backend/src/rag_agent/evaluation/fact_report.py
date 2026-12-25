@@ -349,7 +349,7 @@ def merge_after_summary(fixed_path: Path, live_path: Path, summary_path: Path) -
     compare_lines.append("")
     if skipped:
         compare_lines.append(
-            "与 before.md 一样跳过，因此 live 无法做逐条对比。不得把跳过写成 14 条已通过。"
+            "与 before.md 一样跳过，因此 live 无法做逐条对比。真实生成已跳过，未跑 14 条逐条结果。"
         )
         if live_path.is_file():
             live_text = live_path.read_text(encoding="utf-8")

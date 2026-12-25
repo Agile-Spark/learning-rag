@@ -540,3 +540,43 @@ def test_live_agent_without_model_config_skips_with_zero_exit(
     assert "- 是否跳过真实生成：是" in summary
     assert "跳过：未配置 RAG_MODEL_CONFIG" in summary
     assert "after-live 逐条 verdict" not in summary
+
+
+@pytest.mark.parametrize("env_name", ["RAG_JUDGE_MODEL", "RAG_CHAT_MODEL"])
+def test_live_agent_skips_when_model_not_registered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_name: str
+) -> None:
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        "\n".join(
+            [
+                "model_list:",
+                "  - model_name: chat-default",
+                "    litellm_params: {model: openai/gpt-4o, api_key: x, mock_response: hi}",
+                "router_settings: {num_retries: 0}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("worker.evaluation.main.resolve_env_file", lambda: None)
+    monkeypatch.setattr("worker.evaluation.local.resolve_env_file", lambda: None)
+    monkeypatch.setenv("RAG_MODEL_CONFIG", str(config))
+    monkeypatch.delenv("RAG_CHAT_MODEL", raising=False)
+    monkeypatch.delenv("RAG_JUDGE_MODEL", raising=False)
+    monkeypatch.setenv(env_name, "not-registered")
+
+    report = tmp_path / "after-live.md"
+    code = main(
+        [
+            "--local-dataset",
+            str(_dataset_path()),
+            "--mode",
+            "live-agent",
+            "--report",
+            str(report),
+        ]
+    )
+    assert code == 0
+    text = report.read_text(encoding="utf-8")
+    assert "跳过：" in text and "not-registered" in text

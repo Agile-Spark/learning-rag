@@ -36,7 +36,7 @@ from rag_agent.evaluation.fact_samples import FactSample, FactSampleError, load_
 from rag_agent.evaluation.fact_verdict import judge_verdict
 from rag_agent.model_gateway.chat import ChatClient
 from rag_agent.model_gateway.client import ModelGateway
-from rag_agent.model_gateway.exceptions import ModelUnavailableError
+from rag_agent.model_gateway.exceptions import ModelGatewayError
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +148,7 @@ def _live_chat() -> tuple[ChatClient | None, str, Settings | None, ChatClient | 
         chat = gateway.chat()
         judge_chat = gateway.chat(settings.judge_model) if settings.judge_model else None
         return chat, "", settings, judge_chat
-    except (ModelUnavailableError, ConfigError) as exc:
+    except (ModelGatewayError, ConfigError) as exc:
         return None, str(exc), None, None
 
 

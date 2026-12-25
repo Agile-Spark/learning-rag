@@ -145,15 +145,13 @@ class ChatModel:
         timeout: float | None = None,
     ) -> ChatResult:
         request = self._request(messages, temperature, max_tokens)
+        if timeout is not None and timeout <= 0:
+            raise ValueError("timeout 必须是正数")
         try:
             if timeout is None:
                 response = self._router.completion(**request)
             else:
-                if timeout <= 0:
-                    raise ValueError("timeout 必须是正数")
                 response = self._router.completion(**request, timeout=timeout)
-        except ValueError:
-            raise
         except Exception as exc:
             raise translate_litellm_error(exc) from exc
         try:

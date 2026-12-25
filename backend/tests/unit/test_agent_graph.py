@@ -667,6 +667,42 @@ def test_judge_unavailable_without_citations_uses_empty_fallback() -> None:
     assert update["validation_result"]["fallback"] is True
 
 
+@pytest.mark.parametrize(
+    ("candidate", "judge_kwargs"),
+    [
+        (
+            "住宿费和市内交通补贴每日上限均为 800 元。[2]",
+            {"judge_verdict": "contradicted"},
+        ),
+        (
+            "住宿费和市内交通补贴每日上限均为 800 元。[2]",
+            {"judge_error": TimeoutError("slow")},
+        ),
+        ("市内交通补贴每日上限为 999 元。[2]", {}),
+    ],
+)
+def test_high_risk_fallback_keeps_citation_numbering(
+    tmp_path: Path, candidate: str, judge_kwargs: dict[str, Any]
+) -> None:
+    hits = [
+        make_hit(1, text="员工出差住宿费每日上限为 500 元，未经批准不得报销。"),
+        make_hit(2, text="市内交通补贴每日上限为 800 元，凭票据报销。"),
+    ]
+    chat = FakeChat(answers=[candidate], **judge_kwargs)
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, "住宿费和市内交通补贴每日上限是多少？")
+
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert response["validation"]["passed"] is True
+    assert response["validation"]["issues"] == []
+    assert [c["index"] for c in response["citations"]] == [2]
+    assert response["answer"].startswith(FALLBACK_HEADER)
+    assert response["answer"].rstrip().endswith("[2]")
+    assert candidate not in response["answer"]
+    assert _tokens(events) == response["answer"]
+
+
 def test_high_risk_failed_turn_history_and_trace_keep_only_final_answer(tmp_path: Path) -> None:
     candidate = "迟到超过30分钟按旷工半天处理 [1]。"
     traces = FakeTraces()

@@ -199,12 +199,15 @@ def _fallback_citations(state: AgentState) -> list[dict[str, Any]]:
 
 
 def _fallback_update(state: AgentState, retry: int) -> dict[str, Any]:
+    all_citations = state.get("citations", [])
     citations = _fallback_citations(state)
     answer = extractive_fallback(citations, FALLBACK_HEADER) if citations else EMPTY_FALLBACK
     emit({"type": "reset"})
     emit({"type": "token", "text": answer})
+    # 兜底正文沿用 state.citations 的原始编号，二次校验必须对照完整列表，
+    # 否则只引 [2] / [1][3] 时会被误判为 invalid_citation，引用列表被清空。
     fallback_check = check_answer(
-        answer, citations, state.get("context", ""), require_citation=False
+        answer, all_citations, state.get("context", ""), require_citation=False
     )
     return {
         "next_action": "fallback",
