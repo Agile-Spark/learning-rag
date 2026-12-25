@@ -240,10 +240,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       ) {
         return;
       }
+      if (e instanceof DOMException && e.name === "AbortError") return;
       if (e instanceof ApiError && e.message === "请求已取消。") return;
       const statusCode = e instanceof ApiError ? e.status : undefined;
-      const networkFailure = e instanceof TypeError || statusCode === 0;
-      if (statusCode === 503 || networkFailure) {
+      if (statusCode === 503 || statusCode === 0) {
         const message = e instanceof ApiError ? e.message : "认证服务暂不可用，请稍后重试。";
         if (!options?.silent) {
           setStatus("unavailable");
