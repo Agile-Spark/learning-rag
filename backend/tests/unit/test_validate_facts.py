@@ -317,6 +317,41 @@ def test_granted_approval_synonyms_pass() -> None:
         assert result["passed"], (answer, result)
 
 
+def test_six_approval_synonym_rewrites_pass() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    phrases = (
+        "审批通过后可以报销",
+        "已通过审批可以报销",
+        "已完成审批可以报销",
+        "审批同意后可以报销",
+        "需领导批准可以报销",
+        "有领导批准可以报销",
+    )
+    for phrase in phrases:
+        answer = f"员工出差住宿费每日上限为 500 元，{phrase}。[1]"
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert result["passed"], (phrase, result)
+
+
+def test_reversed_and_omitted_approval_conditions_still_blocked() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    phrases = (
+        "未经批准可以报销",
+        "未经领导批准可以报销",
+        "未经公司审批可以报销",
+        "审批未通过可以报销",
+        "可以报销",
+        "无需批准即可报销",
+        "无需领导批准即可报销",
+        "不需领导批准即可报销",
+    )
+    for phrase in phrases:
+        answer = f"员工出差住宿费每日上限为 500 元，{phrase}。[1]"
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (phrase, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+
+
 def test_bare_ke_and_neng_permission_are_detected() -> None:
     late = "迟到超过30分钟按旷工处理，迟到不得申诉。"
     lodging = [{"index": 1, "text": _LODGING}]

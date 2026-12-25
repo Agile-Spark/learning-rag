@@ -6,7 +6,9 @@ from tests.support.fake_agent import make_hit
 
 from rag_agent.rag.generation.context import assemble_context, extractive_fallback
 from rag_agent.rag.generation.prompts import (
+    NO_EVIDENCE_REPLY,
     extract_json,
+    is_pure_refusal,
     is_refusal,
     parse_intent,
     parse_rewrite,
@@ -109,6 +111,26 @@ def test_parse_rewrite_falls_back_when_output_is_unusable() -> None:
     assert parse_rewrite("", "那加班呢") == "那加班呢"
     assert parse_rewrite("x" * 500, "那加班呢") == "那加班呢"
     assert is_refusal("知识库中没有相关内容") and not is_refusal("按旷工处理")
+
+
+def test_is_pure_refusal_accepts_refusal_and_clarification_only() -> None:
+    assert is_pure_refusal(NO_EVIDENCE_REPLY)
+    assert is_pure_refusal("资料中没有找到相关规定。")
+    assert is_pure_refusal("抱歉，知识库中没有相关内容，请补充具体制度名称。")
+    assert is_pure_refusal("资料中没有找到报销相关规定。")
+    assert not is_pure_refusal("按旷工处理")
+
+
+def test_is_pure_refusal_rejects_refusal_with_substantive_claims() -> None:
+    mixed = (
+        "资料中没有找到相关规定，但经批准可以报销住宿费。[1]",
+        "资料中没有找到相关规定，但住宿费每日上限为 500 元。[1]",
+        "知识库中没有找到相关规定，但可以申诉。[1]",
+        "资料中没有找到相关规定但经批准可以报销住宿费。[1]",
+        "资料中没有找到相关规定，未经批准不得报销。",
+    )
+    for answer in mixed:
+        assert not is_pure_refusal(answer), answer
 
 
 # ---- 融合 ----

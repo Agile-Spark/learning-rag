@@ -20,6 +20,66 @@ FALLBACK_HEADER = "未能生成通过校验的回答，以下是检索到的最�
 # 答案里出现这些说法，视为明确的「没有依据」类回答，不要求带引用。
 _REFUSAL_MARKERS = ("没有找到", "未找到", "没有相关", "无法从", "资料中没有", "知识库中没有")
 
+# 纯拒答：整段回复只有拒答与澄清引导，不夹带任何业务/规则断言。
+_REFUSAL_CLAUSE_SPLIT = re.compile(r"[。！？!?；;，,、\n]+")
+_REFUSAL_GUIDANCE_PREFIXES = (
+    "请补充",
+    "请说明",
+    "请确认",
+    "请提供",
+    "请换个说法",
+    "请再",
+    "请问",
+    "请咨询",
+    "请以原文",
+    "可以换",
+    "可以再",
+    "或者",
+    "建议",
+    "需要您",
+    "请您",
+)
+_REFUSAL_ASSERTION_WORDS = (
+    "批准",
+    "审批",
+    "允许",
+    "许可",
+    "可以",
+    "不得",
+    "不能",
+    "禁止",
+    "必须",
+    "应当",
+    "须",
+    "需",
+    "上限",
+    "下限",
+    "比例",
+    "金额",
+    "期限",
+    "标准",
+    "条件",
+    "资格",
+    "义务",
+)
+_REFUSAL_TOPIC_WORDS = (
+    "报销",
+    "申诉",
+    "申请",
+    "请假",
+    "旷工",
+    "住宿",
+    "补贴",
+    "工资",
+    "年假",
+    "公积金",
+    "试用期",
+    "加班",
+    "工作日",
+    "自然日",
+)
+_REFUSAL_ASSERTION_RE = re.compile(r"\d|\[|元|%|％|个月|小时|工作日|自然日|天|日")
+
 CLASSIFY_SYSTEM = """你是企业制度知识库问答系统的意图分类器。根据「当前问题」和对话历史，判断意图：
 - knowledge_qa：询问公司制度、流程、规定、条款、审批、权限、报销、考勤等，需要查知识库才能回答
 - chitchat：问候、感谢、告别、询问你是谁/能做什么等寒暄
@@ -43,6 +103,31 @@ CHITCHAT_SYSTEM = (
 
 def is_refusal(text: str) -> bool:
     return any(marker in text for marker in _REFUSAL_MARKERS)
+
+
+def _has_refusal_assertion(clause: str) -> bool:
+    if _REFUSAL_ASSERTION_RE.search(clause):
+        return True
+    return any(word in clause for word in _REFUSAL_ASSERTION_WORDS)
+
+
+def is_pure_refusal(text: str) -> bool:
+    """仅当整段回复只是在拒答、没有夹带实质性业务/规则断言时返回 True。"""
+    if not is_refusal(text):
+        return False
+    for raw in _REFUSAL_CLAUSE_SPLIT.split(text):
+        clause = raw.strip()
+        if not clause:
+            continue
+        if any(marker in clause for marker in _REFUSAL_MARKERS):
+            if _has_refusal_assertion(clause):
+                return False
+            continue
+        if any(clause.startswith(prefix) for prefix in _REFUSAL_GUIDANCE_PREFIXES):
+            continue
+        if _has_refusal_assertion(clause) or any(word in clause for word in _REFUSAL_TOPIC_WORDS):
+            return False
+    return True
 
 
 def _history_messages(history: list[ChatMessage]) -> list[ChatMessage]:
