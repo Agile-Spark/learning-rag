@@ -1,7 +1,8 @@
 """RAG 问答图。
 
 共享前缀：initialize → fast_route
-旁路：chitchat → reply_chitchat ⇄ chitchat_fallback → format_response
+旁路：chitchat → reply_chitchat（条件回边重试；成功 → format_response，超限 → chitchat_fallback）
+      chitchat_fallback → format_response
       out_of_scope / 证据不足 → reply_fixed → format_response
 知识路径：plan_request 或 prepare_standard
   → standard：dense/sparse → fusion → rerank → evaluate_retrieval

@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 GRAPH_RECURSION_LIMIT = 64
 GRAPH_MAX_CONCURRENCY = 4
 _SUBGRAPH_NODES = frozenset({"execute_agentic", "execute_adaptive"})
+# Send 并行的同批步骤在 trace.input 中携带原动作下标，用于统一排序口径。
+_PARALLEL_ORDER_KEY = "order"
 
 
 class AgentRuntime:
@@ -102,6 +104,38 @@ class AgentRuntime:
         response: dict[str, Any] = {}
         trace_id = ""
         trace_record: dict[str, Any] | None = None
+        # 并行 Send 的更新按完成顺序到达 stream，父图 reducer 按任务顺序合并；
+        # 按 trace.input 里的动作 order 缓冲同批步骤，保证 node 事件与 steps 和父状态一致。
+        pending: dict[tuple[str, ...], list[tuple[int, str, dict[str, Any]]]] = {}
+
+        def emit_update(node: str, update: dict[str, Any]) -> list[dict[str, Any]]:
+            nonlocal response, trace_id, trace_record
+            record = update["trace"][-1]
+            steps.append(record)
+            events: list[dict[str, Any]] = [{"event": "node", "data": record}]
+            if node == "format_response":
+                response = update["response"]
+            elif node == "persist_trace":
+                trace_id = update["trace_id"]
+                trace_record = update.get("trace_record")
+            return events
+
+        def flush_pending(namespace: tuple[str, ...]) -> list[dict[str, Any]]:
+            queued = pending.pop(namespace, None)
+            if not queued:
+                return []
+            queued.sort(key=lambda item: item[0])
+            events: list[dict[str, Any]] = []
+            for _, node, update in queued:
+                events.extend(emit_update(node, update))
+            return events
+
+        def flush_all_pending() -> list[dict[str, Any]]:
+            events: list[dict[str, Any]] = []
+            for namespace in list(pending):
+                events.extend(flush_pending(namespace))
+            return events
+
         try:
             for namespace, mode, chunk in self._graph.stream(
                 {
@@ -143,16 +177,27 @@ class AgentRuntime:
                     # 子图边界汇总更新带着累计 trace；叶子节点已逐条上报，跳过避免重复。
                     if namespace == () and node in _SUBGRAPH_NODES:
                         continue
-                    if update.get("trace"):
-                        record = update["trace"][-1]
-                        steps.append(record)
-                        yield {"event": "node", "data": record}
+                    record = update["trace"][-1] if update.get("trace") else None
+                    order = _input_order(record)
+                    if order is not None:
+                        pending.setdefault(namespace, []).append((order, node, update))
+                        continue
+                    for event in flush_pending(namespace):
+                        yield event
+                    if record is not None:
+                        for event in emit_update(node, update):
+                            yield event
+                        continue
                     if node == "format_response":
                         response = update["response"]
                     elif node == "persist_trace":
                         trace_id = update["trace_id"]
                         trace_record = update.get("trace_record")
+            for event in flush_all_pending():
+                yield event
         except Exception as exc:
+            for event in flush_all_pending():
+                yield event
             code, message = _describe_error(exc)
             logger.exception("对话失败 request_id=%s", request_id)
             self._save_failed_trace(chat, question, steps, exc, started, trace_id=trace_id)
@@ -267,6 +312,18 @@ def _with_traced_models(deps: AgentDeps) -> AgentDeps:
     return replace(
         deps, chat=chat, rewrite_chat=rewrite_chat, judge_chat=judge_chat, reranker=reranker
     )
+
+
+def _input_order(record: dict[str, Any] | None) -> int | None:
+    if record is None:
+        return None
+    node_input = record.get("input")
+    if not isinstance(node_input, dict):
+        return None
+    order = node_input.get(_PARALLEL_ORDER_KEY)
+    if isinstance(order, int) and not isinstance(order, bool):
+        return order
+    return None
 
 
 def _describe_error(exc: Exception) -> tuple[str, str]:

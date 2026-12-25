@@ -63,6 +63,7 @@ from rag_agent.agent.nodes.retrieve import (
 from rag_agent.agent.nodes.route import fast_route
 from rag_agent.agent.planning.prompts import AGENTIC_SYSTEM, PLAN_SYSTEM
 from rag_agent.agent.planning.types import CHITCHAT_FALLBACK, MAX_CHITCHAT_TRIES
+from rag_agent.agent.planning.validate import validate_plan
 from rag_agent.agent.routers import (
     after_adaptive,
     after_agentic,
@@ -173,6 +174,40 @@ def test_traced_marks_node_attr_on_exception(takes_runtime: bool) -> None:
         with pytest.raises(RuntimeError) as caught:
             node({})
     assert getattr(caught.value, NODE_ATTR) == ("boom_two" if takes_runtime else "boom_one")
+
+
+def _boom_inputs_one(state: Any) -> dict[str, Any]:
+    raise ValueError("inputs-one")
+
+
+def _boom_inputs_two(state: Any, runtime: Any) -> dict[str, Any]:
+    raise ValueError("inputs-two")
+
+
+def _boom_summarize(update: dict[str, Any]) -> dict[str, Any]:
+    raise ValueError("summary")
+
+
+@pytest.mark.parametrize(
+    ("name", "inputs", "summarize"),
+    [
+        ("cb-inputs-one", _boom_inputs_one, None),
+        ("cb-inputs-two", _boom_inputs_two, None),
+        ("cb-summarize", None, _boom_summarize),
+    ],
+)
+def test_traced_marks_node_attr_when_callbacks_raise(
+    name: str,
+    inputs: Any,
+    summarize: Any,
+) -> None:
+    @traced(name, summarize, inputs=inputs)
+    def node(state: dict[str, Any], runtime: Any) -> dict[str, Any]:
+        return {"value": 1}
+
+    with pytest.raises(ValueError) as caught:
+        node({}, _rt(make_deps(Path("."))))
+    assert getattr(caught.value, NODE_ATTR) == name
 
 
 def test_graphs_use_agent_deps_context_schema_and_subgraph_checkpointer_off() -> None:
@@ -387,7 +422,9 @@ def test_format_response_and_persist_trace(tmp_path: Path) -> None:
 
     state.update(formatted)
     persisted = persist_trace(state, _rt(deps))
-    assert persisted["trace_record"]["steps"] == state["trace"]
+    saved_steps = persisted["trace_record"]["steps"]
+    assert saved_steps == [*state["trace"], *persisted["trace"]]
+    assert saved_steps[-1]["node"] == "persist_trace"
     no_traces = persist_trace(state, _rt(make_deps(tmp_path)))
     assert "trace_record" not in no_traces
 
@@ -426,8 +463,12 @@ def test_chitchat_fallback_emits_fallback_text(
     update = chitchat_fallback(_state(chitchat_attempt=MAX_CHITCHAT_TRIES))
     assert update["answer"] == CHITCHAT_FALLBACK
     assert update["citations"] == [] and update["evidence_sufficient"] is False
-    assert events == [{"type": "token", "text": CHITCHAT_FALLBACK}]
+    assert events == [{"type": "reset"}, {"type": "token", "text": CHITCHAT_FALLBACK}]
     assert update["trace"][-1]["node"] == "chitchat_fallback"
+
+    events.clear()
+    chitchat_fallback(_state(chitchat_attempt=0))
+    assert events == [{"type": "token", "text": CHITCHAT_FALLBACK}]
 
 
 def test_reply_fixed_variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -558,6 +599,27 @@ def test_after_agentic_decide_routes() -> None:
     assert after_agentic_decide({"pending_action": None, "stop_reason": ""}) == "agentic_decide"
 
 
+# ---- 规划校验 ----
+
+
+def test_validate_plan_accepts_duplicate_and_auto_colliding_action_ids() -> None:
+    draft = {
+        "mode": "adaptive",
+        "rewritten_query": "迟到怎么处理？",
+        "task": "lookup",
+        "evidence_kind": "passages",
+        "actions": [
+            {"type": "search_passages", "query": "q1"},
+            {"id": "a1", "type": "search_passages", "query": "q2"},
+            {"id": "same", "type": "search_passages", "query": "q3"},
+            {"id": "same", "type": "search_passages", "query": "q4"},
+        ],
+    }
+    plan = validate_plan(draft, question=QUESTION, rewritten=QUESTION, category="")
+    assert plan["mode"] == "adaptive"
+    assert [action["id"] for action in plan["actions"]] == ["a1", "a1", "same", "same"]
+
+
 # ---- Adaptive 节点 ----
 
 
@@ -655,6 +717,48 @@ def test_adaptive_merge_overrides_by_id_orders_and_dedupes() -> None:
     )
     assert overridden["lanes"][0]["ok"] is False
     assert overridden["reranked_results"] == []
+
+
+def test_adaptive_merge_preserves_positions_for_duplicate_action_ids() -> None:
+    actions = [
+        {"id": "same", "type": "search_passages", "query": "q-first"},
+        {"id": "other", "type": "search_passages", "query": "q-other"},
+        {"id": "same", "type": "search_passages", "query": "q-last"},
+    ]
+    hit2 = make_hit(2)
+    hit3 = make_hit(3)
+    merged = adaptive_merge(
+        {
+            "actions": actions,
+            "lanes": [],
+            "round_lanes": [
+                {"order": 0, "id": "same", "ok": True, "hits": [hit2]},
+                {"order": 1, "id": "other", "ok": True, "hits": [hit2]},
+                {"order": 2, "id": "same", "ok": True, "hits": [hit3]},
+            ],
+        }
+    )
+    assert [lane["id"] for lane in merged["lanes"]] == ["same", "other", "same"]
+    assert [lane["order"] for lane in merged["lanes"]] == [0, 1, 2]
+    assert [hit["chunk_id"] for hit in merged["reranked_results"]] == [
+        hit3["chunk_id"],
+        hit2["chunk_id"],
+    ]
+
+    overridden = adaptive_merge(
+        {
+            "actions": actions,
+            "lanes": [
+                {"order": 0, "id": "same", "ok": True, "hits": [hit2]},
+                {"order": 1, "id": "other", "ok": True, "hits": [hit2]},
+            ],
+            "round_lanes": [{"order": 0, "id": "same", "ok": False, "hits": []}],
+        }
+    )
+    assert [lane["id"] for lane in overridden["lanes"]] == ["same", "other", "same"]
+    assert [lane["order"] for lane in overridden["lanes"]] == [0, 1, 2]
+    assert all(lane["ok"] is False for lane in (overridden["lanes"][0], overridden["lanes"][2]))
+    assert [hit["chunk_id"] for hit in overridden["reranked_results"]] == [hit2["chunk_id"]]
 
 
 def test_adaptive_evaluate_retry_and_refuse(tmp_path: Path) -> None:

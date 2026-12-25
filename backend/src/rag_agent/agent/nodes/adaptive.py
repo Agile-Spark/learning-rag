@@ -133,8 +133,10 @@ def adaptive_merge(state: AdaptiveState) -> dict[str, Any]:
                 "ok": False,
                 "hits": [],
             }
+        else:
+            # 同 ID 的最新 lane 覆盖该 ID 的所有动作，但每个位置保留原动作下标，避免重排。
+            lane = {**lane, "order": index}
         lanes.append(lane)
-    lanes.sort(key=lambda lane: int(lane.get("order", 0)))
     hits: list[dict[str, Any]] = []
     seen: set[str] = set()
     for lane in lanes:

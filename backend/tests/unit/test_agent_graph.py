@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
@@ -114,7 +115,7 @@ def test_full_path_for_knowledge_question(tmp_path: Path) -> None:
     assert len(chat.complete_calls) == 1 and len(chat.stream_calls) == 1
     saved = traces.saved[0]
     assert saved["trace_id"] == done["trace_id"] and saved["status"] == "ok"
-    assert {s["node"] for s in saved["steps"]} == set(STANDARD_PATH[:-1])
+    assert [s["node"] for s in saved["steps"]] == STANDARD_PATH
     assert (
         "参考资料" in chat.stream_calls[0][0].content
         and "[1] 《制度1》" in chat.stream_calls[0][0].content
@@ -1507,6 +1508,29 @@ def test_chitchat_empty_reply_falls_back_after_retries(tmp_path: Path) -> None:
     assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 56
 
 
+def test_chitchat_whitespace_reply_clears_draft_before_fallback(tmp_path: Path) -> None:
+    traces = FakeTraces()
+    chat = FakeChat(chitchat_answers=[" ", " \n "])
+    runtime = _runtime(tmp_path, chat=chat, traces=traces)
+    events = _run(runtime, "你好")
+
+    response = _done(events)["response"]
+    assert response["answer"] == CHITCHAT_FALLBACK
+    reset_indexes = [i for i, e in enumerate(events) if e["event"] == "reset"]
+    assert reset_indexes
+    last_reset = reset_indexes[-1]
+    before_reset = "".join(e["data"]["text"] for e in events[:last_reset] if e["event"] == "token")
+    assert before_reset and not before_reset.strip()
+    after_reset = "".join(e["data"]["text"] for e in events[last_reset:] if e["event"] == "token")
+    assert after_reset == response["answer"] == CHITCHAT_FALLBACK
+    reply_steps = [
+        e["data"] for e in events if e["event"] == "node" and e["data"]["node"] == "reply_chitchat"
+    ]
+    assert [s["usage"]["total_tokens"] for s in reply_steps] == [28, 28]
+    saved = traces.saved[0]["steps"]
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 56
+
+
 # ---- 子图流与 Trace / Usage 一致性（AC-8） ----
 
 
@@ -1596,8 +1620,7 @@ def test_subgraph_success_trace_and_usage_are_consistent(tmp_path: Path) -> None
     trace = state["trace"]
     saved = traces.saved[0]["steps"]
 
-    assert steps == trace
-    assert saved == trace[:-1]
+    assert steps == trace == saved
     assert trace[-1]["node"] == "persist_trace"
     assert [s["node"] for s in steps] == [
         "initialize",
@@ -1629,8 +1652,7 @@ def test_subgraph_degraded_trace_and_usage_are_consistent(tmp_path: Path) -> Non
     trace = runtime._graph.get_state({"configurable": {"thread_id": thread_id}}).values["trace"]
     saved = traces.saved[0]["steps"]
 
-    assert steps == trace
-    assert saved == trace[:-1]
+    assert steps == trace == saved
     degraded = [s for s in saved if s.get("status") == "degraded"]
     assert len(degraded) == 2
     assert all(s["node"] == "adaptive_run_action" for s in degraded)
@@ -1640,6 +1662,87 @@ def test_subgraph_degraded_trace_and_usage_are_consistent(tmp_path: Path) -> Non
     ]
     assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == 32
     assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 32
+
+
+class DelayedQuerySearch(FakeSearch):
+    def __init__(
+        self, by_query: dict[str, list[dict[str, Any]]], delays: dict[str, float] | None = None
+    ) -> None:
+        super().__init__(sparse=[])
+        self._by_query = by_query
+        self._delays = delays or {}
+
+    def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        delay = self._delays.get(query, 0.0)
+        if delay:
+            time.sleep(delay)
+        self.queries.append(("dense", query, top_k))
+        return [dict(hit) for hit in self._by_query.get(query, [])]
+
+
+def test_parallel_adaptive_steps_stream_and_saved_order_match_parent_state(
+    tmp_path: Path,
+) -> None:
+    traces = FakeTraces()
+    plan = _adaptive_plan(
+        actions=[
+            {"id": "a0", "type": "search_passages", "query": "慢查询"},
+            {"id": "a1", "type": "search_passages", "query": "快查询"},
+        ]
+    )
+    search = DelayedQuerySearch(
+        {
+            "慢查询": [make_hit(1)],
+            "快查询": [make_hit(2)],
+        },
+        delays={"慢查询": 0.15},
+    )
+    chat = FakeChat(needs_plan=True, plan=plan)
+    runtime = _runtime(tmp_path, chat=chat, search=search, traces=traces)
+    events = _run(runtime, "迟到怎么处理？", session_id="s-parallel-order")
+
+    steps = [e["data"] for e in events if e["event"] == "node"]
+    run_steps = [step for step in steps if step["node"] == "adaptive_run_action"]
+    assert [step["input"]["order"] for step in run_steps] == [0, 1]
+    trace = runtime._graph.get_state(
+        {"configurable": {"thread_id": personal_thread_id("s-parallel-order")}}
+    ).values["trace"]
+    saved = traces.saved[0]["steps"]
+    assert steps == trace == saved
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == sum(
+        s.get("usage", {}).get("total_tokens", 0) for s in saved
+    )
+
+
+def test_adaptive_duplicate_action_ids_keep_citation_order(tmp_path: Path) -> None:
+    question = "迟到怎么处理？"
+    plan = _adaptive_plan(
+        rewritten_query=question,
+        actions=[
+            {"id": "same", "type": "search_passages", "query": "旧查询"},
+            {"id": "other", "type": "search_passages", "query": "另一路"},
+            {"id": "same", "type": "search_passages", "query": "新查询"},
+        ],
+    )
+    evidence = "迟到超过30分钟按旷工半天处理。"
+    search = DelayedQuerySearch(
+        {
+            "旧查询": [make_hit(2, vector=0.9, text=evidence)],
+            "另一路": [make_hit(2, vector=0.9, text=evidence)],
+            "新查询": [make_hit(3, vector=0.9, text=evidence)],
+        }
+    )
+    chat = FakeChat(
+        needs_plan=True,
+        plan=plan,
+        answers=["迟到超过30分钟按旷工半天处理 [1][2]。"],
+    )
+    runtime = _runtime(tmp_path, chat=chat, search=search)
+    events = _run(runtime, question, session_id="s-duplicate-ids")
+
+    response = _done(events)["response"]
+    assert [citation["title"] for citation in response["citations"]] == ["制度3", "制度2"]
+    assert [citation["index"] for citation in response["citations"]] == [1, 2]
 
 
 def test_subgraph_exception_saves_steps_consistent_with_runtime(tmp_path: Path) -> None:

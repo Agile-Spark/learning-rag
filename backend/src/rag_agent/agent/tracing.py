@@ -84,28 +84,35 @@ def traced(
 
         def run(state: Mapping[str, Any], runtime: Any) -> dict[str, Any]:
             started = time.monotonic()
-            node_input: dict[str, Any] = {}
-            if inputs is not None:
-                node_input = inputs(state, runtime) if inputs_take_runtime else inputs(state)
             try:
+                node_input: dict[str, Any] = {}
+                if inputs is not None:
+                    node_input = inputs(state, runtime) if inputs_take_runtime else inputs(state)
                 update = node(state, runtime) if takes_runtime else node(state)
+                reason = update.pop("_degraded", None)
+                usage = update.pop("_usage", None)
+                record: dict[str, Any] = {
+                    "node": name,
+                    "status": "degraded" if reason else "ok",
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                    "input": node_input,
+                    "summary": summarize(update) if summarize else {},
+                }
             except Exception as exc:
                 setattr(exc, NODE_ATTR, name)
                 raise
-            reason = update.pop("_degraded", None)
-            usage = update.pop("_usage", None)
-            record: dict[str, Any] = {
-                "node": name,
-                "status": "degraded" if reason else "ok",
-                "duration_ms": int((time.monotonic() - started) * 1000),
-                "input": node_input,
-                "summary": summarize(update) if summarize else {},
-            }
             if reason:
                 record["reason"] = reason
             if usage:
                 record["usage"] = usage
             update["trace"] = [{RESET_KEY: True}, record] if reset else [record]
+            # 节点返回落库轨迹时，把本步记录补到末尾，避免 trace_record.steps 停在上一节点。
+            trace_record = update.get("trace_record")
+            if isinstance(trace_record, dict) and isinstance(trace_record.get("steps"), list):
+                update["trace_record"] = {
+                    **trace_record,
+                    "steps": [*trace_record["steps"], record],
+                }
             return update
 
         if takes_runtime:

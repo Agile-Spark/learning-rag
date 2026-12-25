@@ -68,6 +68,9 @@ def reply_chitchat(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, 
     inputs=lambda s: {"attempts": s.get("chitchat_attempt", 0)},
 )
 def chitchat_fallback(state: AgentState) -> dict[str, Any]:
+    # 最后一轮可能已输出空白草稿，先 reset 再发兜底文本，保证客户端拼接结果与 response 一致。
+    if int(state.get("chitchat_attempt", 0)) > 0:
+        emit({"type": "reset"})
     _emit(CHITCHAT_FALLBACK)
     return {
         "answer": CHITCHAT_FALLBACK,

@@ -90,6 +90,7 @@ def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str
     update: dict[str, Any] = {
         "deadline_at": deadline_at,
         "iteration": iteration,
+        "tool_calls": tool_calls,
         "pending_action": None,
     }
     if now >= deadline_at:

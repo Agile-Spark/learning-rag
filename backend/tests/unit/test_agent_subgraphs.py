@@ -187,6 +187,7 @@ def test_agentic_multi_round_usage_sums_all_model_calls(tmp_path: Path) -> None:
     decides = [r for r in output["trace"] if r["node"] == "agentic_decide"]
     assert len(decides) == 2
     assert all(r["usage"]["total_tokens"] == 16 for r in decides)
+    assert [r["summary"]["tool_calls"] for r in decides] == [1, 1]
     assert _usage_total(output["trace"]) == 32 == len(chat.complete_calls) * 16
     assert [hit["chunk_id"] for hit in output["reranked_results"]] == ["doc1:0", "doc2:0"]
     assert search.calls == ["考勤审批"]
@@ -302,6 +303,36 @@ def test_adaptive_merges_in_action_order_when_completed_out_of_order(tmp_path: P
     assert [r["summary"]["order"] for r in run_records] == [0, 1, 2]
     assert [r["summary"]["id"] for r in run_records] == ["id1", "id2", "id3"]
     assert output["evidence_sufficient"] is True and output["partial"] is False
+
+
+def test_adaptive_duplicate_action_ids_merge_by_latest_lane_keeping_positions(
+    tmp_path: Path,
+) -> None:
+    actions = [
+        {"id": "same", "type": "search_passages", "query": "q-first"},
+        {"id": "other", "type": "search_passages", "query": "q-other"},
+        {"id": "same", "type": "search_passages", "query": "q-last"},
+    ]
+    hit2 = make_hit(2)
+    hit3 = make_hit(3)
+    search = ScriptedSearch(
+        script={
+            "q-first": [[hit2]],
+            "q-other": [[hit2]],
+            "q-last": [[hit3]],
+        },
+        delays={"q-first": 0.06, "q-other": 0.03},
+    )
+    deps = make_deps(tmp_path, search=search)
+    output = _run_adaptive(deps, actions, config={"max_concurrency": 4})
+
+    assert [hit["chunk_id"] for hit in output["reranked_results"]] == [
+        hit3["chunk_id"],
+        hit2["chunk_id"],
+    ]
+    assert [hit["title"] for hit in output["reranked_results"]] == ["制度3", "制度2"]
+    run_records = [r for r in output["trace"] if r["node"] == "adaptive_run_action"]
+    assert [r["summary"]["order"] for r in run_records] == [0, 1, 2]
 
 
 def test_adaptive_supports_custom_action_id_and_retries_only_missing_lane(tmp_path: Path) -> None:
