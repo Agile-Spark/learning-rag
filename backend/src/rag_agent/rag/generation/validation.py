@@ -22,11 +22,18 @@ _SEGMENT_SPLIT = re.compile(r"[；;]")
 _CLAIM_SPLIT = re.compile(r"[，、]|且")
 _FULLWIDTH = str.maketrans("０１２３４５６７８９％．，", "0123456789%.,")
 _NUMBER = r"\d+(?:\.\d+)?"
+_CN_NUMERAL = r"[零一二两三四五六七八九十百千万点]+"
+_CN_DURATION_NUMERAL = r"[零一二两三四五六七八九十百千点]+"
+_CN_NUMERAL_GUARDS = frozenset("第每某这那有")
 
 _AMOUNT_RE = re.compile(rf"({_NUMBER})(万元|元)")
+_CN_AMOUNT_RE = re.compile(rf"({_CN_NUMERAL})(万元|元)")
 _RATIO_RE = re.compile(rf"({_NUMBER})%|百分之({_NUMBER})")
+_CN_RATIO_RE = re.compile(rf"百分之({_CN_NUMERAL})|百分百")
 _DAY_TYPE_RE = re.compile(rf"({_NUMBER})个?(工作日|自然日)")
+_CN_DAY_TYPE_RE = re.compile(rf"({_CN_DURATION_NUMERAL})个?(工作日|自然日)")
 _DURATION_RE = re.compile(rf"({_NUMBER})(个月|分钟|小时|日|天|月|周)")
+_CN_DURATION_RE = re.compile(rf"({_CN_DURATION_NUMERAL})(个月|分钟|小时|日|天|月|周)")
 _BARE_NUMBER_RE = re.compile(_NUMBER)
 _UNAPPROVED_RE = re.compile(
     r"(?:未经|没经|没有经过|未经过|没有得到|未得到|没有获|未获)"
@@ -111,6 +118,7 @@ class _Fact:
     raw: str
     start: int
     end: int
+    raw_value: float
 
 
 def validate_answer(
@@ -264,6 +272,8 @@ def _objects_near(text: str, start: int, end: int) -> set[str]:
 def _align_fact(fact: _Fact, support_facts: list[_Fact]) -> str:
     same_value = [item for item in support_facts if item.value == fact.value]
     if not same_value:
+        if any(item.raw_value == fact.raw_value for item in support_facts):
+            return "mismatch"
         return "missing"
     compatible = [item for item in same_value if _units_compatible(fact, item)]
     if not compatible:
@@ -283,41 +293,119 @@ def _units_compatible(claim: _Fact, source: _Fact) -> bool:
     return claim.kind == source.kind and claim.unit == source.unit
 
 
-def _normalize_duration_unit(unit: str) -> str:
-    return "日" if unit == "天" else unit
+def _normalize_fact(kind: str, value: float, unit: str) -> tuple[str, float, str]:
+    if kind == "amount":
+        if unit == "万元":
+            return "amount", value * 10000, "元"
+        return "amount", value, "元"
+    if kind == "ratio":
+        return "ratio", value, "%"
+    if kind in {"day_type", "duration"}:
+        day_unit = "日" if unit in {"日", "天", "自然日"} else unit
+        return "duration", value, day_unit
+    return kind, value, unit
+
+
+def _parse_chinese_number(text: str) -> float | None:
+    digits = {
+        "零": 0,
+        "一": 1,
+        "二": 2,
+        "两": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+        "九": 9,
+    }
+    units = {"十": 10, "百": 100, "千": 1000}
+    integer_part, _, decimal_part = text.partition("点")
+    if not integer_part or (text.endswith("点") and not decimal_part):
+        return None
+    fraction = 0.0
+    if decimal_part:
+        if any(ch not in digits for ch in decimal_part):
+            return None
+        fraction = float(f"0.{''.join(str(digits[ch]) for ch in decimal_part)}")
+    total = 0
+    section = 0
+    number = 0
+    for ch in integer_part:
+        if ch in digits:
+            number = digits[ch]
+        elif ch in units:
+            section += (number or 1) * units[ch]
+            number = 0
+        elif ch == "万":
+            total += (section + number) * 10000
+            section = 0
+            number = 0
+        else:
+            return None
+    return float(total + section + number) + fraction
 
 
 def _extract_facts(text: str) -> list[_Fact]:
     facts: list[_Fact] = []
     consumed = [False] * len(text)
 
-    def take(match: re.Match[str], kind: str, value: float, unit: str) -> None:
+    def take(
+        match: re.Match[str],
+        kind: str,
+        value: float,
+        unit: str,
+        *,
+        raw_value: float | None = None,
+        guard: bool = False,
+    ) -> None:
         start, end = match.span()
+        if guard and start > 0 and text[start - 1] in _CN_NUMERAL_GUARDS:
+            return
         if any(consumed[start:end]):
             return
         for i in range(start, end):
             consumed[i] = True
+        normalized_kind, normalized_value, normalized_unit = _normalize_fact(kind, value, unit)
         facts.append(
             _Fact(
-                kind=kind,
-                value=value,
-                unit=unit,
+                kind=normalized_kind,
+                value=normalized_value,
+                unit=normalized_unit,
                 direction=_direction_near(text, start, end),
-                raw=_format_number(value),
+                raw=_format_number(value if raw_value is None else raw_value),
                 start=start,
                 end=end,
+                raw_value=value if raw_value is None else raw_value,
             )
         )
 
     for match in _AMOUNT_RE.finditer(text):
         take(match, "amount", float(match.group(1)), match.group(2))
+    for match in _CN_AMOUNT_RE.finditer(text):
+        parsed = _parse_chinese_number(match.group(1))
+        if parsed is not None:
+            take(match, "amount", parsed, match.group(2))
     for match in _RATIO_RE.finditer(text):
         raw = match.group(1) or match.group(2)
         take(match, "ratio", float(raw), "%")
+    for match in _CN_RATIO_RE.finditer(text):
+        parsed = 100.0 if match.group(1) is None else _parse_chinese_number(match.group(1))
+        if parsed is not None:
+            take(match, "ratio", parsed, "%")
     for match in _DAY_TYPE_RE.finditer(text):
         take(match, "day_type", float(match.group(1)), match.group(2))
+    for match in _CN_DAY_TYPE_RE.finditer(text):
+        parsed = _parse_chinese_number(match.group(1))
+        if parsed is not None:
+            take(match, "day_type", parsed, match.group(2), guard=True)
     for match in _DURATION_RE.finditer(text):
-        take(match, "duration", float(match.group(1)), _normalize_duration_unit(match.group(2)))
+        take(match, "duration", float(match.group(1)), match.group(2))
+    for match in _CN_DURATION_RE.finditer(text):
+        parsed = _parse_chinese_number(match.group(1))
+        if parsed is not None:
+            take(match, "duration", parsed, match.group(2), guard=True)
     for match in _BARE_NUMBER_RE.finditer(text):
         start, end = match.span()
         if any(consumed[start:end]):

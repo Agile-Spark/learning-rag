@@ -432,3 +432,62 @@ def test_require_citation_false_skips_fact_rules() -> None:
     assert validate_answer("你好！", [], "", require_citation=False)["passed"]
     ungrounded = validate_answer("罚款 500 元。", citations, _LODGING, require_citation=False)
     assert ungrounded["passed"]
+
+
+def test_chinese_numerals_and_units_accept_semantically_equal_formats() -> None:
+    cases = (
+        ("员工出差住宿费每日上限为五百元，未经批准不得报销。[1]", _LODGING),
+        (
+            "员工出差住宿费每日上限为 0.5 万元。[1]",
+            "员工出差住宿费每日上限为 5000 元。",
+        ),
+        (
+            "员工出差住宿费每日上限为五千元。[1]",
+            "员工出差住宿费每日上限为 0.5 万元。",
+        ),
+        ("公积金缴存比例为百分之十二。[1]", "公积金缴存比例为 12%。"),
+        ("公积金缴存比例为 12%。[1]", "公积金缴存比例为百分之十二。"),
+        ("公积金缴存比例为百分之百。[1]", "公积金缴存比例为 100%。"),
+        ("公积金缴存比例为百分百。[1]", "公积金缴存比例为 100%。"),
+        ("公积金缴存比例为百分之三点五。[1]", "公积金缴存比例为 3.5%。"),
+        ("请假须提前三个工作日申请。[1]", "请假须提前 3 个工作日申请。"),
+        ("报销须在费用发生后三十天内提交。[1]", "报销须在费用发生后 30 日内提交。"),
+        ("请假须提前 3 天申请。[1]", "请假须提前 3 个自然日申请。"),
+        ("请假须提前 3 个自然日申请。[1]", "请假须提前 3 天申请。"),
+    )
+    for answer, source in cases:
+        result = validate_answer(
+            answer, [{"index": 1, "text": source}], source, require_citation=True
+        )
+        assert result["passed"], (answer, source, result)
+
+
+def test_chinese_numerals_still_reject_wrong_values_units_and_day_types() -> None:
+    cases = (
+        (
+            "员工出差住宿费每日上限为八百元，未经批准不得报销。[1]",
+            _LODGING,
+        ),
+        ("公积金缴存比例为百分之八。[1]", "公积金缴存比例为 12%。"),
+        (
+            "员工出差住宿费每日上限为 50 万元。[1]",
+            "员工出差住宿费每日上限为 50 元。",
+        ),
+        ("请假须提前三个自然日申请。[1]", "请假须提前 3 个工作日申请。"),
+        ("请假须提前三天申请。[1]", "请假须提前 3 个工作日申请。"),
+    )
+    for answer, source in cases:
+        result = validate_answer(
+            answer, [{"index": 1, "text": source}], source, require_citation=True
+        )
+        assert not result["passed"], (answer, source, result)
+
+
+def test_ordinal_and_demonstrative_chinese_numerals_are_not_facts() -> None:
+    source = "员工出差住宿费每日上限为 500 元，未经批准不得报销。"
+    for prefix in ("第一个月", "某一天", "那一天"):
+        answer = f"{prefix}住宿费每日上限为 500 元，未经批准不得报销。[1]"
+        result = validate_answer(
+            answer, [{"index": 1, "text": source}], source, require_citation=True
+        )
+        assert result["passed"], (answer, result)
