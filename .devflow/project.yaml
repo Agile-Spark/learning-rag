@@ -6,9 +6,30 @@ commands:
   test: cd backend && uv run pytest
   lint: cd backend && uv run ruff check . && uv run ruff format --check . && cd ../frontend && npm run lint && npm run typecheck
   build: cd frontend && npm run build
+
 agents:
-  build: cursor
+  intake: claude
+  spec: antigravity
   design: codex
-  review: claude
+  plan: antigravity
+  implement: claude
+  review: codex
+  verify: claude
+
+models:
+  intake: "deepseek-v4-1-flash-261214[1m]"
+  spec: gemini-4-neon
+  design: gpt-6.2-sol
+  plan: gemini-4-neon
+  implement: "deepseek-v4-1-flash-261214[1m]"
+  review: gpt-6.2-sol
+  verify: "deepseek-v4-1-flash-261214[1m]"
+
+effort:
+  spec: medium
+  design: high
+  plan: medium
+  review: high
+
 approval_required_paths: [migrations/, auth/, .github/, backend/src/rag_agent/infrastructure/db/, backend/src/rag_agent/identity/, backend/src/api/admin/routers/auth.py]
 max_fix_rounds: 2
