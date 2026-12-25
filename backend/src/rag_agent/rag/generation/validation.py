@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
+from rag_agent.rag.generation.fact_numbers import parse_number_token, parse_year_token
+from rag_agent.rag.generation.fact_spans import direction_in, direction_near, period_near
 from rag_agent.rag.generation.prompts import is_refusal
 
 _CITATION = re.compile(r"\[(\d{1,3})\]")
@@ -20,13 +23,37 @@ _CLAUSE = re.compile(r"[^。！？\n]+")
 _SENTENCE_SPLIT = re.compile(r"(?<=[。！？\n])")
 _SEGMENT_SPLIT = re.compile(r"[；;]")
 _CLAIM_SPLIT = re.compile(r"[，、]|且")
+_SOURCE_SENTENCE_SPLIT = re.compile(r"[。！？\n；;]")
+_SOURCE_PART_SPLIT = re.compile(r"[，、]|(?<!\d),(?!\d)|且")
 _FULLWIDTH = str.maketrans("０１２３４５６７８９％．，", "0123456789%.,")
 _NUMBER = r"\d+(?:\.\d+)?"
+_CN_RATIO_NUM = (
+    r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+)(?:点[零〇一二三四五六七八九\d]+)?"
+)
+_CN_AMOUNT_NUM = r"[零〇一二两三四五六七八九十百千][零〇一二两三四五六七八九十百千万点]*?"
+_CN_DURATION_NUMERAL = r"[零〇一二两三四五六七八九十百千点]+"
+_RANGE_SEP = r"(?:至|到|~|～|—|-|－)"
+_RANGE_ENDPOINT = (
+    r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九\d]+)?)"
+)
+_CN_NUMERAL_GUARDS = frozenset("第某这那统")
+_YEAR_TOKEN = r"(?:\d{4}|[零〇一二三四五六七八九]{4})"
+_MONTH_TOKEN = r"(?:1[0-2]|0?[1-9]|[一二三四五六七八九十]{1,2})"
+_DAY_TOKEN = r"(?:3[01]|[12]\d|0?[1-9]|[一二三四五六七八九十]{1,3})"
 
 _AMOUNT_RE = re.compile(rf"({_NUMBER})(万元|元)")
-_RATIO_RE = re.compile(rf"({_NUMBER})%|百分之({_NUMBER})")
+_CN_AMOUNT_RE = re.compile(rf"({_CN_AMOUNT_NUM})(万元|元)")
+_AMOUNT_RANGE_RE = re.compile(rf"({_RANGE_ENDPOINT}){_RANGE_SEP}({_RANGE_ENDPOINT})(万元|元)")
+_RATIO_RE = re.compile(rf"({_NUMBER})%|百分之({_CN_RATIO_NUM})")
+_PERCENT_HUNDRED_RE = re.compile(r"百分百")
 _DAY_TYPE_RE = re.compile(rf"({_NUMBER})个?(工作日|自然日)")
+_CN_DAY_TYPE_RE = re.compile(rf"({_CN_DURATION_NUMERAL})个?(工作日|自然日)")
 _DURATION_RE = re.compile(rf"({_NUMBER})(个月|分钟|小时|日|天|月|周)")
+_CN_DURATION_RE = re.compile(rf"({_CN_DURATION_NUMERAL})(个月|分钟|小时|日|天|月|周)")
+_DATE_YMD_RE = re.compile(rf"({_YEAR_TOKEN})年({_MONTH_TOKEN})月({_DAY_TOKEN})日")
+_DATE_MD_RE = re.compile(rf"({_MONTH_TOKEN})月({_DAY_TOKEN})日")
+_DATE_YM_RE = re.compile(rf"({_YEAR_TOKEN})年({_MONTH_TOKEN})月")
+_DATE_Y_RE = re.compile(rf"({_YEAR_TOKEN})年")
 _BARE_NUMBER_RE = re.compile(_NUMBER)
 _UNAPPROVED_RE = re.compile(
     r"(?:未经|没经|没有经过|未经过|没有得到|未得到|没有获|未获)"
@@ -43,24 +70,6 @@ _GRANTED_APPROVAL_RE = re.compile(
 _REIMBURSE_GRANT_RE = re.compile(r"(?:可以|允许|能够|许可|可|能|即可)报销")
 _POS_CAPABILITY_RE = re.compile(r"(?:可|能)(?=报销|申诉|申请|请假|咨询)")
 
-_UPPER_MARKERS = (
-    "不得高于",
-    "不高于",
-    "不超过",
-    "不得超过",
-    "上限",
-    "最多",
-    "最高",
-    "高于",
-)
-_LOWER_MARKERS = (
-    "不得低于",
-    "不低于",
-    "下限",
-    "最少",
-    "最低",
-    "低于",
-)
 _NEG_MARKERS = (
     "不允许",
     "不可以",
@@ -108,9 +117,26 @@ class _Fact:
     value: float
     unit: str
     direction: str
+    period: str
     raw: str
     start: int
     end: int
+    raw_value: float
+    date_parts: tuple[int, int, int] = (0, 0, 0)
+
+
+@dataclass(frozen=True)
+class _SupportUnit:
+    objects: frozenset[str]
+    facts: tuple[_Fact, ...]
+
+
+class _SpanMatch:
+    def __init__(self, start: int, end: int) -> None:
+        self._span = (start, end)
+
+    def span(self) -> tuple[int, int]:
+        return self._span
 
 
 def validate_answer(
@@ -211,7 +237,7 @@ def _has_key_content(claim: str) -> bool:
     prepared = _prepare(claim)
     if _extract_facts(prepared):
         return True
-    if _polarity(prepared) or _direction(prepared):
+    if _polarity(prepared) or direction_in(prepared):
         return True
     if any(marker in prepared for marker in _APPROVAL_MARKERS) or _REIMBURSE in prepared:
         return True
@@ -226,14 +252,16 @@ def _check_one_claim(claim: str, cited_texts: list[str]) -> tuple[list[str], set
         return issues, missing
 
     prepared_sources = [_prepare(text) for text in cited_texts]
-    matched_support = _support_for_objects(prepared_sources, _objects_in(claim_text))
+    claim_objects = _objects_in(claim_text)
+    matched_support = _support_for_objects(prepared_sources, claim_objects)
+    support_units = _support_units(cited_texts)
     claim_facts = _extract_facts(claim_text)
     for fact in claim_facts:
-        fact_objects = _objects_near(claim_text, fact.start, fact.end) or _objects_in(claim_text)
-        fact_support = _support_for_objects(prepared_sources, fact_objects)
-        status = _align_fact(fact, _extract_facts(fact_support))
+        fact_objects = _objects_near(claim_text, fact.start, fact.end) or claim_objects
+        fact_support = _support_facts_for_objects(support_units, fact_objects)
+        status = _align_fact(fact, fact_support)
         if status == "missing":
-            missing.add(_format_number(fact.value))
+            missing.add(fact.raw if fact.kind == "date" else _format_number(fact.value))
         elif status == "mismatch":
             issues.append("unsupported_fact")
 
@@ -255,6 +283,41 @@ def _support_for_objects(sources: list[str], objects: set[str]) -> str:
     return "".join(sources)
 
 
+def _support_units(sources: list[str]) -> list[_SupportUnit]:
+    units: list[_SupportUnit] = []
+    for source in sources:
+        for sentence in _SOURCE_SENTENCE_SPLIT.split(source):
+            if not sentence.strip():
+                continue
+            last_objects: set[str] = set()
+            for part in _SOURCE_PART_SPLIT.split(sentence):
+                prepared = _prepare(part)
+                if not prepared:
+                    continue
+                objects = _objects_in(prepared)
+                if objects:
+                    last_objects = objects
+                elif last_objects:
+                    objects = set(last_objects)
+                units.append(
+                    _SupportUnit(
+                        objects=frozenset(objects),
+                        facts=tuple(_extract_facts(prepared)),
+                    )
+                )
+    return units
+
+
+def _support_facts_for_objects(units: list[_SupportUnit], objects: set[str]) -> list[_Fact]:
+    if not objects:
+        return [fact for unit in units for fact in unit.facts]
+    matched = [unit for unit in units if unit.objects & objects]
+    if not matched:
+        return [fact for unit in units for fact in unit.facts]
+    chosen = [unit for unit in units if (unit.objects & objects) or not unit.objects]
+    return [fact for unit in chosen for fact in unit.facts]
+
+
 def _objects_near(text: str, start: int, end: int) -> set[str]:
     left = max(0, start - 16)
     right = min(len(text), end + 8)
@@ -262,17 +325,49 @@ def _objects_near(text: str, start: int, end: int) -> set[str]:
 
 
 def _align_fact(fact: _Fact, support_facts: list[_Fact]) -> str:
+    if fact.kind == "date":
+        return _align_date(fact, [item for item in support_facts if item.kind == "date"])
     same_value = [item for item in support_facts if item.value == fact.value]
     if not same_value:
+        if any(item.raw_value == fact.raw_value for item in support_facts):
+            return "mismatch"
         return "missing"
     compatible = [item for item in same_value if _units_compatible(fact, item)]
     if not compatible:
         return "mismatch"
+    period_ok = [
+        item
+        for item in compatible
+        if not fact.period or not item.period or item.period == fact.period
+    ]
+    if not period_ok:
+        return "mismatch"
+    compatible = period_ok
     if fact.direction:
         directed = [item for item in compatible if item.direction]
         if directed and all(item.direction != fact.direction for item in directed):
             return "mismatch"
     return "ok"
+
+
+def _align_date(fact: _Fact, support_dates: list[_Fact]) -> str:
+    if not support_dates:
+        return "missing"
+    if any(_dates_compatible(fact, item) for item in support_dates):
+        return "ok"
+    return "mismatch"
+
+
+def _dates_compatible(claim: _Fact, source: _Fact) -> bool:
+    claim_year, claim_month, claim_day = claim.date_parts
+    source_year, source_month, source_day = source.date_parts
+    if claim_year and source_year != claim_year:
+        return False
+    if claim_month and source_month != claim_month:
+        return False
+    if claim_day and source_day != claim_day:
+        return False
+    return True
 
 
 def _units_compatible(claim: _Fact, source: _Fact) -> bool:
@@ -283,85 +378,153 @@ def _units_compatible(claim: _Fact, source: _Fact) -> bool:
     return claim.kind == source.kind and claim.unit == source.unit
 
 
-def _normalize_duration_unit(unit: str) -> str:
-    return "日" if unit == "天" else unit
+def _normalize_fact(kind: str, value: float, unit: str) -> tuple[str, float, str]:
+    if kind == "amount":
+        if unit == "万元":
+            return "amount", float(Decimal(str(value)) * Decimal(10000)), "元"
+        return "amount", value, "元"
+    if kind == "ratio":
+        return "ratio", value, "%"
+    if kind in {"day_type", "duration"}:
+        day_unit = "日" if unit in {"日", "天", "自然日"} else unit
+        return "duration", value, day_unit
+    return kind, value, unit
 
 
 def _extract_facts(text: str) -> list[_Fact]:
     facts: list[_Fact] = []
     consumed = [False] * len(text)
 
-    def take(match: re.Match[str], kind: str, value: float, unit: str) -> None:
+    def take(
+        match: re.Match[str],
+        kind: str,
+        value: float,
+        unit: str,
+        *,
+        raw_value: float | None = None,
+        guard: bool = False,
+        direction: str | None = None,
+        date_parts: tuple[int, int, int] = (0, 0, 0),
+        raw: str | None = None,
+    ) -> None:
         start, end = match.span()
+        if guard and start > 0 and text[start - 1] in _CN_NUMERAL_GUARDS:
+            return
         if any(consumed[start:end]):
             return
         for i in range(start, end):
             consumed[i] = True
+        normalized_kind, normalized_value, normalized_unit = _normalize_fact(kind, value, unit)
+        resolved_raw_value = value if raw_value is None else raw_value
         facts.append(
             _Fact(
-                kind=kind,
-                value=value,
-                unit=unit,
-                direction=_direction_near(text, start, end),
-                raw=_format_number(value),
+                kind=normalized_kind,
+                value=normalized_value,
+                unit=normalized_unit,
+                direction=(direction_near(text, start, end) if direction is None else direction),
+                period=period_near(text, start, end),
+                raw=(
+                    raw
+                    if raw is not None
+                    else _format_number(value if raw_value is None else raw_value)
+                ),
                 start=start,
                 end=end,
+                raw_value=resolved_raw_value,
+                date_parts=date_parts,
             )
         )
 
+    def take_date(
+        match: re.Match[str],
+        year: int | None,
+        month: int | None,
+        day: int | None,
+    ) -> None:
+        if year is not None and month is not None and day is not None:
+            unit, parts, raw = "ymd", (year, month, day), f"{year}年{month}月{day}日"
+            value = float(year * 10000 + month * 100 + day)
+        elif year is not None and month is not None:
+            unit, parts, raw = "ym", (year, month, 0), f"{year}年{month}月"
+            value = float(year * 10000 + month * 100)
+        elif month is not None and day is not None:
+            unit, parts, raw = "md", (0, month, day), f"{month}月{day}日"
+            value = float(month * 100 + day)
+        elif year is not None:
+            unit, parts, raw = "y", (year, 0, 0), f"{year}年"
+            value = float(year)
+        else:
+            return
+        take(
+            match,
+            "date",
+            value,
+            unit,
+            raw_value=value,
+            direction="",
+            date_parts=parts,
+            raw=raw,
+        )
+
+    for match in _DATE_YMD_RE.finditer(text):
+        take_date(
+            match,
+            parse_year_token(match.group(1)),
+            parse_number_token(match.group(2)),
+            parse_number_token(match.group(3)),
+        )
+    for match in _DATE_MD_RE.finditer(text):
+        take_date(
+            match, None, parse_number_token(match.group(1)), parse_number_token(match.group(2))
+        )
+    for match in _DATE_YM_RE.finditer(text):
+        take_date(match, parse_year_token(match.group(1)), parse_number_token(match.group(2)), None)
+    for match in _DATE_Y_RE.finditer(text):
+        take_date(match, parse_year_token(match.group(1)), None, None)
+    for match in _AMOUNT_RANGE_RE.finditer(text):
+        low = parse_number_token(match.group(1))
+        high = parse_number_token(match.group(2))
+        if low is None or high is None:
+            continue
+        unit = match.group(3)
+        span = match.span()
+        low_match = _SpanMatch(span[0], span[0] + len(match.group(1)))
+        high_match = _SpanMatch(span[0] + len(match.group(1)) + 1, span[1] - len(unit))
+        take(low_match, "amount", low, unit, direction="lower")
+        take(high_match, "amount", high, unit, direction="upper")
     for match in _AMOUNT_RE.finditer(text):
         take(match, "amount", float(match.group(1)), match.group(2))
+    for match in _CN_AMOUNT_RE.finditer(text):
+        parsed = parse_number_token(match.group(1))
+        if parsed is not None:
+            take(match, "amount", parsed, match.group(2))
     for match in _RATIO_RE.finditer(text):
-        raw = match.group(1) or match.group(2)
-        take(match, "ratio", float(raw), "%")
+        if match.group(1) is not None:
+            parsed = float(match.group(1))
+        else:
+            parsed = parse_number_token(match.group(2) or "")
+        if parsed is not None:
+            take(match, "ratio", parsed, "%")
+    for match in _PERCENT_HUNDRED_RE.finditer(text):
+        take(match, "ratio", 100.0, "%")
     for match in _DAY_TYPE_RE.finditer(text):
         take(match, "day_type", float(match.group(1)), match.group(2))
+    for match in _CN_DAY_TYPE_RE.finditer(text):
+        parsed = parse_number_token(match.group(1))
+        if parsed is not None:
+            take(match, "day_type", parsed, match.group(2), guard=True)
     for match in _DURATION_RE.finditer(text):
-        take(match, "duration", float(match.group(1)), _normalize_duration_unit(match.group(2)))
+        take(match, "duration", float(match.group(1)), match.group(2))
+    for match in _CN_DURATION_RE.finditer(text):
+        parsed = parse_number_token(match.group(1))
+        if parsed is not None:
+            take(match, "duration", parsed, match.group(2), guard=True)
     for match in _BARE_NUMBER_RE.finditer(text):
         start, end = match.span()
         if any(consumed[start:end]):
             continue
         take(match, "number", float(match.group(0)), "")
     return facts
-
-
-def _direction_near(text: str, start: int, end: int) -> str:
-    best_label = ""
-    best_dist = 10**9
-    occupied = [False] * len(text)
-    ordered = [(marker, "upper") for marker in _UPPER_MARKERS] + [
-        (marker, "lower") for marker in _LOWER_MARKERS
-    ]
-    ordered.sort(key=lambda item: len(item[0]), reverse=True)
-    for marker, label in ordered:
-        pos = 0
-        while True:
-            idx = text.find(marker, pos)
-            if idx < 0:
-                break
-            marker_end = idx + len(marker)
-            if marker in {"最高", "最低"} and text[marker_end:].startswith("工资"):
-                pos = idx + 1
-                continue
-            if not any(occupied[idx:marker_end]):
-                for i in range(idx, marker_end):
-                    occupied[i] = True
-                if marker_end <= start:
-                    dist = start - marker_end
-                elif idx >= end:
-                    dist = idx - end
-                else:
-                    dist = 0
-                if dist < best_dist:
-                    best_dist = dist
-                    best_label = label
-            pos = idx + 1
-    return best_label
-
-
-def _direction(text: str) -> str:
-    return _direction_near(text, 0, len(text)) if text else ""
 
 
 def _mask_markers(text: str, markers: tuple[str, ...]) -> tuple[str, bool]:

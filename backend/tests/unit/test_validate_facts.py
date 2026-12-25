@@ -432,3 +432,210 @@ def test_require_citation_false_skips_fact_rules() -> None:
     assert validate_answer("你好！", [], "", require_citation=False)["passed"]
     ungrounded = validate_answer("罚款 500 元。", citations, _LODGING, require_citation=False)
     assert ungrounded["passed"]
+
+
+def test_chinese_numerals_and_units_accept_semantically_equal_formats() -> None:
+    cases = (
+        ("员工出差住宿费每日上限为五百元，未经批准不得报销。[1]", _LODGING),
+        (
+            "员工出差住宿费每日上限为 0.5 万元。[1]",
+            "员工出差住宿费每日上限为 5000 元。",
+        ),
+        (
+            "员工出差住宿费每日上限为五千元。[1]",
+            "员工出差住宿费每日上限为 0.5 万元。",
+        ),
+        ("公积金缴存比例为百分之十二。[1]", "公积金缴存比例为 12%。"),
+        ("公积金缴存比例为 12%。[1]", "公积金缴存比例为百分之十二。"),
+        ("公积金缴存比例为百分之百。[1]", "公积金缴存比例为 100%。"),
+        ("公积金缴存比例为百分百。[1]", "公积金缴存比例为 100%。"),
+        ("公积金缴存比例为百分之三点五。[1]", "公积金缴存比例为 3.5%。"),
+        ("请假须提前三个工作日申请。[1]", "请假须提前 3 个工作日申请。"),
+        ("报销须在费用发生后三十天内提交。[1]", "报销须在费用发生后 30 日内提交。"),
+        ("请假须提前 3 天申请。[1]", "请假须提前 3 个自然日申请。"),
+        ("请假须提前 3 个自然日申请。[1]", "请假须提前 3 天申请。"),
+    )
+    for answer, source in cases:
+        result = validate_answer(
+            answer, [{"index": 1, "text": source}], source, require_citation=True
+        )
+        assert result["passed"], (answer, source, result)
+
+
+def test_chinese_numerals_still_reject_wrong_values_units_and_day_types() -> None:
+    cases = (
+        (
+            "员工出差住宿费每日上限为八百元，未经批准不得报销。[1]",
+            _LODGING,
+        ),
+        ("公积金缴存比例为百分之八。[1]", "公积金缴存比例为 12%。"),
+        (
+            "员工出差住宿费每日上限为 50 万元。[1]",
+            "员工出差住宿费每日上限为 50 元。",
+        ),
+        ("请假须提前三个自然日申请。[1]", "请假须提前 3 个工作日申请。"),
+        ("请假须提前三天申请。[1]", "请假须提前 3 个工作日申请。"),
+    )
+    for answer, source in cases:
+        result = validate_answer(
+            answer, [{"index": 1, "text": source}], source, require_citation=True
+        )
+        assert not result["passed"], (answer, source, result)
+
+
+def test_ordinal_and_demonstrative_chinese_numerals_are_not_facts() -> None:
+    source = "员工出差住宿费每日上限为 500 元，未经批准不得报销。"
+    for prefix in ("第一个月", "某一天", "那一天"):
+        answer = f"{prefix}住宿费每日上限为 500 元，未经批准不得报销。[1]"
+        result = validate_answer(
+            answer, [{"index": 1, "text": source}], source, require_citation=True
+        )
+        assert result["passed"], (answer, result)
+
+
+def _check_source(answer: str, source: str) -> dict:
+    return validate_answer(answer, [{"index": 1, "text": source}], source, require_citation=True)
+
+
+def test_single_citation_does_not_lend_numbers_across_clauses() -> None:
+    source = "住宿费每日上限为 500 元。市内交通补贴每日上限为 800 元。"
+    comma_source = "住宿费每日上限为 500 元，市内交通补贴每日上限为 800 元。"
+    leaked = _check_source("住宿费每日上限为 800 元。[1]", source)
+    comma_leaked = _check_source("住宿费每日上限为 800 元。[1]", comma_source)
+    wrong_wan = _check_source("住宿费每日上限为 0.08 万元。[1]", source)
+    legal = _check_source("住宿费每日上限为 500 元；市内交通补贴每日上限为 800 元。[1]", source)
+    assert not leaked["passed"], leaked
+    assert not comma_leaked["passed"], comma_leaked
+    assert not wrong_wan["passed"], wrong_wan
+    assert legal["passed"], legal
+
+
+def test_period_bounds_are_bound_to_the_same_object() -> None:
+    source = "住宿费每日上限为 500 元，每周上限为 3500 元。"
+    daily = _check_source("住宿费每日上限为 500 元。[1]", source)
+    weekly = _check_source("住宿费每周上限为 3500 元。[1]", source)
+    daily_swapped = _check_source("住宿费每日上限为 3500 元。[1]", source)
+    weekly_swapped = _check_source("住宿费每周上限为 500 元。[1]", source)
+    assert daily["passed"], daily
+    assert weekly["passed"], weekly
+    assert not daily_swapped["passed"], daily_swapped
+    assert not weekly_swapped["passed"], weekly_swapped
+
+
+def test_actual_dates_are_compared_as_whole_dates() -> None:
+    source = "本制度自6月30日起生效，至12月15日终止。"
+    swapped = _check_source("本制度自6月15日起生效，至12月30日终止。[1]", source)
+    same = _check_source("本制度自6月30日起生效，至12月15日终止。[1]", source)
+    year_changed = _check_source(
+        "本制度自2025年6月30日起生效。[1]", "本制度自2025年6月15日起生效。"
+    )
+    year_same = _check_source("本制度自2025年6月30日起生效。[1]", "本制度自2025年6月30日起生效。")
+    assert not swapped["passed"], swapped
+    assert same["passed"], same
+    assert not year_changed["passed"], year_changed
+    assert year_same["passed"], year_same
+
+
+def test_chinese_year_dates_are_compared() -> None:
+    source = "本制度自二〇二五年起生效。"
+    changed = _check_source("本制度自二〇二六年起生效。[1]", source)
+    same = _check_source("本制度自二〇二五年起生效。[1]", source)
+    assert not changed["passed"], changed
+    assert same["passed"], same
+
+
+def test_direction_markers_and_range_endpoints_are_checked() -> None:
+    below = _check_source(
+        "加班工资为最低工资的150%以下。[1]",
+        "加班工资不得低于当地最低工资的150%。",
+    )
+    reversed_bound = _check_source(
+        "住宿费每日不高于 500 元。[1]",
+        "住宿费每日高于 500 元。",
+    )
+    same_bound = _check_source(
+        "住宿费每日不高于 500 元。[1]",
+        "住宿费每日不超过 500 元。",
+    )
+    range_changed = _check_source(
+        "住宿费标准为五百至八百元。[1]",
+        "住宿费标准为六百至八百元。",
+    )
+    range_upper_changed = _check_source(
+        "住宿费标准为六百至七百元。[1]",
+        "住宿费标准为六百至八百元。",
+    )
+    range_same = _check_source(
+        "住宿费标准为六百至八百元。[1]",
+        "住宿费标准为 600 至 800 元。",
+    )
+    assert not below["passed"], below
+    assert not reversed_bound["passed"], reversed_bound
+    assert same_bound["passed"], same_bound
+    assert not range_changed["passed"], range_changed
+    assert not range_upper_changed["passed"], range_upper_changed
+    assert range_same["passed"], range_same
+
+
+def test_chinese_decimal_amounts_and_mixed_percentages() -> None:
+    wrong_decimal = _check_source("住宿费每日上限为零点零八万元。[1]", "住宿费每日上限为 500 元。")
+    source_decimal = _check_source("住宿费每日上限为 5000 元。[1]", "住宿费每日上限为零点五万元。")
+    truncated = _check_source("比例为百分之1点五。[1]", "比例为 1%。")
+    mixed_same = _check_source("比例为百分之1点五。[1]", "比例为 1.5%。")
+    shorthand = _check_source("住宿费标准为 550 元。[1]", "住宿费标准为五百五元。")
+    shorthand_wrong = _check_source("住宿费标准为 505 元。[1]", "住宿费标准为五百五元。")
+    assert not wrong_decimal["passed"], wrong_decimal
+    assert source_decimal["passed"], source_decimal
+    assert not truncated["passed"], truncated
+    assert mixed_same["passed"], mixed_same
+    assert shorthand["passed"], shorthand
+    assert not shorthand_wrong["passed"], shorthand_wrong
+
+
+def test_every_and_shared_chinese_durations_are_checked() -> None:
+    every_changed = _check_source(
+        "请假员工每三天提交一次申请。[1]",
+        "请假员工每两天提交一次申请。",
+    )
+    every_same = _check_source(
+        "请假员工每两天提交一次申请。[1]",
+        "请假员工每两天提交一次申请。",
+    )
+    workday_changed = _check_source(
+        "请假员工每四个工作日提交一次申请。[1]",
+        "请假员工每三个工作日提交一次申请。",
+    )
+    shared_changed = _check_source("共有四天。[1]", "共有三天。")
+    shared_same = _check_source("共有三天。[1]", "共有三天。")
+    assert not every_changed["passed"], every_changed
+    assert every_same["passed"], every_same
+    assert not workday_changed["passed"], workday_changed
+    assert not shared_changed["passed"], shared_changed
+    assert shared_same["passed"], shared_same
+
+
+def test_common_words_are_not_mistaken_for_quantities() -> None:
+    unified = _check_source(
+        "请假材料须按统一日期提交。[1]",
+        "请假材料须按统一指定的日期提交。",
+    )
+    unit_word = _check_source(
+        "住宿费以万元为单位，每日上限为 500 元。[1]",
+        "住宿费每日上限为 500 元。",
+    )
+    unit_word_source = _check_source(
+        "住宿费每日上限为 500 元。[1]",
+        "住宿费以万元为单位，每日上限为 500 元。",
+    )
+    assert unified["passed"], unified
+    assert unit_word["passed"], unit_word
+    assert unit_word_source["passed"], unit_word_source
+
+
+def test_non_integer_wan_conversion_is_exact() -> None:
+    same = _check_source("住宿费标准为 350 元。[1]", "住宿费标准为 0.035 万元。")
+    chinese_same = _check_source("住宿费标准为 350 元。[1]", "住宿费标准为零点零三五万元。")
+    wrong = _check_source("住宿费标准为 350.1 元。[1]", "住宿费标准为 0.035 万元。")
+    assert same["passed"], same
+    assert chinese_same["passed"], chinese_same
+    assert not wrong["passed"], wrong
