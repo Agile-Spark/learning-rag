@@ -8,7 +8,16 @@ import pytest
 from pydantic import BaseModel
 from tests.support.fake_embedder import FakeEmbedder
 
-from rag_agent.evaluation import answered, has_citation, judge_correctness, validation_passed
+from rag_agent.agent.nodes.answer import EMPTY_FALLBACK
+from rag_agent.evaluation import (
+    answered,
+    clarified,
+    delivery_kind,
+    has_citation,
+    judge_correctness,
+    refused,
+    validation_passed,
+)
 from rag_agent.evaluation.ragas_eval import (
     GatewayRagasEmbeddings,
     GatewayRagasLLM,
@@ -16,7 +25,8 @@ from rag_agent.evaluation.ragas_eval import (
     score_ragas_metric,
 )
 from rag_agent.models.schemas import ChatMessage, ChatResult
-from worker.evaluation.main import select_examples
+from rag_agent.rag.generation.prompts import FALLBACK_HEADER, NO_EVIDENCE_REPLY
+from worker.evaluation.main import answered_eval, clarified_eval, refused_eval, select_examples
 
 
 class JudgeChat:
@@ -43,6 +53,32 @@ def test_answered_requires_text_and_no_error() -> None:
     assert answered("  ").score == 0
     failed = answered("有答案", "model_error: timeout")
     assert failed.score == 0 and failed.comment == "model_error: timeout"
+
+
+def test_answered_excludes_standard_refusal_fallback_and_clarification() -> None:
+    refused_score = answered(NO_EVIDENCE_REPLY)
+    assert refused_score.score == 0 and refused_score.comment == "refusal"
+    assert refused(NO_EVIDENCE_REPLY).score == 1
+
+    assert answered(EMPTY_FALLBACK).score == 0
+    assert delivery_kind(EMPTY_FALLBACK) == "refusal"
+
+    fallback = f"{FALLBACK_HEADER}\n- 原文"
+    assert answered(fallback).score == 0
+    assert delivery_kind(fallback) == "fallback"
+    assert refused(fallback).score == 0
+
+    clarify = "请问您要查询哪一项制度？"
+    assert answered(clarify).score == 0
+    assert clarified(clarify).score == 1
+    assert refused(clarify).score == 0
+
+
+def test_rule_evaluators_report_refusal_as_refused_not_answered() -> None:
+    outputs = {"answer": NO_EVIDENCE_REPLY, "error": ""}
+    assert answered_eval(outputs) == {"key": "answered", "score": 0.0, "comment": "refusal"}
+    assert refused_eval(outputs) == {"key": "refused", "score": 1.0}
+    assert clarified_eval(outputs) == {"key": "clarified", "score": 0.0, "comment": "refusal"}
 
 
 def test_has_citation_and_validation_passed() -> None:

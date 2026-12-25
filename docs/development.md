@@ -359,6 +359,15 @@ env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../d
 uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/before-live.md
 ```
 
+多分支质量基线（强制 standard / adaptive / agentic，写出 Markdown 与同名 JSON）：
+
+```bash
+cd backend
+env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode multi-branch --report ../docs/req/10/reports/baseline.md
+# 复跑核对：规则得分与基线不一致时按分支与样本 id 打印差异，退出码 1
+env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode multi-branch --report /tmp/baseline-rerun.md --compare ../docs/req/10/reports/baseline.json
+```
+
 未配置可用 `RAG_MODEL_CONFIG` 时，真实生成命令退出码为 0，并在 `docs/req/8/reports/before.md` 的「真实生成」节写明跳过。before 报告继续作为对照，后续改造不得覆盖它们。第 3 个 PR 的 after 报告使用同一数据集。
 
 第 2 个 PR 规则强化后的固定候选命令：

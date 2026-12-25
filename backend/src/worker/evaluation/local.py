@@ -1,4 +1,4 @@
-"""本地 JSONL 事实核验：固定候选与可选真实生成，不访问 LangSmith。"""
+"""本地 JSONL 事实核验：固定候选、可选真实生成与多分支基线，不访问 LangSmith。"""
 
 from __future__ import annotations
 
@@ -16,12 +16,28 @@ from rag_agent.config.settings import (
     parse_judge_timeout_seconds,
     resolve_env_file,
 )
+from rag_agent.evaluation.branch_baseline import (
+    BRANCHES,
+    build_manifest,
+    compare_manifests,
+    compare_notes,
+    format_diffs,
+    load_manifest,
+    manifest_path,
+    recorded_baseline_command,
+    recorded_rerun_command,
+    render_baseline_report,
+    rerun_report_path,
+    run_branch,
+    write_manifest,
+)
 from rag_agent.evaluation.fact_report import (
     SampleRow,
     find_repo_root,
     merge_after_summary,
     merge_before_summary,
     recorded_command,
+    relative_to_root,
     render_mode_report,
     write_mode_report,
 )
@@ -41,8 +57,17 @@ from rag_agent.model_gateway.exceptions import ModelGatewayError
 logger = logging.getLogger(__name__)
 
 
-def run_local(*, dataset: Path, mode: str, report: Path, summary: Path | None) -> int:
+def run_local(
+    *,
+    dataset: Path,
+    mode: str,
+    report: Path,
+    summary: Path | None,
+    compare: Path | None = None,
+) -> int:
     _disable_tracing()
+    if mode == "multi-branch":
+        return _run_multi_branch(dataset=dataset, report=report, compare=compare)
     try:
         samples = load_fact_samples(dataset)
     except FactSampleError as exc:
@@ -87,6 +112,59 @@ def run_local(*, dataset: Path, mode: str, report: Path, summary: Path | None) -
             )
         else:
             merge_after_summary(parent / "after-fixed.md", parent / "after-live.md", summary_path)
+    return 0
+
+
+def _run_multi_branch(*, dataset: Path, report: Path, compare: Path | None) -> int:
+    """三条流水线各跑一遍固定候选，写基线 Markdown 与机器可读 JSON。"""
+    try:
+        samples = load_fact_samples(dataset)
+    except FactSampleError as exc:
+        logger.error("%s", exc)
+        return 1
+    repo_root = find_repo_root(dataset)
+    json_path = manifest_path(report)
+    baseline = None
+    if compare is not None:
+        if not compare.is_file():
+            logger.error("对照文件不存在：%s", compare)
+            return 1
+        if compare.resolve() == json_path.resolve():
+            logger.error(
+                "对照文件与本次输出 JSON 相同（%s），会覆盖基线数据；"
+                "请让 --report 指向独立路径，例如 %s。",
+                json_path,
+                rerun_report_path(report),
+            )
+            return 2
+        # 先读入基线内容，保证比较对象是写入前的那份数据。
+        baseline = load_manifest(compare)
+
+    command = recorded_baseline_command(report, repo_root)
+    rerun_command = recorded_rerun_command(report, repo_root)
+    branch_rows = {branch: run_branch(samples, branch=branch) for branch in BRANCHES}
+    manifest = build_manifest(
+        branch_rows=branch_rows,
+        dataset=dataset,
+        repo_root=repo_root,
+        command=command,
+        rerun_command=rerun_command,
+        manifest_path=relative_to_root(json_path, repo_root),
+    )
+    write_manifest(json_path, manifest)
+    write_mode_report(report, render_baseline_report(manifest))
+
+    if baseline is None:
+        return 0
+    diffs = compare_manifests(baseline, manifest)
+    notes = compare_notes(baseline, manifest)
+    for note in notes:
+        print(note)
+    if diffs:
+        print(f"核对失败：评分差异 {len(diffs)} 处，见下表。")
+        print(format_diffs(diffs))
+        return 1
+    print(f"核对通过：{len(branch_rows) * len(samples)} 条分支样本的规则得分与基线一致。")
     return 0
 
 

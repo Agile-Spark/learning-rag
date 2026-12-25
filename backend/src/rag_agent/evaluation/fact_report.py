@@ -44,7 +44,7 @@ _COUNT_KEYS = ("误放行", "误拦截", "正确拒答", "正确通过", "正确
 
 def recorded_command(mode: str, report: Path, repo_root: Path | None = None) -> str:
     root = repo_root or find_repo_root(report)
-    report_arg = _report_cli_path(report, root)
+    report_arg = report_cli_path(report, root)
     if mode == "fixed-candidate":
         return (
             "cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation "
@@ -58,7 +58,8 @@ def recorded_command(mode: str, report: Path, repo_root: Path | None = None) -> 
     )
 
 
-def _report_cli_path(report: Path, repo_root: Path) -> str:
+def report_cli_path(report: Path, repo_root: Path) -> str:
+    """把报告路径换算成从 backend/ 出发的相对参数，供报告记录可复跑命令。"""
     backend = (repo_root / "backend").resolve()
     resolved = report.expanduser()
     if not resolved.is_absolute():
@@ -67,6 +68,20 @@ def _report_cli_path(report: Path, repo_root: Path) -> str:
         resolved = resolved.resolve()
     relative = Path(os.path.relpath(resolved, backend))
     return relative.as_posix()
+
+
+def relative_to_root(path: Path, repo_root: Path) -> str:
+    """把路径换算成相对仓库根的展示路径，仓库外则保留绝对路径。"""
+    resolved = path.expanduser()
+    if not resolved.is_absolute():
+        resolved = (Path.cwd() / resolved).resolve()
+    else:
+        resolved = resolved.resolve()
+    root = repo_root.resolve()
+    try:
+        return resolved.relative_to(root).as_posix()
+    except ValueError:
+        return resolved.as_posix()
 
 
 @dataclass
