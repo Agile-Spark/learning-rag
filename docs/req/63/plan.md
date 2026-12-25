@@ -46,14 +46,12 @@ chatTrace: (traceId: string, options?: { signal?: AbortSignal }) =>
 
 #### 自适应步长与 ≤ ~2.5s 时长上限保护
 
-- 维护 `latchedStep`（当前缓释批次的步长下限，队列清空或取消时归 `0`）：
-  - 每次有新字符入队时，计算当前待输出长度 `remaining = queue.length - cursor`，更新 `latchedStep = Math.max(latchedStep, TYPEWRITER_MIN_STEP, Math.ceil(remaining / TYPEWRITER_MAX_FRAMES))`。
-  - 每帧实际吐字步长：`step = Math.max(TYPEWRITER_MIN_STEP, latchedStep, Math.ceil(remaining / TYPEWRITER_MAX_FRAMES))`。
-- **为何必须锁定 `latchedStep`**：若每帧仅按不断缩小的 `remaining` 重新计算 `Math.ceil(remaining / 100)`，则剩余长度呈 `0.99^k` 指数衰减，1500 字需要约 260 帧（6.5s），会违反 spec 与 AC-1 的 2.5s–3s 上限。锁定 `latchedStep` 后：
+- 每帧根据剩余队列和剩余帧数计算步长：`step = Math.max(TYPEWRITER_MIN_STEP, Math.ceil(remaining / framesRemaining))`，其中 `framesRemaining = Math.max(1, TYPEWRITER_MAX_FRAMES - framesUsed)`；队列追加时保持当前 `framesUsed`，避免重置缓释进度。
+- 通过剩余帧数动态计算步长，确保长响应在最多 `TYPEWRITER_MAX_FRAMES` 帧内完成：
   - 23 字兜底：`step = 3`，8 帧 ≈ `0.20s`；
   - 100 字：`step = 3`，34 帧 ≈ `0.85s`；
   - 300 字：`step = 3`，100 帧 ≈ `2.50s`；
-  - 1500+ 字：`step = Math.ceil(N / 100)`，稳定在 `100` 帧 ≈ `2.50s` 内平滑完成；中途若追加大段新文本，`latchedStep` 自动上调，确保剩余部分仍在 `100` 帧内完成。
+  - 1500+ 字：`step = Math.ceil(N / 100)`，稳定在 `100` 帧 ≈ `2.50s` 内平滑完成；中途若追加大段新文本，按更新后的剩余队列重新计算步长，确保剩余部分仍在 `100` 帧内完成。
 
 #### 状态流转与回调契约
 
@@ -70,12 +68,12 @@ chatTrace: (traceId: string, options?: { signal?: AbortSignal }) =>
 - `tick()`（每 25ms 触发）：
   - 从 `queue` 取出 `step` 个码点拼成 `chunk`，推进 `cursor`。
   - 若 `cursor >= queue.length`（最后一帧）：
-    - 清除定时器，重置 `queue = []`、`cursor = 0`、`latchedStep = 0`。
+    - 清除定时器，重置 `queue = []`、`cursor = 0`、`framesUsed = 0`。
     - 若存在 `pendingDone`：取出并清空 `pendingDone`，**仅调用 `onComplete(doneData)`**（在一次原子 `patchLast` 中将 `content` 对齐为 `doneData.response.answer`、置 `status = "done"`、写入 `citations`/`traceId`/`response`/`latencyMs`，随后 `setBusy(false)` 并刷新会话列表与用量）。
     - 若无 `pendingDone`（SSE 仍开放等待后续事件）：调用 `onEmit(chunk)`，定时器停止并保持 `status = "streaming"`、`busy = true`。
   - 否则：调用 `onEmit(chunk)`。
 - `cancel(): void`
-  - 幂等清理：`window.clearInterval(timerId)`、`timerId = null`、`queue = []`、`cursor = 0`、`latchedStep = 0`、`pendingDone = null`。
+  - 幂等清理：`window.clearInterval(timerId)`、`timerId = null`、`queue = []`、`cursor = 0`、`framesUsed = 0`、`pendingDone = null`。
 
 #### `ChatPage.tsx` 中的生命周期与边界处理
 
@@ -85,10 +83,10 @@ chatTrace: (traceId: string, options?: { signal?: AbortSignal }) =>
 | --- | --- |
 | `meta` 事件 | 沿用现有逻辑：设置 `localSessionRef` 并 `navigate(/chat/${id})`，`sessionId` 的 `useEffect` 命中 `sessionId === localSessionRef.current` 早退，不中断在途 SSE 与打字机。 |
 | `token` 事件 | 调用 `typewriterRef.current.pushToken(ev.data.text)`；`onEmit` 内校验 `turnId` 后 `patchLast((m) => ({ content: m.content + chunk }))`。 |
-| `done` 事件 | 若 `typewriterRef.current.deferDone(ev.data)` 返回 `false`（队列空），立即执行 `finalizeDone(ev.data)`（不含 `setBusy(false)`，交由 `finally` 统一收尾）；若返回 `true`，等待 `onComplete` 原子落地并执行 `setBusy(false)`、`refreshSessions()`、`refreshUsage()`。 |
+| `done` 事件 | 若 `typewriterRef.current.deferDone(ev.data)` 返回 `false`（队列空），立即执行 `finalizeDone(ev.data)` 并结束本轮；若返回 `true`，保留 `done` 终态负载，等待 `onComplete` 原子落地完整响应元数据后结束本轮。 |
 | `chatStream` 正常返回后 | 仅在 `!typewriterRef.current.hasPendingDone()` 时检查 `m.status === "streaming"` 并补写 `"连接意外中断。"`；若 `hasPendingDone()` 为真（SSE 已先关闭、打字机仍在缓释），不误报中断，且 `finally` 仅清理 `abortRef.current = null`，**保持 `busy = true`** 直至 `onComplete` 或 `stop()`。 |
 | `reset` 事件 | `typewriterRef.current.cancel()`，随后 `patchLast(() => ({ content: "" }))` 回到「思考中…」等待态。 |
-| `error` 事件 / `chatStream` 异常 | `typewriterRef.current.cancel()`，保留已展示 `content`，置 `status = "error"` 与错误信息；因 `hasPendingDone()` 为假，`finally` 立即 `setBusy(false)` 并刷新会话与用量。 |
+| `error` 事件 / `chatStream` 异常 | `typewriterRef.current.cancel()`，保留已展示 `content`，置 `status = "error"` 与错误信息；`finally` 在没有待完成 `done` 时结束本轮并刷新会话与用量。 |
 | 点击「停止」(`stop()`) | `turnIdRef.current += 1`、`abortRef.current?.abort()`、`abortRef.current = null`、`typewriterRef.current.cancel()`、`setBusy(false)`、`patchLast` 保留当前已展示前缀（为空则显示 `（已停止生成）`）并置 `status = "done"`，不再补写 `pendingDone` 元信息；随后 `refreshSessions()` 与 `refreshUsage()`。 |
 | 切换会话 / 点击「新对话」 / `leaveMissingSession` | `turnIdRef.current += 1`、`abortRef.current?.abort()`、`abortRef.current = null`、`typewriterRef.current.cancel()`，禁止旧会话写入新会话。 |
 | 组件卸载 & React `<StrictMode>` | `useEffect(() => () => { turnIdRef.current += 1; abortRef.current?.abort(); typewriterRef.current.cancel(); }, [])`；`cancel()` 幂等且不销毁实例本身，兼容开发模式下 `StrictMode` 的双次 mount/unmount。 |

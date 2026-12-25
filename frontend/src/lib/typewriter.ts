@@ -35,8 +35,9 @@ export function createTypewriter<DoneData>({
       TYPEWRITER_MIN_STEP,
       Math.ceil(remaining / framesRemaining),
     );
-    const chunk = queue.slice(cursor, cursor + step).join("");
-    cursor += chunk.length;
+    const chars = queue.slice(cursor, cursor + step);
+    const chunk = chars.join("");
+    cursor += chars.length;
     framesUsed += 1;
     if (cursor >= queue.length) {
       const done = pendingDone;
