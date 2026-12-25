@@ -238,6 +238,7 @@ def _audit_summary(update: dict[str, Any]) -> dict[str, Any]:
         "next_action": update["next_action"],
         "verdict": audit["verdict"],
         "conflicts": len(audit["conflicts"]),
+        **{key: audit[key] for key in ("tool_errors", "error_codes") if key in audit},
     }
 
 

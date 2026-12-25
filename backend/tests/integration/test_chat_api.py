@@ -18,7 +18,7 @@ from tests.integration.conftest import (
 )
 from tests.support.fake_agent import FakeChat, unavailable
 from tests.support.fake_embedder import FakeEmbedder
-from tests.support.pdfs import ARTICLE_PAGES, make_pdf
+from tests.support.pdfs import make_pdf
 
 from api.admin.app import create_app
 from rag_agent.agent.authorized import personal_thread_id
@@ -28,6 +28,11 @@ from rag_agent.infrastructure.db.connect import connect
 from rag_agent.model_gateway.exceptions import ModelNotRegisteredError
 
 pytestmark = pytest.mark.integration
+
+ATTENDANCE_PAGES = [
+    "第一章 考勤管理\n第一条 迟到超过30分钟按旷工半天处理。\n第二条 员工早退须向主管报备。"
+]
+ATTENDANCE_QUESTION = "迟到超过30分钟怎么处理？"
 
 
 def parse_sse(text: str) -> list[dict[str, Any]]:
@@ -75,7 +80,7 @@ def chat_client(
 
 
 def _ingest(client: BrowserClient, tmp_path: Path) -> str:
-    pdf = make_pdf(tmp_path / "a.pdf", ARTICLE_PAGES).read_bytes()
+    pdf = make_pdf(tmp_path / "a.pdf", ATTENDANCE_PAGES).read_bytes()
     doc_id = client.post(
         "/documents",
         files={"file": ("a.pdf", pdf, "application/pdf")},
@@ -173,8 +178,8 @@ def test_chat_reports_unavailable_model_as_503(kb_settings: Settings, worker: In
 def test_chat_end_to_end_with_real_retrieval_and_trace(
     chat_client: BrowserClient, tmp_path: Path
 ) -> None:
-    doc_id = _ingest(chat_client, tmp_path)
-    events = _ask(chat_client, _chunk_text(chat_client, doc_id))
+    _ingest(chat_client, tmp_path)
+    events = _ask(chat_client, ATTENDANCE_QUESTION)
 
     names = [e["event"] for e in events]
     assert names[0] == "meta" and names[-1] == "done"
@@ -202,8 +207,8 @@ def test_chat_end_to_end_with_real_retrieval_and_trace(
 def test_category_filter_with_unknown_category_refuses(
     chat_client: BrowserClient, tmp_path: Path
 ) -> None:
-    doc_id = _ingest(chat_client, tmp_path)
-    events = _ask(chat_client, _chunk_text(chat_client, doc_id), category="不存在的类别")
+    _ingest(chat_client, tmp_path)
+    events = _ask(chat_client, ATTENDANCE_QUESTION, category="不存在的类别")
     response = events[-1]["data"]["response"]
     assert response["citations"] == []
 
@@ -219,8 +224,8 @@ def test_session_history_survives_app_restart(
     )
     first = _app_client(kb_settings, worker, chat)
     try:
-        doc_id = _ingest(first, tmp_path)
-        question = _chunk_text(first, doc_id)
+        _ingest(first, tmp_path)
+        question = ATTENDANCE_QUESTION
         session_id, done = _new_session(first, question)
     finally:
         first.inner.__exit__(None, None, None)
@@ -243,8 +248,8 @@ def test_session_history_survives_app_restart(
 
 def test_session_list_orders_by_recent_activity(chat_client: BrowserClient, tmp_path: Path) -> None:
     assert chat_client.get("/chat/sessions").json() == {"sessions": []}
-    doc_id = _ingest(chat_client, tmp_path)
-    question = _chunk_text(chat_client, doc_id)
+    _ingest(chat_client, tmp_path)
+    question = ATTENDANCE_QUESTION
     session_a, _ = _new_session(chat_client, question)
     session_b, _ = _new_session(chat_client, "你好")
     _ask(chat_client, "再问一次", session_id=session_a)
@@ -324,8 +329,8 @@ def test_model_failure_streams_error_and_records_failed_trace(
     broken = FakeChat(stream_error=unavailable())
     client = _app_client(kb_settings, worker, broken)
     try:
-        doc_id = _ingest(client, tmp_path)
-        events = _ask(client, _chunk_text(client, doc_id))
+        _ingest(client, tmp_path)
+        events = _ask(client, ATTENDANCE_QUESTION)
         assert events[-1]["event"] == "error"
         assert events[-1]["data"]["code"] == "model_unavailable"
         assert "模型暂不可用" not in events[-1]["data"]["message"] or True

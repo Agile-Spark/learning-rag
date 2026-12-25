@@ -10,6 +10,7 @@ from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from psycopg import Connection, sql
+from psycopg import connect as connect_lease_db
 from psycopg.rows import dict_row
 
 from rag_agent.agent.authorized import (
@@ -71,33 +72,49 @@ class LeaseKeeper:
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread is not None:
-            self._thread.join(timeout=max(1.0, self._interval + 1))
+            if self._thread.is_alive():
+                self._thread.join(timeout=7)
+            if self._thread.is_alive():
+                logger.warning("会话租约心跳线程未在超时前退出")
+                return
             self._thread = None
+        with self._lock:
+            self._active.clear()
 
     def _run(self) -> None:
         while not self._stop_event.wait(self._interval):
-            now = time.monotonic()
-            with self._lock:
-                self._active = {
-                    key: deadline for key, deadline in self._active.items() if deadline > now
-                }
-                active = list(self._active)
-            if not active:
-                continue
             try:
-                with connect(self._database_url) as conn:
-                    for session_id, request_id in active:
-                        conn.execute(
-                            sql.SQL(
-                                "UPDATE {}.chat_sessions SET lease_expires_at = NOW() + "
-                                "make_interval(secs => %s) WHERE session_id = %s "
-                                "AND state = 'running' AND active_request_id = %s"
-                            ).format(self._ident),
-                            (self._ttl, session_id, request_id),
-                        )
-                    conn.commit()
+                self._renew_active()
             except Exception:  # noqa: BLE001
                 logger.warning("续租会话租约失败", exc_info=True)
+
+    def _renew_active(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._active = {
+                key: deadline for key, deadline in self._active.items() if deadline > now
+            }
+            active = list(self._active.items())
+        if not active:
+            return
+        # 硬上限从语句开始计时，避免 SQL 等锁的时间延长租约。
+        update = sql.SQL(
+            "UPDATE {}.chat_sessions SET lease_expires_at = "
+            "LEAST(clock_timestamp() + make_interval(secs => %s), "
+            "statement_timestamp() + make_interval(secs => %s)) "
+            "WHERE session_id = %s AND state = 'running' AND active_request_id = %s"
+        ).format(self._ident)
+        with connect_lease_db(
+            self._database_url, connect_timeout=3, options="-c statement_timeout=2000"
+        ) as conn:
+            for (session_id, request_id), deadline in active:
+                if self._stop_event.is_set():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.unregister(session_id, request_id)
+                    continue
+                conn.execute(update, (self._ttl, remaining, session_id, request_id))
 
 
 class ChatSessionService:
@@ -177,17 +194,28 @@ class ChatSessionService:
             raise NotFoundError("会话不存在。")
         if row["state"] == "running" and not row["lease_expired"]:
             raise ConflictError("该会话正在生成回答，请稍后再试。")
-        conn.execute(
+        updated = conn.execute(
             self._sql(
                 """
                 UPDATE {}.chat_sessions
                 SET state = 'running', active_request_id = %s,
-                    lease_expires_at = NOW() + make_interval(secs => %s), updated_at = NOW()
-                WHERE session_id = %s AND owner_id = %s
+                    lease_expires_at = statement_timestamp() + make_interval(secs => %s),
+                    updated_at = statement_timestamp()
+                WHERE session_id = %s AND owner_id = %s AND state = %s
+                  AND active_request_id IS NOT DISTINCT FROM %s
                 """
             ),
-            (request_id, self._lease_ttl, session_id, owner_id),
+            (
+                request_id,
+                self._lease_ttl,
+                session_id,
+                owner_id,
+                row["state"],
+                row["active_request_id"],
+            ),
         )
+        if updated.rowcount != 1:
+            raise ConflictError("该会话正在生成回答，请稍后再试。")
         return AuthorizedChat(
             user_id=str(owner_id),
             session_id=session_id,
@@ -212,10 +240,10 @@ class ChatSessionService:
                         (self._lease_ttl, session_id, owner_id),
                     )
                     locked = cur.fetchone()
-                if locked is None:
+                if locked is None or locked["state"] not in VISIBLE_STATES:
                     raise NotFoundError("会话不存在。")
                 if locked["state"] == "running" and locked["lease_expired"]:
-                    conn.execute(
+                    updated = conn.execute(
                         self._sql(
                             "UPDATE {}.chat_sessions SET state = 'ready', "
                             "active_request_id = NULL, "
@@ -224,6 +252,8 @@ class ChatSessionService:
                         ),
                         (session_id, owner_id, locked["active_request_id"]),
                     )
+                    if updated.rowcount != 1:
+                        raise ConflictError("该会话正在生成回答，请稍后再试。")
                     conn.commit()
                 elif locked["state"] == "running":
                     raise ConflictError("该会话正在生成回答，请稍后再试。")
@@ -306,7 +336,7 @@ class ChatSessionService:
         with connect(self._database_url) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
-                    self._sql(
+                    sql.SQL(
                         """
                         SELECT session_id, owner_id, state, active_request_id,
                                ({}) AS lease_expired
@@ -322,18 +352,20 @@ class ChatSessionService:
                 raise NotFoundError("会话不存在。")
             if row["state"] == "running" and not row["lease_expired"]:
                 raise ConflictError("该会话正在生成回答，请稍后再试。")
-            conn.execute(
+            updated = conn.execute(
                 self._sql(
                     """
                     UPDATE {}.chat_sessions
                     SET state = 'deleting', active_request_id = NULL,
                         lease_expires_at = NULL, title = '', updated_at = NOW()
-                    WHERE session_id = %s AND owner_id = %s
-                      AND (state = 'ready' OR (state = 'running' AND active_request_id = %s))
+                    WHERE session_id = %s AND owner_id = %s AND state = %s
+                      AND active_request_id IS NOT DISTINCT FROM %s
                     """
                 ),
-                (session_id, owner_id, row["active_request_id"]),
+                (session_id, owner_id, row["state"], row["active_request_id"]),
             )
+            if updated.rowcount != 1:
+                raise ConflictError("该会话正在生成回答，请稍后再试。")
             conn.commit()
         return AuthorizedChat(
             user_id=str(owner_id),

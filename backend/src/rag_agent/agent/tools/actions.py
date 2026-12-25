@@ -56,6 +56,19 @@ def execute_action(
     empty = {"ok": False, "hits": [], "documents": [], "error_code": None, "retryable": False}
     if not isinstance(action, dict) or action.get("type") not in ACTION_TYPES:
         return {**empty, "error_code": "invalid_action_type"}
+    if (
+        any(
+            not isinstance(action[field], str) for field in ("query", "category") if field in action
+        )
+        or any(
+            not isinstance(action[field], list)
+            or not all(isinstance(value, str) for value in action[field])
+            for field in ("doc_ids", "titles", "title_keywords")
+            if field in action
+        )
+        or (action["type"] != "list_documents" and not action.get("query", "").strip())
+    ):
+        return {**empty, "error_code": "invalid_action_params"}
     try:
         result = run_action(deps, action, category=category, top_k=top_k)
         return {
