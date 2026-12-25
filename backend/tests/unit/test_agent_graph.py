@@ -1828,18 +1828,15 @@ def test_subgraph_exception_saves_steps_consistent_with_runtime(tmp_path: Path) 
     runtime = _runtime(tmp_path, chat=chat, search=RaisingSearch({"坏查询"}), traces=traces)
     events = _run(runtime, "迟到怎么处理？", session_id="s-exception")
 
-    assert events[-1]["event"] == "error"
+    assert events[-1]["event"] == "done"
     steps = [e["data"] for e in events if e["event"] == "node"]
     saved = traces.saved[0]
-    assert saved["status"] == "error" and saved["error"].startswith("agentic_tool:")
+    assert saved["status"] == "ok"
     assert saved["steps"] == steps
-    assert [s["node"] for s in steps] == [
-        "initialize",
-        "fast_route",
-        "plan_request",
-        "agentic_decide",
-    ]
-    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == 48
+    node_names = [s["node"] for s in steps]
+    assert node_names[:4] == ["initialize", "fast_route", "plan_request", "agentic_decide"]
+    assert "agentic_tool" in node_names and "agentic_audit" in node_names
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == 64
 
 
 # ---- 递归上限与最深路径（AC-9） ----

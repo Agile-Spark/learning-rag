@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 from typing import Any
 from uuid import UUID
 
@@ -16,19 +19,104 @@ from rag_agent.agent.authorized import (
     personal_thread_id,
     title_from_question,
 )
+from rag_agent.config.settings import (
+    DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS,
+    DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS,
+    DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS,
+)
 from rag_agent.identity.errors import ConflictError, NotFoundError
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.infrastructure.schema_bind import validate_schema_name
 from rag_agent.observability.traces import TraceStore
 
 VISIBLE_STATES = ("running", "ready")
+logger = logging.getLogger(__name__)
 
 
-class ChatSessionService:
-    def __init__(self, database_url: str, schema: str) -> None:
+class LeaseKeeper:
+    def __init__(
+        self,
+        database_url: str,
+        schema: str,
+        *,
+        lease_ttl_seconds: int = DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS,
+        heartbeat_interval_seconds: int = DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS,
+        lease_max_seconds: int = DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS,
+    ) -> None:
         self._database_url = database_url
         self._schema = validate_schema_name(schema)
         self._ident = sql.Identifier(self._schema)
+        self._ttl = lease_ttl_seconds
+        self._interval = heartbeat_interval_seconds
+        self._max = lease_max_seconds
+        self._active: dict[tuple[str, str], float] = {}
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def register(self, session_id: str, request_id: str) -> None:
+        with self._lock:
+            self._active[(session_id, request_id)] = time.monotonic() + self._max
+
+    def unregister(self, session_id: str, request_id: str) -> None:
+        with self._lock:
+            self._active.pop((session_id, request_id), None)
+
+    def start(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._run, name="nexa-lease-keeper", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(1.0, self._interval + 1))
+            self._thread = None
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self._interval):
+            now = time.monotonic()
+            with self._lock:
+                self._active = {
+                    key: deadline for key, deadline in self._active.items() if deadline > now
+                }
+                active = list(self._active)
+            if not active:
+                continue
+            try:
+                with connect(self._database_url) as conn:
+                    for session_id, request_id in active:
+                        conn.execute(
+                            sql.SQL(
+                                "UPDATE {}.chat_sessions SET lease_expires_at = NOW() + "
+                                "make_interval(secs => %s) WHERE session_id = %s "
+                                "AND state = 'running' AND active_request_id = %s"
+                            ).format(self._ident),
+                            (self._ttl, session_id, request_id),
+                        )
+                    conn.commit()
+            except Exception:  # noqa: BLE001
+                logger.warning("续租会话租约失败", exc_info=True)
+
+
+class ChatSessionService:
+    def __init__(
+        self,
+        database_url: str,
+        schema: str,
+        *,
+        lease_ttl_seconds: int = DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS,
+        lease_keeper: LeaseKeeper | None = None,
+    ) -> None:
+        self._database_url = database_url
+        self._schema = validate_schema_name(schema)
+        self._ident = sql.Identifier(self._schema)
+        self._lease_ttl = lease_ttl_seconds
+        self._lease_keeper = lease_keeper
+
+    def _lease_expired_sql(self) -> str:
+        return "GREATEST(lease_expires_at, updated_at + make_interval(secs => %s)) < NOW()"
 
     def _sql(self, template: str) -> sql.Composed:
         return sql.SQL(template).format(self._ident)
@@ -41,6 +129,8 @@ class ChatSessionService:
             else:
                 chat = self._resume(conn, owner_id, session_id, request_id)
             conn.commit()
+            if self._lease_keeper is not None:
+                self._lease_keeper.register(chat.session_id, chat.request_id)
             return chat
 
     def _create(
@@ -51,11 +141,11 @@ class ChatSessionService:
             self._sql(
                 """
                 INSERT INTO {}.chat_sessions
-                    (session_id, owner_id, title, state, active_request_id)
-                VALUES (%s, %s, %s, 'running', %s)
+                    (session_id, owner_id, title, state, active_request_id, lease_expires_at)
+                VALUES (%s, %s, %s, 'running', %s, NOW() + make_interval(secs => %s))
                 """
             ),
-            (session_id, owner_id, title_from_question(question), request_id),
+            (session_id, owner_id, title_from_question(question), request_id, self._lease_ttl),
         )
         return AuthorizedChat(
             user_id=str(owner_id),
@@ -71,30 +161,32 @@ class ChatSessionService:
     ) -> AuthorizedChat:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
-                self._sql(
+                sql.SQL(
                     """
-                    SELECT session_id, owner_id, state, active_request_id
+                    SELECT session_id, owner_id, state, active_request_id,
+                           ({}) AS lease_expired
                     FROM {}.chat_sessions
                     WHERE session_id = %s
                     FOR UPDATE
                     """
-                ),
-                (session_id,),
+                ).format(sql.SQL(self._lease_expired_sql()), self._ident),
+                (self._lease_ttl, session_id),
             )
             row = cur.fetchone()
         if row is None or row["owner_id"] != owner_id or row["state"] not in VISIBLE_STATES:
             raise NotFoundError("会话不存在。")
-        if row["state"] == "running":
+        if row["state"] == "running" and not row["lease_expired"]:
             raise ConflictError("该会话正在生成回答，请稍后再试。")
         conn.execute(
             self._sql(
                 """
                 UPDATE {}.chat_sessions
-                SET state = 'running', active_request_id = %s, updated_at = NOW()
+                SET state = 'running', active_request_id = %s,
+                    lease_expires_at = NOW() + make_interval(secs => %s), updated_at = NOW()
                 WHERE session_id = %s AND owner_id = %s
                 """
             ),
-            (request_id, session_id, owner_id),
+            (request_id, self._lease_ttl, session_id, owner_id),
         )
         return AuthorizedChat(
             user_id=str(owner_id),
@@ -105,9 +197,36 @@ class ChatSessionService:
         )
 
     def authorize_read(self, owner_id: UUID, session_id: str) -> AuthorizedChat:
-        row = self._visible_row(owner_id, session_id)
-        if row["state"] == "running":
+        row = self._visible_row(owner_id, session_id, include_expired=True)
+        if row["state"] == "running" and not row.get("lease_expired"):
             raise ConflictError("该会话正在生成回答，请稍后再试。")
+        if row["state"] == "running":
+            with connect(self._database_url) as conn:
+                with conn.cursor(row_factory=dict_row) as cur:
+                    cur.execute(
+                        sql.SQL(
+                            "SELECT state, active_request_id, ({}) AS lease_expired "
+                            "FROM {}.chat_sessions WHERE session_id = %s "
+                            "AND owner_id = %s FOR UPDATE"
+                        ).format(sql.SQL(self._lease_expired_sql()), self._ident),
+                        (self._lease_ttl, session_id, owner_id),
+                    )
+                    locked = cur.fetchone()
+                if locked is None:
+                    raise NotFoundError("会话不存在。")
+                if locked["state"] == "running" and locked["lease_expired"]:
+                    conn.execute(
+                        self._sql(
+                            "UPDATE {}.chat_sessions SET state = 'ready', "
+                            "active_request_id = NULL, "
+                            "lease_expires_at = NULL WHERE session_id = %s AND owner_id = %s "
+                            "AND state = 'running' AND active_request_id = %s"
+                        ),
+                        (session_id, owner_id, locked["active_request_id"]),
+                    )
+                    conn.commit()
+                elif locked["state"] == "running":
+                    raise ConflictError("该会话正在生成回答，请稍后再试。")
         return self._authorized_from_row(owner_id, session_id)
 
     def authorize_usage(self, owner_id: UUID, session_id: str) -> AuthorizedChat:
@@ -126,19 +245,21 @@ class ChatSessionService:
     def require_visible(self, owner_id: UUID, session_id: str) -> dict[str, Any]:
         return self._visible_row(owner_id, session_id)
 
-    def _visible_row(self, owner_id: UUID, session_id: str) -> dict[str, Any]:
+    def _visible_row(
+        self, owner_id: UUID, session_id: str, *, include_expired: bool = False
+    ) -> dict[str, Any]:
         with connect(self._database_url) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
-                    self._sql(
+                    sql.SQL(
                         """
                         SELECT session_id, owner_id, title, state, active_request_id,
-                               created_at, updated_at
+                               created_at, updated_at, ({}) AS lease_expired
                         FROM {}.chat_sessions
                         WHERE session_id = %s
                         """
-                    ),
-                    (session_id,),
+                    ).format(sql.SQL(self._lease_expired_sql()), self._ident),
+                    (self._lease_ttl, session_id),
                 )
                 row = cur.fetchone()
         if row is None or row["owner_id"] != owner_id or row["state"] not in VISIBLE_STATES:
@@ -149,13 +270,16 @@ class ChatSessionService:
         if chat.is_evaluation:
             return
         hide_unstarted_create = chat.created and not started
+        if self._lease_keeper is not None:
+            self._lease_keeper.unregister(chat.session_id, chat.request_id)
         with connect(self._database_url) as conn:
             if hide_unstarted_create:
                 conn.execute(
                     self._sql(
                         """
                         UPDATE {}.chat_sessions
-                        SET state = 'deleted', active_request_id = NULL, title = '',
+                        SET state = 'deleted', active_request_id = NULL,
+                            lease_expires_at = NULL, title = '',
                             updated_at = NOW()
                         WHERE session_id = %s AND owner_id = %s
                           AND state = 'running' AND active_request_id = %s
@@ -168,7 +292,8 @@ class ChatSessionService:
                     self._sql(
                         """
                         UPDATE {}.chat_sessions
-                        SET state = 'ready', active_request_id = NULL, updated_at = NOW()
+                        SET state = 'ready', active_request_id = NULL,
+                            lease_expires_at = NULL, updated_at = NOW()
                         WHERE session_id = %s AND owner_id = %s
                           AND state = 'running' AND active_request_id = %s
                         """
@@ -183,28 +308,31 @@ class ChatSessionService:
                 cur.execute(
                     self._sql(
                         """
-                        SELECT session_id, owner_id, state
+                        SELECT session_id, owner_id, state, active_request_id,
+                               ({}) AS lease_expired
                         FROM {}.chat_sessions
                         WHERE session_id = %s
                         FOR UPDATE
                         """
-                    ),
-                    (session_id,),
+                    ).format(sql.SQL(self._lease_expired_sql()), self._ident),
+                    (self._lease_ttl, session_id),
                 )
                 row = cur.fetchone()
             if row is None or row["owner_id"] != owner_id or row["state"] not in VISIBLE_STATES:
                 raise NotFoundError("会话不存在。")
-            if row["state"] == "running":
+            if row["state"] == "running" and not row["lease_expired"]:
                 raise ConflictError("该会话正在生成回答，请稍后再试。")
             conn.execute(
                 self._sql(
                     """
                     UPDATE {}.chat_sessions
-                    SET state = 'deleting', title = '', updated_at = NOW()
+                    SET state = 'deleting', active_request_id = NULL,
+                        lease_expires_at = NULL, title = '', updated_at = NOW()
                     WHERE session_id = %s AND owner_id = %s
+                      AND (state = 'ready' OR (state = 'running' AND active_request_id = %s))
                     """
                 ),
-                (session_id, owner_id),
+                (session_id, owner_id, row["active_request_id"]),
             )
             conn.commit()
         return AuthorizedChat(
@@ -260,10 +388,23 @@ class ChatSessionService:
                 self._sql(
                     """
                     UPDATE {}.chat_sessions
-                    SET state = 'ready', active_request_id = NULL, updated_at = NOW()
+                    SET state = 'ready', active_request_id = NULL,
+                        lease_expires_at = NULL, updated_at = NOW()
                     WHERE session_id = %s AND state = 'running' AND active_request_id = %s
                     """
                 ),
                 (session_id, request_id),
             )
             conn.commit()
+
+    def recover_stale(self) -> int:
+        with connect(self._database_url) as conn:
+            cur = conn.execute(
+                sql.SQL(
+                    "UPDATE {}.chat_sessions SET state = 'ready', active_request_id = NULL, "
+                    "lease_expires_at = NULL WHERE state = 'running' AND ({})"
+                ).format(self._ident, sql.SQL(self._lease_expired_sql())),
+                (self._lease_ttl,),
+            )
+            conn.commit()
+            return cur.rowcount

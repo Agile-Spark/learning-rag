@@ -14,6 +14,7 @@ from rag_agent.agent.tracing import emit, traced, with_usage
 from rag_agent.rag.generation.prompts import (
     NO_EVIDENCE_REPLY,
     OUT_OF_SCOPE_REPLY,
+    TOOL_UNAVAILABLE_REPLY,
     build_chitchat_messages,
 )
 
@@ -94,7 +95,13 @@ def reply_fixed(state: AgentState) -> dict[str, Any]:
         # 冲突 / 条件缺失时明确列出缺口并反问，不给确定答案。
         text = clarify_reply(state.get("evidence_audit") or {})
     else:
-        text = OUT_OF_SCOPE_REPLY if reason == "out_of_scope" else NO_EVIDENCE_REPLY
+        text = (
+            OUT_OF_SCOPE_REPLY
+            if reason == "out_of_scope"
+            else TOOL_UNAVAILABLE_REPLY
+            if reason == "tool_unavailable"
+            else NO_EVIDENCE_REPLY
+        )
     _emit(text)
     return {
         "answer": text,

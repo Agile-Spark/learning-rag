@@ -48,7 +48,7 @@ flowchart TD
 |---|---|---|
 | `users` | `id UUID`、`username`、`username_key`、`password_hash`、`role`、`enabled`、`created_at`、`updated_at` | 主键不可变；统一规范化登录名后非空唯一，不以用户名关联历史。角色仅 `employee / admin`。`password_hash` 非空，开户时写入。首期不物理删账号。 |
 | `auth_sessions` | `token_digest`、`user_id`、`csrf_token`、`created_at`、`last_seen_at`、`expires_at`、`revoked_at` | 摘要主键，外键指向用户。索引 `(user_id, revoked_at)`、`expires_at`。一条记录对应一次设备登录，不缓存角色。 |
-| `chat_sessions` | `session_id TEXT`、`owner_id UUID`、`title`、`state`、`active_request_id`、`created_at`、`updated_at` | 服务端生成 32 位十六进制主键；所有者非空、外键指向用户、不可转让。索引 `(owner_id, updated_at DESC, session_id DESC)`。仅 `running` 有占用标识。 |
+| `chat_sessions` | `session_id TEXT`、`owner_id UUID`、`title`、`state`、`active_request_id`、`lease_expires_at TIMESTAMPTZ NULL`、`created_at`、`updated_at` | 服务端生成 32 位十六进制主键；所有者非空、外键指向用户、不可转让。索引 `(owner_id, updated_at DESC, session_id DESC)` 及运行中租约部分索引。仅 `running` 有占用标识。 |
 | `agent_traces`（已有） | `trace_id`、`request_id`、`session_id`、`user_id TEXT` 等 | 保留原结构与旧值；个人记录使用规范 UUID 文本。联合匹配会话和所有者，不将旧 `admin` 转换为 UUID。按查询计划决定是否补索引。 |
 | `checkpoints*`（已有） | LangGraph 内部存储 | 不修改表结构，不从表中反推所有者，不批量改写旧线程。 |
 
@@ -149,7 +149,7 @@ sequenceDiagram
 | `deleted` | 终态，不复用标识 | 所有个人接口均视为不存在，保留不含标题和正文的最小归属记录 |
 
 - **删除顺序**：锁定本人空闲行，标记 `deleting` 并清空标题后提交。用内部线程键执行 `delete_thread`，再按双键删除该个人会话的轨迹并标记 `deleted`。全部成功才 `204`；部分失败 `503`，不将会话重新公开。跨连接操作不伪装成一次原子事务。仅针对用户主动删除的新个人会话，不触碰存量。
-- **异常恢复**：进程崩溃可能留下占用。首期不根据时间盲目解锁，避免旧图继续写入。运维在停止相关写入并确认无存活执行后，按请求标识恢复 `running`，或幂等继续 `deleting`。只允许操作有明确个人归属的行；故障演练见[验证计划](rollout.md)。
+- **异常恢复**：进程级 `LeaseKeeper` 续租活动请求，`_resume`、`authorize_read`、`begin_delete` 按过期租约进行 CAS 懒回收，应用启动时执行一次 `recover_stale` 清扫。与 [rollout.md](rollout.md) 一致，不承诺新旧版本滚动混跑期间保护旧实例在途长请求。
 
 ### 6.3 每条读取路径的约束
 
@@ -201,7 +201,7 @@ sequenceDiagram
 |---|---|---|
 | D1 密码设置 | 管理员直接设置初始密码和重置密码，员工直接登录，不引入激活流程。 | §4.1、§5 |
 | D2-A 登录时效 | 空闲 30 分钟、最长 8 小时；下一请求重验，退出时取消本端流，不强制即时切断其他设备的在途流。 | §4.2、§6.1 |
-| D3-A 对话并发 | 同一会话只运行一轮，重复发送返回 `409`，不排队；不同会话允许并发。异常占用先停写再人工恢复。 | §6.2 |
+| D3-A 对话并发 | 同一会话只运行一轮，重复发送返回 `409`，不排队；不同会话允许并发。异常占用由租约心跳、过期懒回收和启动清扫自动恢复。 | §6.2 |
 | D4-A 调试与统计 | 两种角色共用精简流，管理员单独查本人轨迹。全局汇总只计保留的个人会话，不单独保留已删会话的用量。 | §6.3、§7.1 |
 
 ## 10. 设计依据

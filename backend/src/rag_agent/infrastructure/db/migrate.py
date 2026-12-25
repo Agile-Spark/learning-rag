@@ -161,6 +161,7 @@ def _v4_identity_and_chat_sessions(cur: Cursor, schema: str) -> None:
             username_key_nonempty=sql.Identifier(f"{schema}_users_username_key_nonempty"),
         )
     )
+
     cur.execute(
         sql.SQL(
             """
@@ -238,12 +239,27 @@ def _v4_identity_and_chat_sessions(cur: Cursor, schema: str) -> None:
     )
 
 
+def _v5_chat_session_lease(cur: Cursor, schema: str) -> None:
+    ident = sql.Identifier(schema)
+    cur.execute(
+        sql.SQL("ALTER TABLE {}.chat_sessions ADD COLUMN lease_expires_at TIMESTAMPTZ NULL").format(
+            ident
+        )
+    )
+    cur.execute(
+        sql.SQL(
+            "CREATE INDEX {} ON {}.chat_sessions (lease_expires_at) WHERE state = 'running'"
+        ).format(sql.Identifier(f"{schema}_chat_sessions_running_lease_idx"), ident)
+    )
+
+
 # (版本号, 说明, 执行函数)。只追加，不修改已发布的版本。
 MIGRATIONS: list[tuple[int, str, Callable[[Cursor, str], None]]] = [
     (1, "documents 与 chunks", _v1_documents_and_chunks),
     (2, "向量表交给 LlamaIndex，documents 增加 chunk_count", _v2_llamaindex_vector_table),
     (3, "agent_traces：Agent 执行轨迹", _v3_agent_traces),
     (4, "users、auth_sessions、chat_sessions 与账号审计", _v4_identity_and_chat_sessions),
+    (5, "chat_sessions 会话租约", _v5_chat_session_lease),
 ]
 
 

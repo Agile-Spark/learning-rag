@@ -19,7 +19,6 @@ from rag_agent.agent.nodes.agentic import (
     STOP_FINISH,
     STOP_MAX_ITERS,
     STOP_MAX_TOOLS,
-    STOP_TIMEOUT,
 )
 from rag_agent.agent.planning.prompts import AGENTIC_SYSTEM
 from rag_agent.agent.runtime import GRAPH_MAX_CONCURRENCY
@@ -275,8 +274,8 @@ def test_agentic_wall_clock_timeout_uses_deadline_at(tmp_path: Path, monkeypatch
     deps = make_deps(tmp_path, chat=chat, search=search)
     output = _run_agentic(deps)
 
-    assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_decide", "agentic_audit"]
-    assert _decide_stops(output) == ["", STOP_TIMEOUT]
+    assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_audit"]
+    assert _decide_stops(output) == [""]
     assert len(chat.complete_calls) == 1
     assert _usage_total(output["trace"]) == 16
 
@@ -375,7 +374,7 @@ def test_adaptive_retry_failure_keeps_degraded_lane_and_marks_partial(tmp_path: 
     assert len(bad_records) == 2
     assert bad_records[0]["status"] == "ok" and bad_records[0]["summary"]["ok"] is False
     assert bad_records[1]["status"] == "degraded"
-    assert bad_records[1]["summary"]["error"] == "RuntimeError: retry-boom"
+    assert bad_records[1]["summary"]["error"] == "tool_execution_error"
     assert [hit["chunk_id"] for hit in output["reranked_results"]] == ["c1:0"]
     assert output["partial"] is True and output["evidence_sufficient"] is True
     assert output["coverage_gaps"] == ["q-bad"]
@@ -403,8 +402,11 @@ def test_adaptive_single_lane_exception_degrades_without_breaking_others(tmp_pat
     ]
     assert len(bad_records) == 2
     assert all(r["status"] == "degraded" for r in bad_records)
-    assert all("动作 bad(search_passages) 执行失败：boom" in r["reason"] for r in bad_records)
-    assert all(r["summary"]["error"] == "RuntimeError: boom" for r in bad_records)
+    assert all(
+        "动作 bad(search_passages) 执行失败：tool_execution_error" in r["reason"]
+        for r in bad_records
+    )
+    assert all(r["summary"]["error"] == "tool_execution_error" for r in bad_records)
     good_records = [
         r
         for r in output["trace"]

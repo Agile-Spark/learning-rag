@@ -15,13 +15,11 @@ from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.evidence import score_hits
 from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.types import MAX_ADAPTIVE_RETRIES, TOP_K
-from rag_agent.agent.tools.actions import run_action
+from rag_agent.agent.tools.actions import execute_action
 from rag_agent.agent.tracing import degraded, traced
 
 if TYPE_CHECKING:
     from rag_agent.agent.graphs.adaptive import AdaptiveState
-
-ERROR_CHARS = 300
 
 
 def _lane_ok(lane: dict[str, Any], *, query: str, threshold: float) -> bool:
@@ -29,6 +27,9 @@ def _lane_ok(lane: dict[str, Any], *, query: str, threshold: float) -> bool:
         return bool(lane.get("hits"))
     _, sufficient = score_hits(lane.get("hits") or [], query=query, threshold=threshold)
     return sufficient
+
+
+run_action = execute_action
 
 
 @traced(
@@ -94,11 +95,13 @@ def adaptive_run_action(state: dict[str, Any], runtime: Runtime[AgentDeps]) -> d
         "ok": False,
         "hits": [],
     }
-    try:
-        result = run_action(deps, action, category=category, top_k=TOP_K)
-    except Exception as exc:
-        lane["error"] = f"{type(exc).__name__}: {exc}"[:ERROR_CHARS]
-        reason = f"动作 {action.get('id', '')}({action.get('type', '')}) 执行失败：{exc}"
+    result = run_action(deps, action, category=category, top_k=TOP_K)
+    if result.get("error_code"):
+        lane["error"] = result["error_code"]
+        reason = (
+            f"动作 {action.get('id', '')}({action.get('type', '')}) "
+            f"执行失败：{result['error_code']}"
+        )
         return degraded({"round_lanes": [lane]}, reason)
     lane["ok"] = bool(result.get("ok"))
     lane["hits"] = list(result.get("hits") or [])

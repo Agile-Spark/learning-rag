@@ -39,6 +39,9 @@ class AgenticState(TypedDict, total=False):
     hits: list[dict[str, Any]]
     pending_action: dict[str, Any] | None
     stop_reason: str
+    consecutive_tool_failures: int
+    tool_errors: list[dict[str, Any]]
+    tool_successes: int
     # 回写父状态的输出
     reranked_results: list[dict[str, Any]]
     evidence_score: float
@@ -71,6 +74,10 @@ def after_agentic_decide(state: AgenticState) -> str:
     return "agentic_decide"
 
 
+def after_agentic_tool(state: AgenticState) -> str:
+    return "agentic_audit" if state.get("stop_reason") else "agentic_decide"
+
+
 def build_agentic_graph() -> CompiledStateGraph:
     builder = StateGraph(
         AgenticState,
@@ -87,6 +94,8 @@ def build_agentic_graph() -> CompiledStateGraph:
         after_agentic_decide,
         ["agentic_tool", "agentic_decide", "agentic_audit"],
     )
-    builder.add_edge("agentic_tool", "agentic_decide")
+    builder.add_conditional_edges(
+        "agentic_tool", after_agentic_tool, ["agentic_decide", "agentic_audit"]
+    )
     builder.add_edge("agentic_audit", END)
     return builder.compile(checkpointer=False)

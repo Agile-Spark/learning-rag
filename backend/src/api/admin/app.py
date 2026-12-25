@@ -25,6 +25,7 @@ from api.admin.deps import (
 from api.admin.routers import assert_routes_classified, include_business_routers
 from api.admin.security import LoginLimiter
 from api.admin.workers import spawn_ingestion_worker
+from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, Settings, load_settings
@@ -101,6 +102,19 @@ def create_app(
             jobs.recover_stale(store)
         finally:
             conn.close()
+        ChatSessionService(
+            loaded.database_url,
+            loaded.schema,
+            lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
+        ).recover_stale()
+        app.state.lease_keeper = LeaseKeeper(
+            loaded.database_url,
+            loaded.schema,
+            lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
+            heartbeat_interval_seconds=loaded.chat_session_heartbeat_interval_seconds,
+            lease_max_seconds=loaded.chat_session_lease_max_seconds,
+        )
+        app.state.lease_keeper.start()
         vector_store = build_vector_store(
             loaded.database_url, loaded.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
         )
@@ -108,6 +122,7 @@ def create_app(
         try:
             yield
         finally:
+            app.state.lease_keeper.stop()
             if app.state.agent is not None:
                 app.state.agent.close()
             pool = getattr(app.state, "checkpoint_pool", None)
@@ -142,6 +157,7 @@ def create_app(
     app.state.login_limiter = LoginLimiter()
     app.state.checkpointer = None
     app.state.checkpoint_pool = None
+    app.state.lease_keeper = None
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
