@@ -60,15 +60,117 @@ def test_conclusive_chunk_counts_as_answer_evidence() -> None:
     assert [item["chunk_id"] for item in audit["covered_evidence"]] == ["doc1:0"]
 
 
-def test_bears_conclusion_ignores_pure_scope_statements() -> None:
+def test_bears_conclusion_requires_the_asked_kind() -> None:
     kinds = answer_kinds("迟到超过30分钟怎么处理？")
     assert bears_conclusion({"text": TOPICAL_ONLY}, kinds) is False
     assert bears_conclusion({"text": "迟到超过30分钟按旷工半天处理。"}, kinds) is True
-    # 适用范围是「适用哪些人」的结论；对流程问题也按「有规范表述」保守放行。
+    # 问流程结论时，泛泛的规范性表述、别的条款与范围描述都不算结论。
+    assert bears_conclusion({"text": "员工应当按时到岗。"}, kinds) is False
+    assert bears_conclusion({"text": "迟到记录不得作为处罚依据。"}, kinds) is False
+    assert bears_conclusion({"text": "本制度适用于全体员工。"}, kinds) is False
+    # 问适用范围时，范围描述才是结论。
     assert bears_conclusion({"text": "本制度适用于全体员工。"}, ("scope",)) is True
-    assert bears_conclusion({"text": "本制度适用于全体员工。"}, kinds) is True
+    # 解析不出结论类型（含英文提问）时，只认数字、许可与流程类结论。
+    assert bears_conclusion({"text": "本制度适用于全体员工。"}, ()) is False
+    assert bears_conclusion({"text": "每日上限为 500 元。"}, ()) is True
     # 文档清单命中本身就是「有哪些文件」的答案。
     assert bears_conclusion({"chunk_id": "doc1:meta", "text": "文档标题：考勤制度"}, ()) is True
+
+
+# ---- 回归：review 阻塞 1（背景句被当成结论） ----
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "考勤管理制度：员工应当按时到岗，迟到由考勤系统自动记录，记录仅用于考勤统计。",
+        "考勤管理制度：员工迟到记录不得作为处罚依据。",
+    ],
+)
+def test_background_rules_are_not_answer_evidence(evidence: str) -> None:
+    audit = _audit([_hit(vector=0.86, text=evidence)], question="迟到超过30分钟怎么处理？")
+
+    assert audit["sufficient"] is True  # 相关性够，缺的是结论
+    assert audit["verdict"] == "topical_only"
+    assert audit["next_action"] == "refuse"
+    assert audit["covered_evidence"] == []
+
+
+# ---- 回归：review 阻塞 2（有命中但没有可作答证据仍可作答） ----
+
+
+def test_hits_without_answer_evidence_are_insufficient() -> None:
+    audit = _audit(
+        [_hit(vector=0.86, text="本制度适用于全体员工。")],
+        question="员工出差住宿费每天多少？",
+        attempts=2,
+        max_attempts=2,
+    )
+
+    assert audit["verdict"] == "insufficient"
+    assert audit["next_action"] == "refuse"
+    assert audit["covered_evidence"] == []
+
+
+def test_unparsed_question_without_answer_evidence_is_insufficient() -> None:
+    """英文提问解析不出结论类型时，范围描述同样不能作答。"""
+    audit = _audit(
+        [_hit(vector=0.86, text="本制度适用于全体员工。")],
+        question="What is the daily lodging cap?",
+        attempts=2,
+        max_attempts=2,
+    )
+
+    assert audit["verdict"] == "insufficient"
+    assert audit["next_action"] == "refuse"
+    assert audit["covered_evidence"] == []
+
+
+def test_insufficient_evidence_retries_within_budget_then_refuses() -> None:
+    hits = [_hit(vector=0.86, text="本制度适用于全体员工。")]
+    question = "员工出差住宿费每天多少？"
+
+    first = _audit(hits, question=question, attempts=1, max_attempts=2)
+    assert first["next_action"] == "retry" and first["budget_left"] is True
+
+    last = _audit(hits, question=question, attempts=2, max_attempts=2)
+    assert last["next_action"] == "refuse" and last["budget_left"] is False
+
+
+# ---- 回归：review 阻塞 3（不同对象/口径被误判为冲突） ----
+
+
+def test_different_objects_are_not_numeric_conflicts() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="员工出差伙食费每日上限为 300 元。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？")
+
+    assert audit["conflicts"] == []
+    assert audit["verdict"] == "sufficient"
+
+
+def test_different_periods_are_not_numeric_conflicts() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="员工出差住宿费每月上限为 3000 元。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？")
+
+    assert audit["conflicts"] == []
+    assert audit["verdict"] == "sufficient"
+
+
+def test_same_subject_and_period_with_different_numbers_is_a_conflict() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="员工出差住宿费每日上限为 800 元。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？")
+
+    assert [item["kind"] for item in audit["conflicts"]] == ["number"]
+    assert audit["verdict"] == "conflicting"
 
 
 def test_topical_only_retries_within_budget_then_refuses() -> None:
@@ -223,3 +325,69 @@ def test_budget_is_reused_and_never_extended() -> None:
 )
 def test_key_conditions_come_from_plan_need(need: dict[str, Any], expected: list[str]) -> None:
     assert key_conditions(need) == expected
+
+
+# ---- review notes：条件等价写法、片段空白、冲突扫描细节 ----
+
+
+def test_condition_matching_tolerates_expense_synonyms_and_particles() -> None:
+    hits = [_hit(text="员工出差住宿费用每日上限为 500 元。")]
+    audit = _audit(
+        hits,
+        question="员工出差住宿费每日上限是多少？",
+        conditions=["住宿费", "住宿的费用"],
+    )
+
+    assert audit["covered"] == ["住宿费", "住宿的费用"]
+    assert audit["missing"] == []
+
+
+def test_same_subject_ignoring_generic_prefix_is_still_a_conflict() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="出差住宿费每日上限为 800 元。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？")
+
+    assert [item["kind"] for item in audit["conflicts"]] == ["number"]
+
+
+def test_equivalent_period_spellings_still_conflict() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="员工出差住宿费每天上限为 800 元。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？")
+
+    assert [item["kind"] for item in audit["conflicts"]] == ["number"]
+
+
+def test_different_object_polarity_is_not_a_conflict() -> None:
+    hits = [
+        _hit(text="员工出差住宿费可以报销。"),
+        _hit(2, text="员工出差伙食费不得报销。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费可以报销吗？")
+
+    assert audit["conflicts"] == []
+
+
+def test_clarify_reply_keeps_original_spacing() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="员工出差住宿费每日上限为 800 元。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？", attempts=2, max_attempts=2)
+    text = clarify_reply(audit)
+
+    assert "500 元" in text and "800 元" in text
+
+
+def test_same_subject_across_articles_is_still_a_conflict() -> None:
+    hits = [
+        _hit(text="第1条 员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="第2条 员工出差住宿费每日上限为 800 元。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？")
+
+    assert [item["kind"] for item in audit["conflicts"]] == ["number"]

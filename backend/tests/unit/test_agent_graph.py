@@ -927,3 +927,59 @@ def test_adaptive_missing_lane_is_recorded_as_partial_gap(tmp_path: Path) -> Non
     assert response["partial"] is True and response["evidence_sufficient"] is True
     assert response["coverage_gaps"] == ["补贴上限"]
     assert "补贴上限" in chat.stream_calls[0][0].content
+
+
+# ---- review 阻塞回归：背景句不产生确定答案 ----
+
+BACKGROUND_RULES = (
+    "考勤管理制度：员工应当按时到岗，迟到由考勤系统自动记录，记录仅用于考勤统计。",
+    "考勤管理制度：员工迟到记录不得作为处罚依据。",
+)
+
+
+@pytest.mark.parametrize("evidence", BACKGROUND_RULES)
+def test_background_only_evidence_produces_no_definite_answer(
+    tmp_path: Path, evidence: str
+) -> None:
+    search = FakeSearch(dense=[make_hit(1, vector=0.86, text=evidence)], sparse=[])
+    chat = FakeChat()
+    events = _run(_runtime(tmp_path, chat=chat, search=search), "迟到超过30分钟怎么处理？")
+
+    response = _done(events)["response"]
+    assert response["answer"] == NO_EVIDENCE_REPLY
+    assert response["evidence_audit"]["verdict"] == "topical_only"
+    assert response["evidence_audit"]["covered_evidence"] == []
+    assert response["citations"] == [] and chat.stream_calls == []
+    assert "generate_answer" not in _nodes(events)
+    assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
+
+
+@pytest.mark.parametrize("question", ["员工出差住宿费每天多少？", "What is the daily lodging cap?"])
+def test_hits_without_answer_evidence_do_not_generate(tmp_path: Path, question: str) -> None:
+    search = FakeSearch(dense=[make_hit(1, vector=0.86, text="本制度适用于全体员工。")], sparse=[])
+    chat = FakeChat()
+    events = _run(_runtime(tmp_path, chat=chat, search=search), question)
+
+    response = _done(events)["response"]
+    assert response["answer"] == NO_EVIDENCE_REPLY
+    assert response["evidence_audit"]["verdict"] == "insufficient"
+    assert response["evidence_audit"]["covered_evidence"] == []
+    assert chat.stream_calls == [] and "generate_answer" not in _nodes(events)
+    assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
+
+
+def test_different_objects_or_periods_do_not_raise_conflicts(tmp_path: Path) -> None:
+    hits = [
+        make_hit(1, text="员工出差住宿费每日上限为 500 元。"),
+        make_hit(2, text="员工出差伙食费每日上限为 300 元。"),
+        make_hit(3, text="员工出差住宿费每月上限为 3000 元。"),
+    ]
+    chat = FakeChat(answers=["员工出差住宿费每日上限为 500 元 [1]。"])
+    search = FakeSearch(dense=hits, sparse=[])
+    events = _run(_runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？")
+
+    response = _done(events)["response"]
+    assert response["evidence_audit"]["conflicts"] == []
+    assert response["evidence_audit"]["verdict"] == "sufficient"
+    assert "generate_answer" in _nodes(events) and "reply_fixed" not in _nodes(events)
+    assert response["answer"] == "员工出差住宿费每日上限为 500 元 [1]。"
