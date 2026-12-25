@@ -758,3 +758,151 @@ def test_mixed_refusal_without_citation_is_blocked_by_rules() -> None:
     pure = validate_answer("资料中没有找到相关规定。", citations, _LODGING, require_citation=True)
     assert not mixed["passed"] and "missing_citation" in mixed["issues"]
     assert pure["passed"]
+
+
+def test_reversed_or_alternative_approval_does_not_satisfy_condition() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    blocked = (
+        "员工出差住宿费可以先报销再经领导批准。[1]",
+        "员工出差住宿费报销后经领导批准。[1]",
+        "员工出差住宿费先报销后审批。[1]",
+        "员工出差住宿费无论审批通过还是驳回均可报销。[1]",
+        "员工出差住宿费不论审批是否通过都可以报销。[1]",
+    )
+    for answer in blocked:
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (answer, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+    approved_first = validate_answer(
+        "员工出差住宿费先经领导批准再报销。[1]", citations, _LODGING, require_citation=True
+    )
+    assert approved_first["passed"], approved_first
+
+
+def test_submission_and_process_wording_are_not_granted_approval() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    blocked = (
+        "员工出差住宿费经提交审批即可报销。[1]",
+        "员工出差住宿费经申请审批即可报销。[1]",
+        "员工出差住宿费有领导批准的流程即可报销。[1]",
+        "员工出差住宿费有领导批准的流程可以报销。[1]",
+    )
+    for answer in blocked:
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (answer, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+
+
+def test_approval_condition_does_not_leak_across_clauses_or_objects() -> None:
+    cases = (
+        ("出差须审批，住宿费一律不得报销。", "审批通过后可以报销住宿费。[1]"),
+        ("出差须审批，不得报销住宿费。", "审批通过后可以报销住宿费。[1]"),
+        (
+            "住宿费未经批准不得报销，市内交通费一律不得报销。",
+            "经批准可以报销市内交通费。[1]",
+        ),
+        ("须经领导批准。迟到不得申诉。", "经领导批准可以申诉迟到记录。[1]"),
+    )
+    for source, answer in cases:
+        result = _check_source(answer, source)
+        assert not result["passed"], (source, answer, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+    split_source = "住宿费未经批准不得报销，市内交通费可凭发票报销。"
+    for answer in (
+        "经批准可以报销住宿费，市内交通费凭发票报销。[1]",
+        "经批准可以报销住宿费，市内交通费可凭发票报销。[1]",
+    ):
+        result = _check_source(answer, split_source)
+        assert result["passed"], (answer, result)
+
+
+def test_answer_approval_condition_merges_only_with_compatible_subject() -> None:
+    wrong_subject = _check_source(
+        "市内交通费经审批通过后，住宿费可以报销。[1]",
+        "员工出差住宿费须经领导批准后方可报销。",
+    )
+    assert not wrong_subject["passed"], wrong_subject
+    assert (
+        "missing_condition" in wrong_subject["issues"] or "negation_flip" in wrong_subject["issues"]
+    )
+    citations = [{"index": 1, "text": _LODGING}]
+    for answer in (
+        "员工出差住宿费审批通过后，凭发票，可以报销。[1]",
+        "员工出差住宿费审批通过后凭发票可以报销。[1]",
+        "员工出差住宿费经审批通过后，凭正规发票，可以报销。[1]",
+        "报销申请审批通过后，可以报销住宿费。[1]",
+        "报销申请经审批通过后，可以报销住宿费。[1]",
+    ):
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert result["passed"], (answer, result)
+
+
+def test_long_or_modal_free_reimburse_grants_still_need_condition() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    blocked = (
+        "员工出差住宿费可凭正规增值税发票报销。[1]",
+        "员工出差住宿费凭发票报销。[1]",
+        "员工出差住宿费凭正规增值税发票报销。[1]",
+        "员工出差住宿费按标准报销。[1]",
+        "员工出差住宿费凭发票予以报销。[1]",
+        "员工出差住宿费予以报销。[1]",
+    )
+    for answer in blocked:
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (answer, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+    approved = validate_answer(
+        "员工出差住宿费经领导批准后，凭正规增值税发票报销。[1]",
+        citations,
+        _LODGING,
+        require_citation=True,
+    )
+    assert approved["passed"], approved
+
+
+def test_positive_approval_evidence_rejects_unapproved_claim() -> None:
+    source = "员工出差住宿费经领导批准后方可报销。"
+    for answer in (
+        "员工出差住宿费未经批准可以报销。[1]",
+        "员工出差住宿费未经批准也可以报销。[1]",
+        "员工出差住宿费审批未通过可以报销。[1]",
+        "员工出差住宿费未获批准可以报销。[1]",
+    ):
+        result = _check_source(answer, source)
+        assert not result["passed"], (answer, result)
+        assert "missing_condition" in result["issues"] or "negation_flip" in result["issues"]
+    consistent = _check_source("员工出差住宿费未经批准不得报销。[1]", source)
+    assert consistent["passed"], consistent
+
+
+def test_postpositioned_necessary_condition_is_extracted() -> None:
+    for source in (
+        "员工可以报销住宿费，但必须获得领导批准。",
+        "员工可以报销住宿费，必须获得领导批准。",
+        "员工可以报销住宿费，须经领导批准。",
+        "员工可以报销住宿费，并须获得领导批准。",
+    ):
+        omitted = _check_source("员工可以报销住宿费。[1]", source)
+        assert not omitted["passed"], (source, omitted)
+        assert "missing_condition" in omitted["issues"], (source, omitted)
+    kept = _check_source(
+        "员工可以报销住宿费，但必须获得领导批准。[1]",
+        "员工可以报销住宿费，但必须获得领导批准。",
+    )
+    assert kept["passed"], kept
+
+
+def test_six_approval_synonym_rewrites_pass_with_chinese_comma() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    phrases = (
+        "审批通过后",
+        "已通过审批",
+        "已完成审批",
+        "审批同意后",
+        "需领导批准",
+        "有领导批准",
+    )
+    for phrase in phrases:
+        answer = f"员工出差住宿费每日上限为 500 元，{phrase}，可以报销。[1]"
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert result["passed"], (phrase, result)

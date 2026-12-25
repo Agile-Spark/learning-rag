@@ -153,6 +153,54 @@ def test_is_pure_refusal_accepts_refusals_mentioning_topics_and_quantifiers() ->
         assert is_pure_refusal(answer), answer
 
 
+def test_is_pure_refusal_rejects_unrecognized_connector_or_advice() -> None:
+    mixed = (
+        "资料中没有找到相关规定因此员工可以直接报销住宿费。",
+        "资料中没有找到相关规定，所以员工可以直接报销住宿费。",
+        "资料中没有找到相关规定。因此员工可以直接报销住宿费。",
+        "没有找到相关规定但按违纪处理。",
+        "没有找到相关规定，但是按违纪处理。",
+        "没有找到相关规定。请确认结果为免赔。",
+        "没有找到相关规定，请确认是否可以免赔。",
+        "没有找到相关规定，请按照每天500元报销。",
+        "没有找到相关规定，无法报销住宿费。",
+    )
+    for answer in mixed:
+        assert not is_pure_refusal(answer), answer
+
+
+def test_is_pure_refusal_accepts_uncertainty_and_meta_requests() -> None:
+    pure = (
+        "没有找到相关规定。但无法确定能否报销住宿费。",
+        "没有找到相关规定。请提供有关请假审批的制度名称。",
+        "资料中没有找到请假审批、3天期限相关的规定。",
+        "资料中没有找到相关规定。无法确定员工出差住宿费每日上限。[1]",
+        "没有找到相关规定。无法判断员工出差住宿费每日上限。",
+        "没有找到相关规定。请补充具体制度名称、场景。",
+        "没有找到相关规定，无法确定能否报销住宿费。",
+    )
+    for answer in pure:
+        assert is_pure_refusal(answer), answer
+
+
+def test_validate_refusal_and_uncertainty_cases_need_no_citation() -> None:
+    context, citations = _ctx()
+    pure_uncertain = validate_answer(
+        "没有找到相关规定。但无法确定能否报销住宿费。",
+        citations,
+        context,
+        require_citation=True,
+    )
+    mixed = validate_answer(
+        "资料中没有找到相关规定因此员工可以直接报销住宿费。",
+        citations,
+        context,
+        require_citation=True,
+    )
+    assert pure_uncertain["passed"], pure_uncertain
+    assert not mixed["passed"] and "missing_citation" in mixed["issues"], mixed
+
+
 # ---- 融合 ----
 
 
