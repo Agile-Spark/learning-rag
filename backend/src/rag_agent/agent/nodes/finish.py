@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from langchain_core.messages import AIMessage
+from langgraph.runtime import Runtime
 
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.state import AgentState
@@ -73,30 +74,28 @@ def format_response(state: AgentState) -> dict[str, Any]:
     return {"response": response, "messages": [message]}
 
 
-def make_persist_trace(deps: AgentDeps):
-    @traced(
-        "persist_trace",
-        lambda u: {"trace_id": u["trace_id"]},
-        inputs=lambda s: {"steps": len(s.get("trace", []))},
-    )
-    def persist_trace(state: AgentState) -> dict[str, Any]:
-        trace_id = state["trace_id"]
-        update: dict[str, Any] = {"trace_id": trace_id}
-        if deps.traces is None:
-            return update
-        # 只组装记录，真正落库由 runtime 在发出 done 之后异步执行，避免拖住主链路。
-        update["trace_record"] = {
-            "trace_id": trace_id,
-            "request_id": state["request_id"],
-            "session_id": state["session_id"],
-            "user_id": state["user_id"],
-            "question": state["question"],
-            "intent": state.get("intent"),
-            "status": "ok",
-            "answer": state.get("answer"),
-            "steps": state.get("trace", []),
-            "latency_ms": int((time.time() - state["started_at"]) * 1000),
-        }
+@traced(
+    "persist_trace",
+    lambda u: {"trace_id": u["trace_id"]},
+    inputs=lambda s: {"steps": len(s.get("trace", []))},
+)
+def persist_trace(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+    deps = runtime.context
+    trace_id = state["trace_id"]
+    update: dict[str, Any] = {"trace_id": trace_id}
+    if deps.traces is None:
         return update
-
-    return persist_trace
+    # 只组装记录，真正落库由 runtime 在发出 done 之后异步执行，避免拖住主链路。
+    update["trace_record"] = {
+        "trace_id": trace_id,
+        "request_id": state["request_id"],
+        "session_id": state["session_id"],
+        "user_id": state["user_id"],
+        "question": state["question"],
+        "intent": state.get("intent"),
+        "status": "ok",
+        "answer": state.get("answer"),
+        "steps": state.get("trace", []),
+        "latency_ms": int((time.time() - state["started_at"]) * 1000),
+    }
+    return update

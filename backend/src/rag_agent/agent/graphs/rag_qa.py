@@ -1,12 +1,13 @@
 """RAG 问答图。
 
 共享前缀：initialize → fast_route
-旁路：chitchat → reply_chitchat → format_response
+旁路：chitchat → reply_chitchat（条件回边重试；成功 → format_response，超限 → chitchat_fallback）
+      chitchat_fallback → format_response
       out_of_scope / 证据不足 → reply_fixed → format_response
 知识路径：plan_request 或 prepare_standard
   → standard：dense/sparse → fusion → rerank → evaluate_retrieval
-  → adaptive：execute_adaptive → evaluate_adaptive
-  → agentic：execute_agentic
+  → adaptive：execute_adaptive（子图：prepare → run_action → merge → evaluate）
+  → agentic：execute_agentic（子图：decide ⇄ tool → audit）
 汇合：assemble_context → generate_answer → validate_answer → quality_gate
 收尾：format_response → persist_trace
 """
@@ -18,10 +19,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from rag_agent.agent.deps import AgentDeps
+from rag_agent.agent.graphs.adaptive import build_adaptive_graph
+from rag_agent.agent.graphs.agentic import build_agentic_graph
 from rag_agent.agent.nodes import build_nodes
 from rag_agent.agent.routers import (
     after_adaptive,
     after_agentic,
+    after_chitchat,
     after_gate,
     after_plan,
     after_route,
@@ -30,12 +34,12 @@ from rag_agent.agent.routers import (
 from rag_agent.agent.state import AgentState
 
 
-def build_rag_graph(
-    deps: AgentDeps, checkpointer: BaseCheckpointSaver | None
-) -> CompiledStateGraph:
-    builder = StateGraph(AgentState)
-    for name, node in build_nodes(deps).items():
+def build_rag_graph(checkpointer: BaseCheckpointSaver | None) -> CompiledStateGraph:
+    builder = StateGraph(AgentState, context_schema=AgentDeps)
+    for name, node in build_nodes().items():
         builder.add_node(name, node)
+    builder.add_node("execute_adaptive", build_adaptive_graph())
+    builder.add_node("execute_agentic", build_agentic_graph())
 
     builder.add_edge(START, "initialize")
     builder.add_edge("initialize", "fast_route")
@@ -44,7 +48,12 @@ def build_rag_graph(
         after_route,
         ["reply_chitchat", "reply_fixed", "plan_request", "prepare_standard"],
     )
-    builder.add_edge("reply_chitchat", "format_response")
+    builder.add_conditional_edges(
+        "reply_chitchat",
+        after_chitchat,
+        ["reply_chitchat", "chitchat_fallback", "format_response"],
+    )
+    builder.add_edge("chitchat_fallback", "format_response")
     builder.add_edge("reply_fixed", "format_response")
 
     builder.add_conditional_edges(
@@ -67,11 +76,10 @@ def build_rag_graph(
         ["prepare_standard", "reply_fixed", "assemble_context"],
     )
 
-    builder.add_edge("execute_adaptive", "evaluate_adaptive")
     builder.add_conditional_edges(
-        "evaluate_adaptive",
+        "execute_adaptive",
         after_adaptive,
-        ["execute_adaptive", "reply_fixed", "assemble_context"],
+        ["reply_fixed", "assemble_context"],
     )
     builder.add_conditional_edges(
         "execute_agentic", after_agentic, ["reply_fixed", "assemble_context"]

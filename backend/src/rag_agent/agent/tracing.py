@@ -4,27 +4,28 @@ traced 给节点包一层：记录耗时、输入（inputs，取自节点收到�
 （summarize，取自节点返回的更新），写进 state["trace"]；节点若调用了聊天模型，把用量放在
 更新的 _usage 里，traced 会挪到轨迹记录上。节点抛异常时，把出错的节点名挂在异常上，
 由 runtime 写入失败轨迹。emit 向 SSE 推送自定义事件（token / reset），在图外调用时静默忽略。
+
+节点可以是 (state) 或 (state, runtime) 两种签名：依赖经 LangGraph 的 Runtime[AgentDeps]
+注入。traced 按被装饰函数的位置参数数量返回显式 1 参或 2 参 wrapper，不用 *args/**kwargs，
+确保 LangGraph 通过签名反射准确注入 runtime。
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import time
-from collections.abc import Callable
-from typing import Any, Protocol
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from langgraph.config import get_stream_writer
 
-from rag_agent.agent.state import RESET_KEY, AgentState
+from rag_agent.agent.state import RESET_KEY
 from rag_agent.models.schemas import Usage
 
-
-class Node(Protocol):
-    def __call__(self, state: AgentState) -> dict[str, Any]: ...
-
-
+Node = Callable[..., dict[str, Any]]
 Summarize = Callable[[dict[str, Any]], dict[str, Any]]
-DescribeInput = Callable[[AgentState], dict[str, Any]]
+DescribeInput = Callable[..., dict[str, Any]]
 NODE_ATTR = "agent_node"
 
 
@@ -61,6 +62,15 @@ def with_usage(
     return update
 
 
+def _positional_arity(func: Callable[..., Any]) -> int:
+    params = inspect.signature(func).parameters.values()
+    positional = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+    return sum(1 for param in params if param.kind in positional)
+
+
 def traced(
     name: str,
     summarize: Summarize | None = None,
@@ -69,30 +79,52 @@ def traced(
     inputs: DescribeInput | None = None,
 ) -> Callable[[Node], Node]:
     def decorate(node: Node) -> Node:
-        @functools.wraps(node)
-        def wrapper(state: AgentState) -> dict[str, Any]:
+        takes_runtime = _positional_arity(node) >= 2
+        inputs_take_runtime = inputs is not None and _positional_arity(inputs) >= 2
+
+        def run(state: Mapping[str, Any], runtime: Any) -> dict[str, Any]:
             started = time.monotonic()
-            node_input = inputs(state) if inputs else {}
             try:
-                update = node(state)
+                node_input: dict[str, Any] = {}
+                if inputs is not None:
+                    node_input = inputs(state, runtime) if inputs_take_runtime else inputs(state)
+                update = node(state, runtime) if takes_runtime else node(state)
+                reason = update.pop("_degraded", None)
+                usage = update.pop("_usage", None)
+                record: dict[str, Any] = {
+                    "node": name,
+                    "status": "degraded" if reason else "ok",
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                    "input": node_input,
+                    "summary": summarize(update) if summarize else {},
+                }
             except Exception as exc:
                 setattr(exc, NODE_ATTR, name)
                 raise
-            reason = update.pop("_degraded", None)
-            usage = update.pop("_usage", None)
-            record: dict[str, Any] = {
-                "node": name,
-                "status": "degraded" if reason else "ok",
-                "duration_ms": int((time.monotonic() - started) * 1000),
-                "input": node_input,
-                "summary": summarize(update) if summarize else {},
-            }
             if reason:
                 record["reason"] = reason
             if usage:
                 record["usage"] = usage
             update["trace"] = [{RESET_KEY: True}, record] if reset else [record]
+            # 节点返回落库轨迹时，把本步记录补到末尾，避免 trace_record.steps 停在上一节点。
+            trace_record = update.get("trace_record")
+            if isinstance(trace_record, dict) and isinstance(trace_record.get("steps"), list):
+                update["trace_record"] = {
+                    **trace_record,
+                    "steps": [*trace_record["steps"], record],
+                }
             return update
+
+        if takes_runtime:
+
+            @functools.wraps(node)
+            def wrapper(state: Mapping[str, Any], runtime: Any) -> dict[str, Any]:
+                return run(state, runtime)
+        else:
+
+            @functools.wraps(node)
+            def wrapper(state: Mapping[str, Any]) -> dict[str, Any]:
+                return run(state, None)
 
         return wrapper
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from langgraph.runtime import Runtime
+
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.state import AgentState, history_of
 from rag_agent.agent.tracing import emit, traced, with_usage
@@ -65,45 +67,44 @@ def _coverage_note(state: AgentState) -> str:
     return f"以下取证未完成，回答时必须明确说明未覆盖：{labels}。"
 
 
-def make_generate_answer(deps: AgentDeps):
-    def summarize(update: dict[str, Any]) -> dict[str, Any]:
-        return {"answer_chars": len(update["answer"]), "high_risk": bool(update.get("high_risk"))}
+def _generate_summary(update: dict[str, Any]) -> dict[str, Any]:
+    return {"answer_chars": len(update["answer"]), "high_risk": bool(update.get("high_risk"))}
 
-    @traced(
-        "generate_answer",
-        summarize,
-        inputs=lambda s: {
-            "question": s.get("question", ""),
-            "context_chars": len(s.get("context", "")),
-            "retry": s.get("retry_count", 0),
-        },
+
+@traced(
+    "generate_answer",
+    _generate_summary,
+    inputs=lambda s: {
+        "question": s.get("question", ""),
+        "context_chars": len(s.get("context", "")),
+        "retry": s.get("retry_count", 0),
+    },
+)
+def generate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+    deps = runtime.context
+    high_risk = is_high_risk(state.get("question", ""), deps.settings.high_risk_keywords)
+    if state.get("retry_count", 0):
+        emit({"type": "reset"})
+    history = history_of(state)
+    note = _coverage_note(state)
+    feedback = _feedback(state)
+    if note:
+        feedback = f"{feedback}{note}"
+    messages = build_qa_messages(
+        state.get("question", ""), history, state.get("context", ""), feedback
     )
-    def generate(state: AgentState) -> dict[str, Any]:
-        high_risk = is_high_risk(state.get("question", ""), deps.settings.high_risk_keywords)
-        if state.get("retry_count", 0):
-            emit({"type": "reset"})
-        history = history_of(state)
-        note = _coverage_note(state)
-        feedback = _feedback(state)
-        if note:
-            feedback = f"{feedback}{note}"
-        messages = build_qa_messages(
-            state.get("question", ""), history, state.get("context", ""), feedback
-        )
-        parts: list[str] = []
-        stream = deps.chat.stream(messages, temperature=0.1)
-        for delta in stream:
-            parts.append(delta)
-            if not high_risk:
-                emit({"type": "token", "text": delta})
-        return with_usage(
-            {"answer": "".join(parts), "high_risk": high_risk},
-            model=stream.model,
-            usage=stream.usage,
-            estimated=stream.estimated,
-        )
-
-    return generate
+    parts: list[str] = []
+    stream = deps.chat.stream(messages, temperature=0.1)
+    for delta in stream:
+        parts.append(delta)
+        if not high_risk:
+            emit({"type": "token", "text": delta})
+    return with_usage(
+        {"answer": "".join(parts), "high_risk": high_risk},
+        model=stream.model,
+        usage=stream.usage,
+        estimated=stream.estimated,
+    )
 
 
 def _validate_summary(update: dict[str, Any]) -> dict[str, Any]:
@@ -118,68 +119,66 @@ def _validate_summary(update: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-def make_validate_answer(deps: AgentDeps):
-    @traced(
-        "validate_answer",
-        _validate_summary,
-        inputs=lambda s: {
-            "answer_chars": len(s.get("answer", "")),
-            "citations": len(s.get("citations", [])),
-        },
+@traced(
+    "validate_answer",
+    _validate_summary,
+    inputs=lambda s: {
+        "answer_chars": len(s.get("answer", "")),
+        "citations": len(s.get("citations", [])),
+    },
+)
+def validate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+    deps = runtime.context
+    result = check_answer(
+        state.get("answer", ""),
+        state.get("citations", []),
+        state.get("context", ""),
+        require_citation=True,
     )
-    def validate_answer(state: AgentState) -> dict[str, Any]:
-        result = check_answer(
-            state.get("answer", ""),
-            state.get("citations", []),
-            state.get("context", ""),
-            require_citation=True,
-        )
-        if not result["passed"]:
-            return {"validation_result": result}
-        if not state.get("high_risk"):
-            return {"validation_result": result}
-        answer = state.get("answer", "")
-        if is_pure_refusal(answer):
-            return {"validation_result": result}
-        outcome = run_semantic_judge(
-            deps.judge_chat or deps.chat,
-            question=state.get("question", ""),
-            answer=answer,
-            citations=state.get("citations", []),
-            cited=list(result.get("cited") or []),
-            timeout=deps.settings.judge_timeout_seconds,
-        )
-        if outcome.status == "supported":
-            return {"validation_result": {**result, "semantic_verdict": "supported"}}
-        if outcome.status == "contradicted":
-            return {
-                "validation_result": {
-                    **result,
-                    "passed": False,
-                    "issues": [*result.get("issues", []), "semantic_contradiction"],
-                    "semantic_verdict": "contradicted",
-                }
-            }
-        if outcome.status == "insufficient":
-            return {
-                "validation_result": {
-                    **result,
-                    "passed": False,
-                    "issues": [*result.get("issues", []), "semantic_insufficient"],
-                    "semantic_verdict": "insufficient",
-                }
-            }
+    if not result["passed"]:
+        return {"validation_result": result}
+    if not state.get("high_risk"):
+        return {"validation_result": result}
+    answer = state.get("answer", "")
+    if is_pure_refusal(answer):
+        return {"validation_result": result}
+    outcome = run_semantic_judge(
+        deps.judge_chat or deps.chat,
+        question=state.get("question", ""),
+        answer=answer,
+        citations=state.get("citations", []),
+        cited=list(result.get("cited") or []),
+        timeout=deps.settings.judge_timeout_seconds,
+    )
+    if outcome.status == "supported":
+        return {"validation_result": {**result, "semantic_verdict": "supported"}}
+    if outcome.status == "contradicted":
         return {
             "validation_result": {
                 **result,
                 "passed": False,
-                "issues": [*result.get("issues", []), "semantic_unavailable"],
-                "judge_unavailable": True,
-                "semantic_verdict": "unavailable",
+                "issues": [*result.get("issues", []), "semantic_contradiction"],
+                "semantic_verdict": "contradicted",
             }
         }
-
-    return validate_answer
+    if outcome.status == "insufficient":
+        return {
+            "validation_result": {
+                **result,
+                "passed": False,
+                "issues": [*result.get("issues", []), "semantic_insufficient"],
+                "semantic_verdict": "insufficient",
+            }
+        }
+    return {
+        "validation_result": {
+            **result,
+            "passed": False,
+            "issues": [*result.get("issues", []), "semantic_unavailable"],
+            "judge_unavailable": True,
+            "semantic_verdict": "unavailable",
+        }
+    }
 
 
 def _fallback_citations(state: AgentState) -> list[dict[str, Any]]:
