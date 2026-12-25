@@ -202,12 +202,13 @@ def test_with_traced_models_without_reranker(tmp_path: Path) -> None:
 def test_graph_still_answers_with_traced_models(tmp_path: Path) -> None:
     """包装后的 chat / reranker 跑完整张图，答案不变，且产生嵌套在节点下的 llm 子运行。"""
     deps = _with_traced_models(make_deps(tmp_path, reranker=FakeReranker(), agent_rerank=True))
-    graph = build_rag_graph(deps, InMemorySaver())
+    graph = build_rag_graph(InMemorySaver())
     client = RecordingClient()
     with tracing_context(enabled=True, client=client):
         state = graph.invoke(
             {"question": "迟到怎么处理", "request_id": "r", "session_id": "s", "user_id": "u"},
             {"configurable": {"thread_id": "s"}},
+            context=deps,
         )
     assert state["response"]["answer"]
     names = {r["name"] for r in client.created}

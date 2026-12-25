@@ -37,6 +37,10 @@ from rag_agent.observability.langsmith import (
 
 logger = logging.getLogger(__name__)
 
+GRAPH_RECURSION_LIMIT = 64
+GRAPH_MAX_CONCURRENCY = 4
+_SUBGRAPH_NODES = frozenset({"execute_agentic", "execute_adaptive"})
+
 
 class AgentRuntime:
     def __init__(
@@ -50,7 +54,7 @@ class AgentRuntime:
         self._pool = pool
         self._tracing = False
         self._checkpointer = checkpointer
-        self._graph: CompiledStateGraph = build_rag_graph(deps, checkpointer)
+        self._graph: CompiledStateGraph = build_rag_graph(checkpointer)
 
     @classmethod
     def create(
@@ -99,7 +103,7 @@ class AgentRuntime:
         trace_id = ""
         trace_record: dict[str, Any] | None = None
         try:
-            for mode, chunk in self._graph.stream(
+            for namespace, mode, chunk in self._graph.stream(
                 {
                     "question": question,
                     "request_id": request_id,
@@ -117,18 +121,27 @@ class AgentRuntime:
                         "user_id": user_id,
                         "category": category,
                     },
+                    "recursion_limit": GRAPH_RECURSION_LIMIT,
+                    "max_concurrency": GRAPH_MAX_CONCURRENCY,
                 },
+                context=self._deps,
                 stream_mode=["updates", "custom"],
+                subgraphs=True,
+                durability="exit",
             ):
-                payload = cast("dict[str, Any]", chunk)
                 if mode == "custom":
+                    payload = cast("dict[str, Any]", chunk)
                     yield {
                         "event": payload["type"],
                         "data": {k: v for k, v in payload.items() if k != "type"},
                     }
                     continue
+                payload = cast("dict[str, Any]", chunk)
                 for node, update in payload.items():
                     if not update:
+                        continue
+                    # 子图边界汇总更新带着累计 trace；叶子节点已逐条上报，跳过避免重复。
+                    if namespace == () and node in _SUBGRAPH_NODES:
                         continue
                     if update.get("trace"):
                         record = update["trace"][-1]

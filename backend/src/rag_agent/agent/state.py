@@ -49,13 +49,10 @@ class AgentState(TypedDict, total=False):
     knowledge_ids: list[str]
     retrieval_config: dict[str, Any]
     filters: dict[str, Any]
-    lanes: list[dict[str, Any]]
-    retry_lane_ids: list[str]
-    adaptive_retry: int
-    react_steps: list[dict[str, Any]]
     coverage_gaps: list[str]
     partial: bool
     fixed_reply: str
+    chitchat_attempt: int
     # 检索
     vector_results: list[dict[str, Any]]
     keyword_results: list[dict[str, Any]]

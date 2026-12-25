@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from langgraph.runtime import Runtime
+
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.evidence_audit import clarify_reply
-from rag_agent.agent.planning.types import CHITCHAT_FALLBACK, MAX_CHITCHAT_TRIES
+from rag_agent.agent.planning.types import CHITCHAT_FALLBACK
 from rag_agent.agent.state import AgentState, history_of
 from rag_agent.agent.tracing import emit, traced, with_usage
 from rag_agent.rag.generation.prompts import (
@@ -20,65 +22,60 @@ def _emit(text: str) -> None:
     emit({"type": "token", "text": text})
 
 
-def make_reply_chitchat(deps: AgentDeps):
-    @traced(
-        "reply_chitchat",
-        lambda u: {"answer_chars": len(u["answer"]), "fallback": u.get("chitchat_fallback", False)},
-        inputs=lambda s: {"question": s.get("question", "")},
-    )
-    def reply_chitchat(state: AgentState) -> dict[str, Any]:
-        history = history_of(state)
-        messages = build_chitchat_messages(state.get("question", ""), history)
-        last_usage = None
-        answer = ""
-        for attempt in range(MAX_CHITCHAT_TRIES):
-            if attempt:
-                emit({"type": "reset"})
-            parts: list[str] = []
-            stream = deps.chat.stream(messages, temperature=0.1)
-            for delta in stream:
-                parts.append(delta)
-                emit({"type": "token", "text": delta})
-            answer = "".join(parts).strip()
-            last_usage = stream
-            if answer:
-                return with_usage(
-                    {
-                        "answer": answer,
-                        "citations": [],
-                        "context": "",
-                        "evidence_sufficient": False,
-                        "validation_result": {
-                            "passed": True,
-                            "issues": [],
-                            "warnings": [],
-                            "cited": [],
-                        },
-                        "chitchat_fallback": False,
-                    },
-                    model=stream.model,
-                    usage=stream.usage,
-                    estimated=stream.estimated,
-                )
-        _emit(CHITCHAT_FALLBACK)
-        update = {
-            "answer": CHITCHAT_FALLBACK,
+def _validation() -> dict[str, Any]:
+    return {"passed": True, "issues": [], "warnings": [], "cited": []}
+
+
+@traced(
+    "reply_chitchat",
+    lambda u: {"answer_chars": len(u["answer"]), "attempt": u.get("chitchat_attempt", 0)},
+    inputs=lambda s: {
+        "question": s.get("question", ""),
+        "attempt": s.get("chitchat_attempt", 0),
+    },
+)
+def reply_chitchat(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+    deps = runtime.context
+    attempt = int(state.get("chitchat_attempt", 0))
+    if attempt:
+        emit({"type": "reset"})
+    history = history_of(state)
+    messages = build_chitchat_messages(state.get("question", ""), history)
+    parts: list[str] = []
+    stream = deps.chat.stream(messages, temperature=0.1)
+    for delta in stream:
+        parts.append(delta)
+        emit({"type": "token", "text": delta})
+    answer = "".join(parts).strip()
+    return with_usage(
+        {
+            "chitchat_attempt": attempt + 1,
+            "answer": answer,
             "citations": [],
             "context": "",
             "evidence_sufficient": False,
-            "validation_result": {"passed": True, "issues": [], "warnings": [], "cited": []},
-            "chitchat_fallback": True,
-        }
-        if last_usage is None:
-            return update
-        return with_usage(
-            update,
-            model=last_usage.model,
-            usage=last_usage.usage,
-            estimated=last_usage.estimated,
-        )
+            "validation_result": _validation(),
+        },
+        model=stream.model,
+        usage=stream.usage,
+        estimated=stream.estimated,
+    )
 
-    return reply_chitchat
+
+@traced(
+    "chitchat_fallback",
+    lambda u: {"answer_chars": len(u["answer"])},
+    inputs=lambda s: {"attempts": s.get("chitchat_attempt", 0)},
+)
+def chitchat_fallback(state: AgentState) -> dict[str, Any]:
+    _emit(CHITCHAT_FALLBACK)
+    return {
+        "answer": CHITCHAT_FALLBACK,
+        "citations": [],
+        "context": "",
+        "evidence_sufficient": False,
+        "validation_result": _validation(),
+    }
 
 
 @traced(
@@ -101,6 +98,6 @@ def reply_fixed(state: AgentState) -> dict[str, Any]:
         "citations": [],
         "context": "",
         "evidence_sufficient": False,
-        "validation_result": {"passed": True, "issues": [], "warnings": [], "cited": []},
+        "validation_result": _validation(),
         "fixed_reply": reason,
     }

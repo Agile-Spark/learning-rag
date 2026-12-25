@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from rag_agent.agent.planning.types import MAX_CHITCHAT_TRIES
 from rag_agent.agent.state import AgentState
 
 
@@ -32,10 +33,16 @@ def after_standard(state: AgentState) -> str:
     return "assemble_context"
 
 
+def after_chitchat(state: AgentState) -> str:
+    if (state.get("answer") or "").strip():
+        return "format_response"
+    if state.get("chitchat_attempt", 0) < MAX_CHITCHAT_TRIES:
+        return "reply_chitchat"
+    return "chitchat_fallback"
+
+
 def after_adaptive(state: AgentState) -> str:
     action = state.get("next_action")
-    if action == "retry_missing":
-        return "execute_adaptive"
     if action in ("refuse", "clarify"):
         return "reply_fixed"
     return "assemble_context"

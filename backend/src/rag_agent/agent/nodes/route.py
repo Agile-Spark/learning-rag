@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from langgraph.runtime import Runtime
+
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.planning.parse import parse_fast_route
 from rag_agent.agent.planning.prompts import build_fast_route_messages
@@ -29,52 +31,50 @@ def _route_update(intent: str, needs_plan: bool) -> dict[str, Any]:
     }
 
 
-def make_fast_route(deps: AgentDeps):
-    @traced(
-        "fast_route",
-        lambda u: {
-            "intent": u["intent"],
-            "need_retrieval": u["need_retrieval"],
-            "needs_plan": u["needs_plan"],
-        },
-        inputs=lambda s: {
-            "question": s.get("question", ""),
-            "history_messages": len(history_of(s)),
-        },
-    )
-    def fast_route(state: AgentState) -> dict[str, Any]:
-        question = state.get("question", "")
-        history = history_of(state)
-        if _CHITCHAT.match(question.strip()):
-            return _route_update("chitchat", False)
-        try:
-            result = deps.chat.complete(
-                build_fast_route_messages(question, history),
-                temperature=0,
-                max_tokens=AUX_MAX_TOKENS,
-            )
-        except ModelGatewayError as exc:
-            fallback = _route_update("knowledge_qa", bool(history))
-            return degraded(fallback, f"快路由失败，按知识问答处理：{exc}")
-        parsed = parse_fast_route(result.text)
-        if parsed is None:
-            fallback = _route_update("knowledge_qa", bool(history))
-            return with_usage(
-                degraded(
-                    fallback,
-                    f"无法解析快路由结果，按知识问答处理：{result.text[:60]!r}"
-                    f"（finish_reason={result.finish_reason}）",
-                ),
-                model=result.model,
-                usage=result.usage,
-                estimated=result.estimated,
-            )
-        needs_plan = parsed["needs_plan"] or bool(history)
+@traced(
+    "fast_route",
+    lambda u: {
+        "intent": u["intent"],
+        "need_retrieval": u["need_retrieval"],
+        "needs_plan": u["needs_plan"],
+    },
+    inputs=lambda s: {
+        "question": s.get("question", ""),
+        "history_messages": len(history_of(s)),
+    },
+)
+def fast_route(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+    deps = runtime.context
+    question = state.get("question", "")
+    history = history_of(state)
+    if _CHITCHAT.match(question.strip()):
+        return _route_update("chitchat", False)
+    try:
+        result = deps.chat.complete(
+            build_fast_route_messages(question, history),
+            temperature=0,
+            max_tokens=AUX_MAX_TOKENS,
+        )
+    except ModelGatewayError as exc:
+        fallback = _route_update("knowledge_qa", bool(history))
+        return degraded(fallback, f"快路由失败，按知识问答处理：{exc}")
+    parsed = parse_fast_route(result.text)
+    if parsed is None:
+        fallback = _route_update("knowledge_qa", bool(history))
         return with_usage(
-            _route_update(parsed["intent"], needs_plan),
+            degraded(
+                fallback,
+                f"无法解析快路由结果，按知识问答处理：{result.text[:60]!r}"
+                f"（finish_reason={result.finish_reason}）",
+            ),
             model=result.model,
             usage=result.usage,
             estimated=result.estimated,
         )
-
-    return fast_route
+    needs_plan = parsed["needs_plan"] or bool(history)
+    return with_usage(
+        _route_update(parsed["intent"], needs_plan),
+        model=result.model,
+        usage=result.usage,
+        estimated=result.estimated,
+    )

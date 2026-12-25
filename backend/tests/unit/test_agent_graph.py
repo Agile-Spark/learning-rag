@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
 import pytest
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from tests.support.fake_agent import (
     FakeChat,
     FakeDocs,
@@ -22,7 +25,7 @@ from rag_agent.agent.authorized import AuthorizedChat, personal_thread_id
 from rag_agent.agent.nodes.answer import EMPTY_FALLBACK, quality_gate
 from rag_agent.agent.planning.prompts import PLAN_SYSTEM
 from rag_agent.agent.planning.types import CHITCHAT_FALLBACK, MAX_STANDARD_RETRIES
-from rag_agent.agent.runtime import AgentRuntime
+from rag_agent.agent.runtime import GRAPH_RECURSION_LIMIT, AgentRuntime
 from rag_agent.rag.generation.prompts import FALLBACK_HEADER, NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY
 
 TEST_USER = "11111111-1111-1111-1111-111111111111"
@@ -271,7 +274,8 @@ def test_enumerate_lists_indexed_documents(tmp_path: Path) -> None:
     )
     events = _run(_runtime(tmp_path, chat=chat, docs=docs), "库里都有什么文件")
     nodes = _nodes(events)
-    assert "execute_adaptive" in nodes and "dense_retrieval" not in nodes
+    assert {"adaptive_prepare", "adaptive_run_action", "adaptive_merge"} <= set(nodes)
+    assert "adaptive_evaluate" in nodes and "dense_retrieval" not in nodes
     response = _done(events)["response"]
     assert response["mode"] == "adaptive" and response["task"] == "enumerate"
     assert {c["title"] for c in response["citations"]} == {"考勤管理制度", "印章管理制度"}
@@ -290,8 +294,8 @@ def test_agentic_downgrades_without_needs_iteration(tmp_path: Path) -> None:
         },
     )
     events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
-    assert "execute_adaptive" in _nodes(events)
-    assert "execute_agentic" not in _nodes(events)
+    assert "adaptive_prepare" in _nodes(events)
+    assert "execute_agentic" not in _nodes(events) and "agentic_decide" not in _nodes(events)
     assert _done(events)["response"]["mode"] == "adaptive"
 
 
@@ -313,7 +317,8 @@ def test_agentic_calls_passage_search(tmp_path: Path) -> None:
         ],
     )
     events = _run(_runtime(tmp_path, chat=chat, search=search), "这两份制度审批有何不同")
-    assert "execute_agentic" in _nodes(events)
+    assert "agentic_decide" in _nodes(events) and "agentic_audit" in _nodes(events)
+    assert "execute_agentic" not in _nodes(events)
     assert any(kind == "dense" and query == "考勤审批" for kind, query, _ in search.queries)
     assert _done(events)["response"]["mode"] == "agentic"
 
@@ -1444,3 +1449,352 @@ def test_agentic_path_audits_evidence_and_refuses_background_only(tmp_path: Path
     assert response["evidence_audit"]["covered_evidence"] == []
     assert response["answer"] == NO_EVIDENCE_REPLY
     assert "generate_answer" not in _nodes(events)
+
+
+# ---- 寒暄条件回边与用量修复（AC-5） ----
+
+
+def test_chitchat_retry_emits_reset_before_retry_and_records_both_usages(tmp_path: Path) -> None:
+    traces = FakeTraces()
+    chat = FakeChat(chitchat_answers=["", "你好，我是制度助手。"])
+    runtime = _runtime(tmp_path, chat=chat, traces=traces)
+    events = _run(runtime, "你好")
+
+    nodes = _nodes(events)
+    assert nodes == [
+        "initialize",
+        "fast_route",
+        "reply_chitchat",
+        "reply_chitchat",
+        "format_response",
+        "persist_trace",
+    ]
+    reset_index = next(i for i, e in enumerate(events) if e["event"] == "reset")
+    assert reset_index > 3
+    reply_steps = [
+        e["data"] for e in events if e["event"] == "node" and e["data"]["node"] == "reply_chitchat"
+    ]
+    assert len(reply_steps) == 2
+    assert [s["usage"]["total_tokens"] for s in reply_steps] == [28, 28]
+    saved = traces.saved[0]["steps"]
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 56
+    assert _tokens(events) == _done(events)["response"]["answer"] == "你好，我是制度助手。"
+
+
+def test_chitchat_empty_reply_falls_back_after_retries(tmp_path: Path) -> None:
+    traces = FakeTraces()
+    chat = FakeChat(chitchat_answers=["", ""])
+    runtime = _runtime(tmp_path, chat=chat, traces=traces)
+    events = _run(runtime, "你好")
+
+    assert _nodes(events) == [
+        "initialize",
+        "fast_route",
+        "reply_chitchat",
+        "reply_chitchat",
+        "chitchat_fallback",
+        "format_response",
+        "persist_trace",
+    ]
+    response = _done(events)["response"]
+    assert response["answer"] == CHITCHAT_FALLBACK
+    assert _tokens(events) == CHITCHAT_FALLBACK
+    assert len(chat.stream_calls) == 2
+    saved = traces.saved[0]["steps"]
+    reply_steps = [s for s in saved if s["node"] == "reply_chitchat"]
+    assert len(reply_steps) == 2
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in reply_steps) == 56
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 56
+
+
+# ---- 子图流与 Trace / Usage 一致性（AC-8） ----
+
+
+def _agentic_plan(**overrides: Any) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "rewritten_query": "迟到怎么处理？",
+        "task": "lookup",
+        "evidence_kind": "passages",
+        "mode": "agentic",
+        "actions": [{"type": "search_passages", "query": "迟到"}],
+        "signals": {"needs_iteration": True},
+    }
+    plan.update(overrides)
+    return plan
+
+
+def _adaptive_plan(**overrides: Any) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "rewritten_query": "迟到怎么处理？",
+        "task": "lookup",
+        "evidence_kind": "passages",
+        "mode": "adaptive",
+        "actions": [{"id": "a1", "type": "search_passages", "query": "迟到怎么处理？"}],
+        "signals": {"needs_iteration": False},
+    }
+    plan.update(overrides)
+    return plan
+
+
+class RaisingSearch(FakeSearch):
+    def __init__(self, error_queries: set[str]) -> None:
+        super().__init__()
+        self._error_queries = error_queries
+
+    def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        if query in self._error_queries:
+            raise RuntimeError("boom")
+        return super().dense(query, top_k)
+
+
+def test_runtime_forwards_subgraph_custom_events_and_only_leaf_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rag_agent.agent.graphs import agentic as agentic_graph_module
+    from rag_agent.agent.tracing import emit as emit_event
+
+    original = agentic_graph_module.agentic_tool
+
+    def emitting_tool(state: Any, runtime: Any) -> dict[str, Any]:
+        emit_event({"type": "token", "text": "子图事件"})
+        return original(state, runtime)
+
+    monkeypatch.setattr(agentic_graph_module, "agentic_tool", emitting_tool)
+    chat = FakeChat(
+        needs_plan=True,
+        plan=_agentic_plan(),
+        agentic=[
+            {"action": "tool", "name": "search_passages", "query": "迟到"},
+            {"action": "finish"},
+        ],
+    )
+    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+
+    assert "子图事件" in _tokens(events)
+    nodes = _nodes(events)
+    assert "execute_agentic" not in nodes and "execute_adaptive" not in nodes
+    assert nodes.count("agentic_decide") == 2
+    assert nodes.count("agentic_tool") == 1
+    assert nodes.count("agentic_audit") == 1
+
+
+def test_subgraph_success_trace_and_usage_are_consistent(tmp_path: Path) -> None:
+    traces = FakeTraces()
+    chat = FakeChat(
+        needs_plan=True,
+        plan=_agentic_plan(),
+        agentic=[
+            {"action": "tool", "name": "search_passages", "query": "迟到"},
+            {"action": "finish"},
+        ],
+    )
+    runtime = _runtime(tmp_path, chat=chat, traces=traces)
+    events = _run(runtime, "迟到怎么处理？", session_id="s-consistency")
+    steps = [e["data"] for e in events if e["event"] == "node"]
+    thread_id = personal_thread_id("s-consistency")
+    state = runtime._graph.get_state({"configurable": {"thread_id": thread_id}}).values
+    trace = state["trace"]
+    saved = traces.saved[0]["steps"]
+
+    assert steps == trace
+    assert saved == trace[:-1]
+    assert trace[-1]["node"] == "persist_trace"
+    assert [s["node"] for s in steps] == [
+        "initialize",
+        "fast_route",
+        "plan_request",
+        "agentic_decide",
+        "agentic_tool",
+        "agentic_decide",
+        "agentic_audit",
+        "assemble_context",
+        "generate_answer",
+        "validate_answer",
+        "quality_gate",
+        "format_response",
+        "persist_trace",
+    ]
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == 92
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 92
+
+
+def test_subgraph_degraded_trace_and_usage_are_consistent(tmp_path: Path) -> None:
+    traces = FakeTraces()
+    plan = _adaptive_plan(actions=[{"id": "a1", "type": "search_passages", "query": "坏查询"}])
+    chat = FakeChat(needs_plan=True, plan=plan)
+    runtime = _runtime(tmp_path, chat=chat, search=RaisingSearch({"坏查询"}), traces=traces)
+    events = _run(runtime, "迟到怎么处理？", session_id="s-degraded")
+    steps = [e["data"] for e in events if e["event"] == "node"]
+    thread_id = personal_thread_id("s-degraded")
+    trace = runtime._graph.get_state({"configurable": {"thread_id": thread_id}}).values["trace"]
+    saved = traces.saved[0]["steps"]
+
+    assert steps == trace
+    assert saved == trace[:-1]
+    degraded = [s for s in saved if s.get("status") == "degraded"]
+    assert len(degraded) == 2
+    assert all(s["node"] == "adaptive_run_action" for s in degraded)
+    assert _done(events)["response"]["degraded"] == [
+        "adaptive_run_action",
+        "adaptive_run_action",
+    ]
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == 32
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 32
+
+
+def test_subgraph_exception_saves_steps_consistent_with_runtime(tmp_path: Path) -> None:
+    traces = FakeTraces()
+    chat = FakeChat(
+        needs_plan=True,
+        plan=_agentic_plan(),
+        agentic=[{"action": "tool", "name": "search_passages", "query": "坏查询"}],
+    )
+    runtime = _runtime(tmp_path, chat=chat, search=RaisingSearch({"坏查询"}), traces=traces)
+    events = _run(runtime, "迟到怎么处理？", session_id="s-exception")
+
+    assert events[-1]["event"] == "error"
+    steps = [e["data"] for e in events if e["event"] == "node"]
+    saved = traces.saved[0]
+    assert saved["status"] == "error" and saved["error"].startswith("agentic_tool:")
+    assert saved["steps"] == steps
+    assert [s["node"] for s in steps] == [
+        "initialize",
+        "fast_route",
+        "plan_request",
+        "agentic_decide",
+    ]
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == 48
+
+
+# ---- 递归上限与最深路径（AC-9） ----
+
+
+def test_graph_recursion_limit_is_64() -> None:
+    assert GRAPH_RECURSION_LIMIT == 64
+
+
+def test_deepest_legal_path_does_not_hit_recursion_limit(tmp_path: Path) -> None:
+    decisions = [
+        {"action": "tool", "name": "search_passages", "query": f"查询{i}"} for i in range(5)
+    ]
+    chat = FakeChat(
+        needs_plan=True,
+        plan=_agentic_plan(),
+        agentic=decisions,
+        answers=["按旷工处理。", "迟到超过30分钟按旷工半天处理 [1]。"],
+    )
+    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+
+    assert events[-1]["event"] == "done"
+    nodes = _nodes(events)
+    assert nodes.count("agentic_decide") == 6
+    assert nodes.count("agentic_tool") == 5
+    assert nodes.count("agentic_audit") == 1
+    assert nodes.count("generate_answer") == 2
+    assert nodes.count("quality_gate") == 2
+
+
+def test_recursion_limit_exceeded_becomes_error_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traces = FakeTraces()
+    monkeypatch.setattr("rag_agent.agent.runtime.GRAPH_RECURSION_LIMIT", 6)
+    events = _run(_runtime(tmp_path, traces=traces), "迟到怎么处理？")
+
+    assert events[-1]["event"] == "error"
+    assert events[-1]["data"]["code"] == "internal"
+    saved = traces.saved[0]
+    assert saved["status"] == "error"
+    assert "GraphRecursionError" in saved["error"]
+
+
+# ---- 持久化与 durability="exit"（AC-10 单测） ----
+
+
+class CountingSaver(InMemorySaver):
+    def __init__(self) -> None:
+        super().__init__()
+        self.put_count = 0
+        self.write_count = 0
+
+    def put(self, config, checkpoint, metadata, new_versions):
+        self.put_count += 1
+        return super().put(config, checkpoint, metadata, new_versions)
+
+    def put_writes(self, config, writes, task_id, task_path=""):
+        self.write_count += 1
+        return super().put_writes(config, writes, task_id, task_path)
+
+
+@pytest.mark.parametrize("mode", ["standard", "adaptive", "agentic"])
+def test_checkpoint_put_count_with_exit_durability(tmp_path: Path, mode: str) -> None:
+    saver = CountingSaver()
+    if mode == "standard":
+        chat = FakeChat()
+    elif mode == "adaptive":
+        chat = FakeChat(needs_plan=True, plan=_adaptive_plan())
+    else:
+        chat = FakeChat(
+            needs_plan=True,
+            plan=_agentic_plan(),
+            agentic=[
+                {"action": "tool", "name": "search_passages", "query": "迟到"},
+                {"action": "finish"},
+            ],
+        )
+    runtime = AgentRuntime(make_deps(tmp_path, chat=chat), saver)
+    events = _run(runtime, "迟到怎么处理？")
+
+    assert events[-1]["event"] == "done"
+    assert saver.put_count <= 2
+    assert saver.write_count == 0
+
+
+class LegacyState(TypedDict, total=False):
+    messages: Annotated[list[AnyMessage], add_messages]
+    lanes: list[dict[str, Any]]
+    retry_lane_ids: list[str]
+    adaptive_retry: int
+    react_steps: list[dict[str, Any]]
+
+
+def test_legacy_thread_history_reads_and_continues(tmp_path: Path) -> None:
+    def legacy_node(state: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "messages": [
+                HumanMessage("旧问题"),
+                AIMessage(
+                    "旧回答",
+                    additional_kwargs={
+                        "citations": [{"index": 1, "title": "制度1"}],
+                        "trace_id": "old-trace",
+                    },
+                ),
+            ],
+            "lanes": [{"id": "old"}],
+            "retry_lane_ids": ["old"],
+            "adaptive_retry": 1,
+            "react_steps": [{"iteration": 1}],
+        }
+
+    legacy = StateGraph(LegacyState)
+    legacy.add_node("legacy", legacy_node)
+    legacy.add_edge(START, "legacy")
+    legacy.add_edge("legacy", END)
+    saver = InMemorySaver()
+    thread_id = personal_thread_id("s-legacy")
+    legacy.compile(checkpointer=saver).invoke({}, {"configurable": {"thread_id": thread_id}})
+
+    runtime = AgentRuntime(make_deps(tmp_path), saver)
+    events = _run(runtime, "迟到怎么处理？", session_id="s-legacy")
+
+    assert events[-1]["event"] == "done"
+    history = runtime.history(thread_id)
+    assert [m["role"] for m in history] == ["user", "assistant", "user", "assistant"]
+    assert history[0]["content"] == "旧问题"
+    assert history[1]["citations"] == [{"index": 1, "title": "制度1"}]
+    assert history[1]["trace_id"] == "old-trace"
+    assert runtime.history_via_graph(thread_id) == history
+    state = runtime._graph.get_state({"configurable": {"thread_id": thread_id}}).values
+    assert not ({"lanes", "retry_lane_ids", "adaptive_retry", "react_steps"} & set(state))
+    assert state["chitchat_attempt"] == 0
