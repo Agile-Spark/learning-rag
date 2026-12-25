@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from rag_agent.rag.generation.risk import DEFAULT_HIGH_RISK_KEYWORDS
 from rag_agent.rag.retrieval.tokenizer import DEFAULT_TOKENIZER, TOKENIZERS
 
 REAL_SCHEMA = "ingest_bge_m3_1024"
@@ -30,6 +32,7 @@ DEFAULT_CHAT_MODEL = "chat-default"
 DEFAULT_RERANK_MODEL = "rerank-default"
 # Agent：检索证据达到这个分数才认为「有依据」，否则拒答。分数含义见 agent/nodes/evaluate.py。
 DEFAULT_AGENT_EVIDENCE_THRESHOLD = 0.6
+DEFAULT_JUDGE_TIMEOUT_SECONDS = 20.0
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +68,9 @@ class Settings:
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
     chat_model: str = DEFAULT_CHAT_MODEL
     rewrite_model: str = ""  # 问题改写单独用的逻辑模型；空表示沿用 chat_model
+    judge_model: str = ""  # 语义裁判单独用的逻辑模型；空表示沿用 chat_model
+    judge_timeout_seconds: float = DEFAULT_JUDGE_TIMEOUT_SECONDS
+    high_risk_keywords: tuple[str, ...] = DEFAULT_HIGH_RISK_KEYWORDS
     rerank_model: str = DEFAULT_RERANK_MODEL
     agent_rerank: bool = False
     agent_evidence_threshold: float = DEFAULT_AGENT_EVIDENCE_THRESHOLD
@@ -113,6 +119,9 @@ class _EnvValues(BaseSettings):
     rag_embedding_model: str | None = None
     rag_chat_model: str | None = None
     rag_rewrite_model: str | None = None
+    rag_judge_model: str | None = None
+    rag_judge_timeout_seconds: str | None = None
+    rag_high_risk_keywords: str | None = None
     rag_rerank_model: str | None = None
     rag_agent_rerank: str | None = None
     rag_agent_evidence_threshold: str | None = None
@@ -200,6 +209,32 @@ def _unit_float(name: str, text: str, default: float) -> float:
         raise ConfigError(f"{name} 必须是 0 到 1 之间的数，收到 {text}。") from None
     if not 0 <= number <= 1:
         raise ConfigError(f"{name} 必须是 0 到 1 之间的数，收到 {number}。")
+    return number
+
+
+def parse_high_risk_keywords(value: str | None) -> tuple[str, ...]:
+    """逗号分隔词表；未设置或去空白后为空时回退默认词表，自定义词表整表替换。"""
+    raw = (value or "").strip()
+    if not raw:
+        return DEFAULT_HIGH_RISK_KEYWORDS
+    items = tuple(item.strip() for item in raw.split(",") if item.strip())
+    return items or DEFAULT_HIGH_RISK_KEYWORDS
+
+
+def parse_judge_model(value: str | None) -> str:
+    return (value or "").strip()
+
+
+def parse_judge_timeout_seconds(value: str | None) -> float:
+    text = (value or "").strip()
+    if not text:
+        return DEFAULT_JUDGE_TIMEOUT_SECONDS
+    try:
+        number = float(text)
+    except ValueError:
+        raise ConfigError(f"RAG_JUDGE_TIMEOUT_SECONDS 必须是正数，收到 {text}。") from None
+    if not math.isfinite(number) or number <= 0:
+        raise ConfigError(f"RAG_JUDGE_TIMEOUT_SECONDS 必须是正数，收到 {number}。")
     return number
 
 
@@ -291,6 +326,9 @@ def load_settings() -> Settings:
         embedding_model=(values.rag_embedding_model or "").strip() or DEFAULT_EMBEDDING_MODEL,
         chat_model=(values.rag_chat_model or "").strip() or DEFAULT_CHAT_MODEL,
         rewrite_model=(values.rag_rewrite_model or "").strip(),
+        judge_model=parse_judge_model(values.rag_judge_model),
+        judge_timeout_seconds=parse_judge_timeout_seconds(values.rag_judge_timeout_seconds),
+        high_risk_keywords=parse_high_risk_keywords(values.rag_high_risk_keywords),
         rerank_model=(values.rag_rerank_model or "").strip() or DEFAULT_RERANK_MODEL,
         agent_rerank=_bool("RAG_AGENT_RERANK", values.rag_agent_rerank or "", False),
         agent_evidence_threshold=_unit_float(

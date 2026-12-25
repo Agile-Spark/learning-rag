@@ -345,6 +345,37 @@ def test_chat_rejects_malformed_response_and_empty_messages(tmp_path: Path) -> N
         chat.complete([])
 
 
+def test_chat_complete_timeout_is_optional_and_forwarded(tmp_path: Path) -> None:
+    from rag_agent.model_gateway.chat import ChatModel
+
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="你好"), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=2, completion_tokens=1, total_tokens=3),
+    )
+    router = FakeRouter(completion=response)
+    chat = ChatModel(router, "chat-default")
+
+    chat.complete([ChatMessage("user", "hi")])
+    assert "timeout" not in router.calls[0][1]
+
+    chat.complete([ChatMessage("user", "hi")], timeout=1.5)
+    assert router.calls[1][1]["timeout"] == 1.5
+
+    for bad in (0, -1.0):
+        with pytest.raises(ValueError, match="timeout"):
+            chat.complete([ChatMessage("user", "hi")], timeout=bad)
+    assert len(router.calls) == 2
+
+
+def test_chat_complete_timeout_error_still_becomes_unavailable() -> None:
+    from rag_agent.model_gateway.chat import ChatModel
+
+    error = litellm.exceptions.Timeout(message="slow", model="m", llm_provider="openai")
+    chat = ChatModel(FakeRouter(error=error), "chat-default")
+    with pytest.raises(ModelUnavailableError):
+        chat.complete([ChatMessage("user", "hi")], timeout=0.5)
+
+
 def test_reranker_sorts_by_score_and_validates_index() -> None:
     from rag_agent.model_gateway.reranker import Reranker
 

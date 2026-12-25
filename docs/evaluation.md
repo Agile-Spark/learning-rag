@@ -254,3 +254,13 @@ uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.json
 ```bash
 cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-pr2-fixed.md
 ```
+
+第 3 个 PR（语义裁判与高风险验证后输出）的固定候选与真实生成命令（写出 `after-fixed.md`、`after-live.md`，并汇总到 `docs/req/8/reports/after.md`；不覆盖 before 与 after-pr2 报告）：
+
+```bash
+cd backend
+env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-fixed.md
+uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/after-live.md
+```
+
+固定候选下高风险问题先缓冲正文，规则通过后再调用语义裁判（三态：支持 / 矛盾 / 证据不足），全部通过才补发 `token`。未配置 `RAG_MODEL_CONFIG` 时真实生成命令退出码为 0，并在 `after-live.md` 与 `after.md` 的「真实生成」节写明跳过。改造后汇总与相对 before / after-pr2 的对比见 [after.md](req/8/reports/after.md)。

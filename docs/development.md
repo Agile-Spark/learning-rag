@@ -367,6 +367,16 @@ uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.json
 cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-pr2-fixed.md
 ```
 
+第 3 个 PR（语义裁判与高风险验证后输出）的固定候选与真实生成命令：
+
+```bash
+cd backend
+env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-fixed.md
+uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/after-live.md
+```
+
+两次运行会汇总到 `docs/req/8/reports/after.md`（含「固定候选」「真实生成」「对比」三节），不改写 before 与 after-pr2 报告。未配置 `RAG_MODEL_CONFIG` 时真实生成退出码为 0，报告写明跳过。高风险问题词表、裁判模型与单次超时由 `RAG_HIGH_RISK_KEYWORDS`、`RAG_JUDGE_MODEL`、`RAG_JUDGE_TIMEOUT_SECONDS` 配置，默认策略见 `backend/.env.example`。
+
 
 ## 7. 常见问题
 

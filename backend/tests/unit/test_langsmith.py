@@ -160,6 +160,24 @@ def test_wrapper_forwards_unknown_attributes() -> None:
     assert TracedChat(inner, "x").logical_model == "chat-default"
 
 
+def test_traced_chat_forwards_optional_timeout() -> None:
+    inner = FakeChat()
+    chat = TracedChat(inner, "chat-default")
+    chat.complete([ChatMessage("system", CLASSIFY_SYSTEM)], timeout=1.5)
+    assert inner.complete_timeouts == [1.5]
+    chat.complete([ChatMessage("system", CLASSIFY_SYSTEM)])
+    assert inner.complete_timeouts == [1.5, None]
+
+
+def test_with_traced_models_wraps_judge_chat(tmp_path: Path) -> None:
+    deps = make_deps(tmp_path, chat=FakeChat(), judge_chat=FakeChat())
+    wrapped = _with_traced_models(deps)
+    assert isinstance(wrapped.chat, TracedChat)
+    assert isinstance(wrapped.judge_chat, TracedChat)
+    assert wrapped.judge_chat is not deps.judge_chat
+    assert wrapped.rewrite_chat is None
+
+
 def test_with_traced_models_wraps_once(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, reranker=FakeReranker())
     wrapped = _with_traced_models(deps)

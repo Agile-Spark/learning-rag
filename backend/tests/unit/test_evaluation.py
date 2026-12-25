@@ -31,6 +31,7 @@ class JudgeChat:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> ChatResult:
         self.prompts.append(messages[0].content)
         self.max_tokens.append(max_tokens)
@@ -133,6 +134,7 @@ class FaithfulnessChat:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> ChatResult:
         schema = messages[0].content
         if "verdict" in schema:
@@ -157,6 +159,7 @@ class RelevancyChat:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> ChatResult:
         return ChatResult(
             text='{"question": "迟到怎么处理？", "noncommittal": 0}',

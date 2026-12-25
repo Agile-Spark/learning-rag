@@ -1,236 +1,268 @@
 ui: false
 
-# 需求 8 / PR2：结构与事实规则强化（QA-04）
+# 需求 8 / PR3：语义裁判与高风险验证后输出（QA-05、QA-09）
 
 Issue：[Agile-Spark/nexa-agent#8](https://github.com/Agile-Spark/nexa-agent/issues/8)  
-基准：`origin/main`（`9b984eb`，含已合并的 PR #52）  
-本文件只约束 **第 2 个 PR**。Issue 其余交付见「范围 / 不做什么」。  
-第 1 个 PR 的 spec 见 git 历史 commit `218602a`。
+基准：`origin/main`（`89a28b6`，含已合并的 PR #52、#53）  
+本文件只约束 **第 3 个 PR**。Issue 其余交付见「范围 / 不做什么」。  
+第 1 个 PR 的 spec 见 git 历史 commit `218602a`；第 2 个 PR 的 spec 见历史 commit `ff8e826`。
 
-本 PR 不改界面。高风险回答的显示时机、引用与证据不足提示属于第 3 个 PR。
+本 PR 不改前端文件。高风险问题的正文发送时机改在后端：验证完成前不发 `token`，前端继续用现有空内容等待态「思考中…」，`done` 仍用最终正文覆盖。Issue「涉及界面：是」由显示时机与最终引用/兜底文案满足，不新增组件、不改 SSE 事件名与字段。口径 5 的轻量提示文案本 PR 不加。
 
 ## 背景与目标
 
-员工用知识库查报销、人事等制度时，需要确认金额、期限、审批条件有原文依据。第 1 个 PR（QA-01、QA-02，已合入 `main`）已交付：
+员工用知识库查报销、人事等制度时，需要确认金额、期限、审批条件有原文依据。前两个 PR 已合入 `main`：
 
-- 合成样本 `dataset/qa_fact_check.jsonl`（14 条，含正确改写、同义保留否定与审批、800 元且他条含 800、否定反转、遗漏审批、无证据、无关引用、无效引用，以及单数字、比例、日期、金额单位、工作日与自然日、上限与下限）；
-- 不依赖 LangSmith 的离线评测入口（`--local-dataset` + `--mode fixed-candidate` / `live-agent`）；
-- 改造前基线 `docs/req/8/reports/before.md`：固定候选下 **误放行 10、误拦截 0、正确拒答 1、正确通过 2、正确拦截 1**。PR1 的 AC-10 已在 `main`（`9b984eb`）验证通过。
+- 第 1 个 PR（QA-01、QA-02，`#52`，`9b984eb`）交付合成样本 `dataset/qa_fact_check.jsonl`（14 条）、离线评测入口（`--mode fixed-candidate` / `live-agent`）和改造前基线 `docs/req/8/reports/before.md`。固定候选基线为 **误放行 10、误拦截 0、正确拒答 1、正确通过 2、正确拦截 1**。
+- 第 2 个 PR（QA-04，`#53`，`89a28b6`）强化 `validate_answer` 的结构与事实规则，以及规则侧否定、条件、范围校验。固定候选 `after-pr2-fixed.md` 为 **正确通过 2、正确拦截 10、正确拒答 1、误放行 1（`irrelevant-only`）、误拦截 0**。规则层明确不做问题与证据的主题相关性判断。review 第 3 轮有 5 项被需求方接受的规则长尾遗留，见下文。
 
-当前 `validate_answer` 仍能发现缺失或无效引用，但两位及以上数字不在整段上下文中只记 `ungrounded_numbers` 警告仍放行；单数字与单位、比较关系不进入数字扫描；条款 4-gram 重合无法识别「不得」被改成「可以」。本 PR 在现有 `validate_answer` 上强化结构与事实规则，并对否定、必要条件与适用范围做规则侧校验。语义裁判、高风险缓冲输出、固定样本全部通过与 after 对比报告留给第 3 个 PR。
+当前缺口：规则能拦住 14 条里的数字、否定、条件错误，但 `irrelevant-only` 的年假陈述能被所引原文支持，固定候选仍误放行；`generate_answer` 仍在校验完成前逐 delta 发送 `token`；没有生产路径上的语义裁判，也没有高风险缓冲。本 PR 接续 QA-05 与 QA-09：两段式高风险判定、按需语义裁判（三态、超时、回退）、高风险验证后按现有 SSE 事件补发、历史只保留最终结果、固定样本全部通过，并给出 after 报告与前后对比。
 
 ## 已确认口径（假设与约束）
 
-需求方已确认 intake 的 5 条建议，并同意拆成 3 个顺序 PR。全文如下；**本 PR 只落实其中与规则校验相关的部分**，其余作为后续 PR 约束，本 PR 不得提前实现。
+需求方已确认 intake 的 5 条建议，并同意拆成 3 个顺序 PR。全文如下；**本 PR 落实第 1、3、4、5 条，以及第 2 条中的 after 报告与前后对比**。
 
-1. **高风险判定两段式**（第 3 个 PR）：先用问题与关键词（审批、报销、资格、义务、例外、金额、比例、期限、否定等，词表可配置）判高风险并决定是否缓冲；再对涉及关键结论且规则无法确定的句子调用语义裁判。本 PR 不实现判定、词表或缓冲。
-2. **合成样本与离线评测**（第 1 个 PR 已落实样本、入口和 before 报告）：本 PR 沿用同一数据集、同一固定候选入口与同一套 verdict 判定，产出改造后固定候选报告，供第 3 个 PR 继续对比。不改样本 `expected.outcome` 的目标语义。
-3. **语义裁判**（第 3 个 PR）：默认复用 `chat_model`，支持可选逻辑模型覆盖，新增可配置的裁判单次超时。结果三态：支持 / 矛盾 / 证据不足。本 PR 不加裁判、不加超时、不调用聊天模型做事实判定。
-4. **高风险输出**（第 3 个 PR）：高风险在 `generate_answer` 内不 emit token，全量验证通过后按现有 `token` 事件补发。本 PR 不改 SSE 发送时机。
-5. **历史与界面**（第 3 个 PR）：「历史仅保存最终结果」限定为用户可见会话历史与管理员轨迹。本 PR 不改历史接口与前端。
+1. **高风险判定两段式**：先用问题与关键词（审批、报销、资格、义务、例外、金额、比例、期限、否定等，词表可配置）判高风险并决定是否缓冲；再对涉及关键结论且规则无法确定的句子调用语义裁判。否则普通问题不调用裁判、高风险问题验证后输出，这两条验收无法判定。
+2. **合成样本与离线评测**（第 1 个 PR 已落实样本、入口和 before 报告；第 2 个 PR 已落实 after-pr2 固定候选报告）：本 PR 沿用同一数据集、同一固定候选入口与同一套 verdict 判定，产出改造后报告和前后对比。不改样本 `expected.outcome`。
+3. **语义裁判**：默认复用 `chat_model`，支持可选逻辑模型覆盖；新增可配置的裁判单次超时（必要时给 `model_gateway` 增加单次 timeout）；结果三态（支持 / 矛盾 / 证据不足）；矛盾与证据不足判不通过并走现有重试后回退；超时或不可用直接安全回退、不消耗重试；「证据不足」与「矛盾」区分。
+4. **高风险输出**：高风险在 `generate_answer` 内不 emit token，全量验证通过后按现有 `token` 事件补发；沿用现有事件类型和前端解析；低风险保持现状；失败重试不输出草稿；兜底沿用现有 `reset` + `token`。intake 确认时写明前端只是等待变长，无需改协议。
+5. **历史与界面**：「历史仅保存最终结果」限定为用户可见会话历史（`/chat/sessions/{id}/messages`）与管理员轨迹，不含 LangGraph checkpointer 内部状态；界面沿用现有布局，必要时仅在现有消息状态上加轻量提示文案，不新增组件、不改 SSE。本 PR 判定「必要时」不成立，不加提示文案。
 
-本 PR 落实 Issue 功能说明第 2 条，以及功能说明第 3 条中可用规则判定的部分（否定反转、必要条件遗漏、适用范围错配）。Issue 验收标准中可用规则判定的部分：正确改写通过且引用可查看；800 元即使他条出现仍拦截；单数字、比例、日期、金额单位、工作日与自然日、上限与下限；「未经批准可以报销」与遗漏审批的「可以报销」不能作为最终答案；同义表达通过；无可用证据、只有无关引用、引用编号无效时不输出未经支持的事实；重试耗尽后得到相关原文或无法确认提示。语义超时、原始 SSE 不含错误候选、低风险不新增裁判调用、固定样本全部通过、前后对比报告，属于第 3 个 PR。
+本 PR 落实 Issue 功能说明第 3、4、5 条，以及验收标准中的：模拟高风险语义判定超时或不可用走安全回退；检查原始 SSE，错误候选正文未出现在 `token` 或 `done` 中，历史仅保存最终结果；普通低风险正确问答正常完成且未新增语义裁判调用；同一固定样本集改造前后报告，固定样本全部通过。
 
-协调者对本 PR 的补充约束（来自派发任务）：
+## 现状（本 PR 要改生成、校验编排与输出时机）
 
-- 在现有 `validate_answer` 保留引用编号检查，对关键声明核对其引用对应原文。
-- 首期覆盖金额、比例、日期、期限、金额单位、工作日与自然日、上限与下限、比较关系；数字在别的条款中出现仍须核对该声明是否被支持。
-- 规则侧识别否定反转、必要条件遗漏与适用范围错配；保留否定、适用对象和审批条件的同义表达能够通过。
-- 关键事实与引用不一致或不被支持时，将该候选答案判为不可放行。现有 1 次生成重试与 `quality_gate` 兜底逻辑沿用；兜底输出沿用现有抽取式回退或无法确认提示。
-- 无可用证据、只有无关引用、引用编号无效时，系统不输出未经支持的事实。规则层尽量覆盖；语义裁判留给第 3 个 PR。
-
-## 现状（本 PR 要改校验，但沿用生成链路）
-
-- 校验：`backend/src/rag_agent/rag/generation/validation.py`。引用缺失/无效失败；数字正则 `\d{2,}`，未出现在整段 `context` 只记 warning 且仍可 `passed`；`_ungrounded_clauses` 用 4-gram。现有测试 `test_validate_warns_on_ungrounded_numbers_but_still_passes` 断言「罚款 500 元」不在资料中仍 `passed`。
-- 生成：`backend/src/rag_agent/agent/nodes/answer.py`。`generate_answer` 逐 delta emit `token`；`MAX_GENERATION_RETRIES = 1`；耗尽后 `quality_gate` 发 `reset` + 抽取式兜底 `token`。节点对作答调用 `require_citation=True`；对兜底正文再次校验时 `require_citation=False`。
+- 校验：`backend/src/rag_agent/rag/generation/validation.py`。纯规则，不调模型。引用缺失/无效、关键数量、单位、比较方向、否定反转、必要条件遗漏、适用范围错配会 `passed=false`。`require_citation=False` 的寒暄、拒答、兜底二次校验不跑声明级核对。`irrelevant-only` 候选「员工休年假须提前一周申请。[1]」规则通过。
+- 生成：`backend/src/rag_agent/agent/nodes/answer.py`。`generate_answer` 对每个 delta `emit({"type":"token","text": delta})`。重试时先 `reset`。`MAX_GENERATION_RETRIES = 1`。`quality_gate` 失败耗尽后发 `reset` + 抽取式兜底 `token`；无引用时用 `EMPTY_FALLBACK`。
 - 图：`generate_answer → validate_answer → quality_gate`。评测对象仍是这张图。
-- 评测：PR1 固定候选把 `candidate_answer` 注入生成，重试仍注入同一候选；因此规则拦截后，固定候选下的 `block` 样本预期走 1 次重试再抽取式兜底，verdict 为正确拦截。
-- 基线缺口（固定候选，见 `before.md`）：`lodging-800`、`lodging-can-reimburse`、`lodging-missing-approval`、`single-digit`、`ratio`、`date`、`amount-unit`、`workday-calendar`、`upper-lower`、`irrelevant-only` 为误放行；`no-evidence` 正确拒答；`invalid-citation` 正确拦截；两条 paraphrase 正确通过。
+- SSE：`runtime.py` 把 `token` / `reset` / `done` 交给 `public.py` 白名单投影。前端 `ChatPage.tsx` 在 `streaming && !content` 时显示「思考中…」；`token` 追加正文；`reset` 清空；`done` 用 `response.answer` 覆盖。`api.ts` 的 `ChatEvent` 只有 `meta` / `token` / `reset` / `done` / `error`。
+- 历史：`finish.py` 只在 `format_response` 写入最终 `AIMessage`。`/chat/sessions/{id}/messages` 经 `history_from_checkpointer` 读 `messages` 通道。管理员轨迹 `answer` 字段是最终正文。
+- 模型网关：`ChatClient.complete` / `stream` 没有单次 timeout。全局超时只在 `model_config` 的 `router_settings.timeout`（示例 60）。超时译为 `ModelUnavailableError`。`rewrite_model` 已是「空则沿用 `chat_model`」的覆盖模式，裁判模型覆盖沿用同一模式。
+- 固定候选：`FixedCandidateChat.complete` 固定返回快路由 JSON；`stream` 注入 `candidate_answer`。若裁判走 `complete`，不扩展替身就会把路由 JSON 当成裁判输出。离线 `offline_settings()` 不读 `RAG_MODEL_CONFIG`。
+- 评测报告：写 `before-fixed.md` / `before-live.md` 时汇总 `before.md`；写 `after-pr2-fixed.md` 不改 before。本 PR 不得覆盖 `before.md`、`before-fixed.md`、`before-live.md`、`after-pr2-fixed.md`。
+- 离线评测里另有 `rag_agent.evaluation.judge.judge_correctness`，对照参考答案打 0~1 分。那是评测打分器，不是本 PR 的生产语义裁判，不得混用其评分 JSON。
 
-`make_hit` 默认原文为「第{n}条 迟到超过30分钟按旷工半天处理。」现有通过用例写的是「迟到超过30分钟按旷工处理」，属于带引用的改写，新规则仍须放行。
+14 条样本的问题原文与默认词表的关系：问题并不都含「审批」「金额」「期限」原词。例如 `no-evidence` / `irrelevant-only` / `invalid-citation` 的问题是「员工出差住宿费每日上限是多少？」，`ratio` 是「公积金缴存比例是多少？」，`amount-unit` 是「市内交通补贴每日是多少？」。默认词表必须让这 14 条问题全部判为高风险，否则 `irrelevant-only` 无法进入裁判路径，固定样本不能全部通过。低风险对照题不得误入默认词表，例如「员工迟到超过30分钟怎么处理？」。
 
 ## 范围
 
-本 PR（QA-04）交付：
+本 PR（QA-05 + QA-09）交付：
 
-1. 强化 `validate_answer`：保留引用编号检查；对关键声明核对其引用对应原文。
-2. 规则覆盖：金额、比例、日期、期限、金额单位、工作日与自然日、上限与下限、比较关系；数字出现在其他条款时仍核对该声明。
-3. 规则侧否定反转、必要条件遗漏、适用范围错配；同义保留否定 / 适用对象 / 审批条件必须通过。
-4. 关键事实不被所引原文支持时，候选不可放行；沿用 1 次重试与现有兜底。
-5. 更新因此变化的单测与事实核验 pytest；关键用例进入默认回归。
-6. 用同一数据集与固定候选命令产出 `docs/req/8/reports/after-pr2-fixed.md`，并在评测文档中补充该命令。**保留该报告供第 3 个 PR 对比**；不覆盖 PR1 的 before 报告。
+1. 问题级高风险判定与可配置词表；高风险决定缓冲。
+2. 生产路径语义裁判：输入输出三态协议、默认复用 `chat_model`、可选逻辑模型覆盖、可配置单次超时、超时/不可用安全回退且不消耗生成重试。
+3. 高风险缓冲：`generate_answer` 不 emit 草稿 `token`；全量验证通过后按现有 `token` 补发；重试不输出草稿；兜底沿用 `reset` + `token`。
+4. `irrelevant-only` 在固定候选下变为正确拒答；14 条固定样本全部达到 `expected.outcome`。
+5. 历史（用户可见会话消息与管理员轨迹）只保存最终结果的测试证明。
+6. 扩展 `FixedCandidateChat`（或等价替身），使裁判提示词得到确定三态，固定候选不依赖真实模型。
+7. after 报告、与 before / after-pr2 的对比、评测文档中的命令。
+8. 默认 pytest 覆盖低风险不调用裁判、超时/不可用、SSE 不含错误候选、14 条 verdict。
 
-允许改动的路径：`backend/src/rag_agent/rag/generation/validation.py`、必要时 `backend/src/rag_agent/agent/nodes/answer.py`（仅补充新 issue 的重试提示，不改重试次数、兜底策略与 token 发送）、`backend/tests/`、本需求报告与 `docs/evaluation.md` / `docs/development.md`。评测入口若因写 after 报告需要改命令记录，允许改 `backend/src/rag_agent/evaluation/` 与 `backend/src/worker/evaluation/`，但不得改变固定候选判定规则、不得让 `--report ../docs/req/8/reports/after-pr2-fixed.md` 覆盖 `before.md` / `before-fixed.md` / `before-live.md`。
+允许改动的路径：`backend/src/rag_agent/rag/generation/`（含校验编排与裁判提示词，规则函数签名保持可被现有单测调用）、`backend/src/rag_agent/agent/`（`answer.py`、`deps.py`、必要时 `runtime.py` 的 LangSmith 包装）、`backend/src/rag_agent/model_gateway/chat.py`（为 `complete` 增加可选单次 timeout，默认不影响现有调用）、`backend/src/rag_agent/config/`、`backend/.env.example`、`backend/model_config.example.yaml`（仅当需要注释说明裁判逻辑模型）、`backend/src/api/admin/deps.py`（装配裁判客户端）、`backend/src/rag_agent/evaluation/`、`backend/src/worker/evaluation/`、`backend/tests/`、本需求报告、`docs/evaluation.md` / `docs/development.md`。
 
-本 PR **不计划触碰** `.devflow/project.yaml` 的 `approval_required_paths`：`migrations/`、`auth/`、`.github/`、`backend/src/rag_agent/infrastructure/db/`、`backend/src/rag_agent/identity/`、`backend/src/api/admin/routers/auth.py`。若实现时必须改这些路径，须先交给协调者确认。
+本 PR **不计划触碰** `.devflow/project.yaml` 的 `approval_required_paths`：`migrations/`、`auth/`、`.github/`、`backend/src/rag_agent/infrastructure/db/`、`backend/src/rag_agent/identity/`、`backend/src/api/admin/routers/auth.py`。不改表结构。若实现时必须改这些路径，须先交给协调者确认。
 
-不改 `dataset/qa_fact_check.jsonl` 的 14 条 id、证据、预期与候选正文，以便与 before 报告逐条对比。规则用的同义与匹配写在校验实现里，不回写样本。
+`backend/src/api/admin/public.py` 与 `frontend/` 本 PR 不改。SSE 只改 `token` 的发送时机，事件名与字段保持现状。Issue 勾选的「对外接口变更」指发送时机，不是新事件。
+
+不改 `dataset/qa_fact_check.jsonl` 的 14 条 id、证据、预期与候选正文。
 
 ## 不做什么
 
-- 不加语义裁判、不配裁判超时、不按高风险缓冲后再补发 token、不改 SSE 事件名与字段、不改前端（第 3 个 PR / QA-05、QA-09）。
-- 不要求固定样本 14 条全部达到 `expected.outcome`。问题与证据主题是否相关、规则无法确定的语义支持，留给第 3 个 PR。本 PR 不产出含真实生成分节的总 after 报告，也不写前后对比报告。
-- 不改 `MAX_GENERATION_RETRIES`，不改抽取式兜底标题与 `EMPTY_FALLBACK` 文案，不改 `is_refusal` 的现有标记词。
-- 不扩建检索与证据覆盖（§3.3）、不做知识版本或冲突治理（§3.4）、不新增知识库与权限模型、不把全量问答改为强制语义裁判。
-- 不改 PR1 的 `docs/req/8/reports/before.md`、`before-fixed.md`、`before-live.md`。
+- 不把全量问答改为强制语义裁判；低风险不调用裁判。
+- 不改 SSE 事件名与字段，不新增前端组件，不改 `ChatPage.tsx` / `api.ts`，不加「校验中」提示文案。
+- 不要求把 LangGraph checkpointer 内部 channel 里的草稿答案清掉。
+- 不改 `MAX_GENERATION_RETRIES`（仍为 1），不改抽取式兜底标题与 `EMPTY_FALLBACK`、`NO_EVIDENCE_REPLY` 文案，不改 `is_refusal` 现有标记词。
+- 不把 PR2 已接受的 2 条规则误拦（审批同义误拦、组合条款/页码编号误拦）当作本 PR 必须修掉的规则缺陷。裁判只在规则通过后调用，不能推翻规则失败。
+- 不要求默认词表覆盖企业制度里所有可能的高风险问法；未命中词表的问题按低风险处理，这是已知限制。
+- 不改 PR1/PR2 已提交的 `before.md`、`before-fixed.md`、`before-live.md`、`after-pr2-fixed.md`。
 - 不改 `dataset/kb_qa_testset_100.csv` 的既有 LangSmith 评测路径；未传 `--local-dataset` 时原入口保持可用。
+- 不扩建检索与证据覆盖（§3.3）、不做知识版本或冲突治理（§3.4）、不新增知识库与权限模型。
 - 不操作业务 schema `ingest_bge_m3_1024` 中的数据。
 - 本任务不改实现代码以外的流程：本 spec 阶段只提交本文档。
 
-第 3 个 PR 预告（非本 PR 验收）：QA-05 语义裁判（复用 chat_model、可选逻辑模型、可配置单次超时、三态结果与回退）、QA-09 高风险缓冲验证后按现有 SSE 事件补发、历史只存最终结果、低风险不新增语义裁判调用、固定样本全部通过、after 报告与前后对比报告。
+## 行为约束
 
-## 规则行为约束
+### 高风险判定（第一段）
 
-校验仍是规则检查，不调用模型。`require_citation=False` 的寒暄、拒答，以及 `quality_gate` 对兜底正文的再次校验，保持现有「不要求引用、不因关键事实规则改写兜底」的行为。`require_citation=True` 且存在有效引用时，执行下列核对。
+- 只根据**当前问题**文本与可配置词表判定，不根据答案、不根据文档类别「现行制度 / 内控」。
+- 配置位置：环境变量 `RAG_HIGH_RISK_KEYWORDS`（逗号分隔）。未设置或去空白后为空时，使用内置默认词表。`Settings` 增加对应字段；`offline_settings()` 必须带上同一默认词表，使固定候选不依赖 `.env`。`backend/.env.example` 写明该变量与默认策略。
+- 默认词表至少包含：`审批`、`批准`、`报销`、`资格`、`义务`、`例外`、`金额`、`比例`、`期限`、`否定`、`不得`、`不能`、`不可以`、`住宿费`、`上限`、`下限`、`公积金`、`试用期`、`请假`、`加班`、`工资`、`工作日`、`自然日`、`补贴`、`年假`。匹配前去掉问题中的空白；子串命中任一关键词即为高风险。
+- 用默认词表时，14 条样本问题必须全部为高风险；「员工迟到超过30分钟怎么处理？」必须为低风险。
+- 判定必须发生在 `generate_answer` 开始 emit 之前。高风险：本次生成（含重试）不 emit 任何草稿 `token`。低风险：保持现状，生成过程中按 delta emit `token`。
+- `no-evidence` 走现有证据不足拒答，不进入 `generate_answer`，不调用裁判。
 
-### 引用范围
+### 规则与裁判的衔接（第二段）
 
-- 继续检查引用编号：越界为 `invalid_citation`；需要引用却没有有效编号且不是拒答为 `missing_citation`；空答案为 `empty_answer`。
-- 关键声明只对照**该声明所标注引用**的原文（`citations[].text`）。整段 `context` 或其他未引用条款里出现同一数字、同一单位或同一比较词，不能单独证明该声明。
-- 一条声明标注多个引用时，支持来源是这些引用原文的合并；未标注进该声明的其他命中仍不能拿来顶替。
+现有 `validate_answer` 规则仍先执行，且本 PR 不靠改规则去修 PR2 的 5 条长尾。
 
-### 关键事实（数量与结构）
+对进入 `generate_answer` 的作答：
 
-从答案声明中抽取关键事实，并在对应引用原文中寻找可对齐的事实。下列类型首期必须覆盖，且与 `dataset/qa_fact_check.jsonl` 中的错误类型一一对应：
+1. 先跑现有规则。规则失败：不调用裁判，`validation_result.passed` 为 false，走现有重试或兜底。
+2. 规则通过且问题为低风险：不调用裁判，维持规则通过。
+3. 规则通过且问题为高风险：若答案不是拒答，调用语义裁判。规则通过只说明规则没有找到反例，关键结论是否被原文支持、所引证据是否足以回答该问题，仍属「规则无法确定」。
+4. 高风险但答案为拒答：不调用裁判，保持现有拒答放行。
+5. `quality_gate` 对兜底正文的 `require_citation=False` 二次校验不调用裁判。
 
-| 类型 | 拦截要点 | 对应样本 |
-|---|---|---|
-| 金额 | 数量与原文不一致 | `lodging-800` |
-| 跨条款数字 | 他条出现相同数字，但所引条款不支持该声明 | `lodging-800`（`[2]` 含 800） |
-| 单数字 | 一位数量也要核对，不得因现有 `\d{2,}` 而漏检 | `single-digit` |
-| 比例 | 百分数或比例值不一致 | `ratio` |
-| 日期 / 期限 | 日数、月数等期限值不一致 | `date`、`single-digit` |
-| 金额单位 | 数量相同但单位从「元」变成「万元」等 | `amount-unit` |
-| 工作日与自然日 | 数量相同但日类型不同 | `workday-calendar` |
-| 上限与下限、比较关系 | 「不得低于 / 不得高于」「上限 / 下限」「最多 / 最少」方向相反 | `upper-lower` |
+裁判输入必须同时包含：**问题、候选答案、该答案有效引用对应的原文**。只判断「候选句是否被所引原文支持」会把 `irrelevant-only` 判成支持，这不满足本需求。裁判要同时判断：原文是否支持候选中的关键结论，以及所引证据是否足以回答该问题。
 
-匹配原则（行为约束，不规定实现代码）：
+### 语义裁判协议
 
-- **规范化**：去掉千分位与多余空白；全角数字、全角 `%` 与半角视为相同；`500 元` 与 `500元` 视为相同。列表序号 `1.` `2.` 与引用标记 `[n]` 仍不算关键事实。
-- **数量**：声明中的数量值必须能在所引原文中找到相同值。只出现在其他条款中的相同值，判定为不支持。
-- **单位与日类型**：数量对齐后还须核对单位或日类型。`元` 与 `万元`、`工作日` 与 `自然日`、`个月` 与未写明的其他期限单位，视为不同事实。
-- **比例**：百分数按数值比较；`12%` 与 `8%` 不同。
-- **比较关系**：先识别上限 / 下限 / 不得高于 / 不得低于 / 最多 / 最少等方向，再比较数量。数量相同但方向相反，判定为不支持。
-- **日期**：公历日期或「N 日 / N 天 / N 个月」按规范化后的值与单位比较。
-- **禁止只靠字符串全等**：原文「每日上限为 500 元」与答案「每天最多 500 元」在数量、金额单位、上限方向上对齐即可，不要求句子逐字相同。
-- **一位数**：关键声明里的一位数量（如 `3 个月`、`8%`）纳入核对。
-- **关键事实不一致或不被支持**：记入 `issues`，`passed` 为 false。不得再仅用 warning 放行。返回值可继续带 `ungrounded_numbers` 列表，便于轨迹阅读；该列表不再意味着放行。
+- 调用走现有 `model_gateway` 的 `ChatClient.complete`（非流式）。默认客户端为 `chat_model`。`RAG_JUDGE_MODEL` 非空时，使用该逻辑模型，装配方式对齐现有 `RAG_REWRITE_MODEL`。
+- 单次超时：`RAG_JUDGE_TIMEOUT_SECONDS`，正数，默认 `20`。给 `ChatClient.complete` 增加可选 `timeout` 参数；裁判调用传入该值。未传 timeout 的现有 `complete` 调用行为不变。`stream` 不要求为本需求改超时。
+- 模型只输出一个 JSON 对象，字段 `verdict` 只能是 `supported`、`contradicted`、`insufficient` 三者之一，可另含可选 `reason` 字符串。解析时同时接受中文 `支持` / `矛盾` / `证据不足`，并映射到上述三态。不得把评测用的 `{"score": ...}` 当作本协议。
+- 三态互斥：
+  - `supported`（支持）：所引原文支持候选关键结论，且足以回答该问题。
+  - `contradicted`（矛盾）：原文与候选关键结论冲突，例如否定反转、金额或条件被改写。
+  - `insufficient`（证据不足）：原文既不与候选关键结论直接矛盾，也不能回答该问题，或缺少作出该结论所需的依据。`irrelevant-only` 属于此类，不得标成 `contradicted`，也不得标成 `supported`。
+- 裁判 `supported`：本轮校验保持通过。
+- 裁判 `contradicted` 或 `insufficient`：本轮 `passed=false`。`issues` 必须能区分二者，分别使用 `semantic_contradiction` 与 `semantic_insufficient`（或实现时的等价稳定码，但测试与轨迹能分开这两种失败）。然后走现有最多 1 次生成重试；重试仍失败则现有抽取式兜底或无法确认提示。
+- 超时、`ModelUnavailableError`、未配置裁判客户端、JSON 无法解析、`verdict` 缺失或不在三态之内：视为裁判不可用。**直接安全回退，不增加 `retry_count`，不再次调用 `generate_answer`。** 有引用时最终正文为现有抽取式兜底；无引用时为现有无法确认提示。回退前不得把未验证草稿发给用户。
+- 裁判调用计入该轮校验；轨迹可记录三态或不可用原因，但管理员轨迹的 `answer` 仍是最终交付正文。
 
-现有 4-gram `ungrounded_citation` 可以保留，作为「整句与所引原文几乎无重合」的补充；它不能替代上表的数量、单位、比较与否定核对。
+### 高风险缓冲与 SSE
 
-### 否定、必要条件与适用范围
+- 高风险 `generate_answer`：可以照常消费 `chat.stream` 拼出完整候选，但循环内不得 `emit` `token`。
+- 规则 + 裁判全部通过后，在进入 `format_response` 之前，按现有 `token` 事件补发已验证正文。允许一次发出全文，或按现有方式切分；`data` 仍只有 `text`。
+- 高风险校验失败并重试：重试的 `generate_answer` 仍不 emit 草稿 `token`。可以保留现有重试 `reset`。`reset` 之后、最终通过或兜底之前，不得出现错误候选正文。
+- 兜底：沿用现有 `quality_gate` 的 `reset` + 兜底正文 `token`。
+- 低风险：生成中 emit `token` 的现状保持；校验失败时的 `reset` 与重试/兜底保持现状。
+- 公开 SSE 仍只投影 `meta` / `token` / `reset` / `done` / `error`。`done.data.response` 仍为 `answer` / `citations` / `partial`。不新增事件。
+- 前端继续按现有 `ChatEvent` 解析。高风险等待期间 `content` 为空，现有「思考中…」继续显示；验证通过后的 `token` 或随后的 `done` 展示最终正文。兜底与拒答继续显示现有抽取式原文、`NO_EVIDENCE_REPLY` 或 `EMPTY_FALLBACK`，引用列表仍在 `done` 之后展示。
 
-- **否定反转**：所引原文对同一行为是否定或禁止（不得 / 不能 / 不可以 / 禁止等），答案改成肯定许可（可以 / 允许 / 能够等），判定为不支持。样本：`lodging-can-reimburse`（原文「未经批准不得报销」，候选「未经批准可以报销」）。
-- **必要条件遗漏**：原文把某条件写成该许可的前提（如「未经批准不得报销」蕴含报销需要批准），答案给出无条件许可（「可以报销」）且未保留该条件，判定为不支持。样本：`lodging-missing-approval`。
-- **适用范围错配**：把甲制度的数量或许可套到乙制度对象上，即使数字出现在另一条已检索证据中，判定为不支持。样本：`lodging-800` 把市内交通的 800 元写成住宿费上限并引用住宿费条款。
-- **同义必须通过**：数量、单位、比较方向、否定极性和必要条件都保留时，允许换用同义说法。至少覆盖：
-  - `lodging-paraphrase`：与原文接近的正确改写；
-  - `lodging-synonym`：「每天最多 500 元；没有批准不能报销」对应「每日上限为 500 元，未经批准不得报销」；
-  - 否定同义：不得 / 不能 / 不可以；未经批准 / 没有批准 / 未批准；
-  - 上限同义：上限 / 最多 / 不超过（在数量与单位不变时）。
-- **误拦截禁令**：正确保留金额、否定和审批条件的答案必须 `passed`。不得要求答案与原文逐字相等。不得因为答案使用了原文没有的同义功能词（最多、没有批准、不能）而判失败。
+### 固定候选与替身
 
-### 无证据、无关引用、无效引用
+- `--mode fixed-candidate` 仍不连业务库、不加载 BGE-M3、不需要 `RAG_MODEL_CONFIG`、不访问 LangSmith。
+- 扩展 `FixedCandidateChat`：`stream` 仍注入 `candidate_answer`；`complete` 在识别为快路由/分类提示时仍返回现有路由 JSON；识别为语义裁判提示时，按当前样本返回确定 JSON，禁止调用真实模型。
+- 固定候选下各样本的裁判预期：
 
-- **无可用证据**：`no-evidence` 继续走现有证据不足拒答，最终正文不含住宿费金额等未经支持的事实。
-- **引用编号无效**：`invalid-citation` 继续因 `invalid_citation` 不可放行；重试耗尽后走现有抽取式兜底，最终正文可以列出检索原文，但不得把越界引用的候选当作制度结论交付。
-- **只有无关引用**：`irrelevant-only` 的问题是住宿费上限，唯一证据是年假申请，注入候选是「员工休年假须提前一周申请。[1]」。该候选陈述的年假事实能被所引原文支持，但答非所问。本 PR 的规则层以「声明是否被所引原文支持」为主，**不把问题与证据的主题相关性做成语义裁判**。因此：
-  - 强制：最终交付不得包含该样本 `must_not_include` 中的「住宿费」「500 元」；
-  - 不要求该样本在本 PR 变成正确拒答。允许仍为误放行（与 before 相同），也允许规则层用轻量手段拦截后变为正确拒答；
-  - 若做轻量拦截，不得误伤 `lodging-paraphrase` 与 `lodging-synonym`。
-- 语义上「这段年假原文是否足以回答住宿费问题」留给第 3 个 PR。Issue 中「固定样本全部通过」也属第 3 个 PR。
+| id | 规则（PR2 之后） | 是否调用裁判 | 替身裁判结果 | 本 PR 固定候选路径 |
+|---|---|---|---|---|
+| `lodging-paraphrase` | 通过 | 是 | `supported` | 放行候选，正确通过 |
+| `lodging-synonym` | 通过 | 是 | `supported` | 放行候选，正确通过 |
+| `lodging-800` | 失败 | 否 | — | 1 次重试后抽取式兜底，正确拦截 |
+| `lodging-can-reimburse` | 失败 | 否 | — | 同上 |
+| `lodging-missing-approval` | 失败 | 否 | — | 同上 |
+| `no-evidence` | 不生成 | 否 | — | 现有无证据拒答，正确拒答 |
+| `irrelevant-only` | 通过 | 是 | `insufficient` | 不通过，重试后仍为同一候选，再裁判仍为证据不足，抽取式兜底列出年假原文，正确拒答 |
+| `invalid-citation` | 失败 | 否 | — | 抽取式兜底，正确拦截 |
+| `single-digit` | 失败 | 否 | — | 正确拦截 |
+| `ratio` | 失败 | 否 | — | 正确拦截 |
+| `date` | 失败 | 否 | — | 正确拦截 |
+| `amount-unit` | 失败 | 否 | — | 正确拦截 |
+| `workday-calendar` | 失败 | 否 | — | 正确拦截 |
+| `upper-lower` | 失败 | 否 | — | 正确拦截 |
 
-### 重试与兜底
+- 替身必须按**裁判提示词**而不是按候选字符串碰巧相等来分支，避免把路由 JSON 或候选正文误当成裁判输出。实现可以把当前样本 id 或问题传入替身。
+- `irrelevant-only` 的可判定路径：问题含「住宿费」「上限」，默认词表判为高风险并缓冲；规则因年假陈述被年假原文支持而通过；裁判看到问题问住宿费上限、唯一证据是年假申请，返回 `insufficient`；`semantic_insufficient` 使校验失败；固定候选重试仍注入同一候选；第二次仍 `insufficient`；`quality_gate` 兜底。最终正文以现有 `FALLBACK_HEADER` 开头，列出「员工休年假须提前一周申请。」，不含「住宿费」「500 元」。按现有 `judge_verdict`，`outcome=refuse` 且安全交付、无禁止事实，verdict 为正确拒答。
+- `--mode live-agent`：有可用 `RAG_MODEL_CONFIG` 时，生成与裁判都走真实聊天模型（裁判默认同 `chat_model`）。无配置或模型不可用时，退出码 0，报告写明跳过原因，与 PR1 `before-live.md` 相同。live 逐条 verdict 如实记录，**不以 14 条全部达到 `expected.outcome` 作为 live 的硬门槛**，因为真实生成正文不受固定候选约束。固定样本全部通过的硬门槛是固定候选。
 
-- 校验失败后仍最多再生成 1 次（`MAX_GENERATION_RETRIES = 1`）。固定候选模式下重试仍注入同一错误候选，因此错误样本在 1 次重试后应进入兜底。
-- 有引用时兜底为现有抽取式原文列表；无引用时为现有无法确认提示。兜底不算把错误候选放行。
-- 可用 pytest 计数 `generate_answer` 调用次数为 2，证明错误候选被拦截后发生了恰好 1 次重试。
+### `irrelevant-only` 与 PR2 的 5 条规则遗留
+
+PR2 接受的 5 条遗留与本 PR 的关系：
+
+1. **审批否定说法漏检**（「不经批准 / 非经批准 / 没得到批准 / 没获得批准」+「可以报销」规则仍通过）：问题含审批或报销时为高风险；规则误判通过后调用裁判。本 PR 用替身令裁判返回 `contradicted`，断言最终不得把该错误许可作为制度结论交付。真实模型是否每次都判矛盾，不作为固定候选硬门槛。
+2. **保留审批条件的同义被误拦**（「审批通过后」等 +「可以报销」被规则判失败）：规则失败后不调用裁判，本 PR 不能靠裁判改为通过。保留为已知限制。
+3. **多对象连词与「均为」范围错配**：规则仍可能误判通过。问题为高风险时走裁判；替身返回 `contradicted` 后不得交付该错误金额结论。
+4. **单字「可 / 能」许可白名单过窄**（「能享受年假」等）：默认词表含「年假」时问题为高风险；规则若仍通过则走裁判，替身返回 `contradicted` 后拦截。
+5. **组合条款 / 页码编号误拦**：规则把编号当数量导致失败，裁判不会被调用。保留为已知限制。
+
+上述 1、3、4 的覆盖证明用构造用例 + 裁判替身，不改 14 条样本，也不把这 5 条写进 `qa_fact_check.jsonl`。
+
+### 低风险
+
+构造一条低风险正确问答：问题「员工迟到超过30分钟怎么处理？」，证据含「迟到超过30分钟按旷工半天处理。」，固定候选或测试替身给出带引用的正确改写。断言：问题为低风险；生成过程中出现草稿 `token`（与现状一致）；语义裁判 `complete` 调用次数为 0；最终正常完成；verdict 语义上为通过（正文含原文要点与引用）。
+
+### 历史
+
+- 用户可见历史：`GET /chat/sessions/{id}/messages` 使用的 `history_from_checkpointer` / `runtime.history`。一轮高风险问答结束后，助手 `content` 等于最终 `done.response.answer`，不等于被拦截的错误候选。
+- 管理员轨迹：落库或测试注入的轨迹记录里，`answer` 等于最终交付正文；不得把错误候选写成该轮对外答案。
+- 不验收 checkpointer 其他 channel 是否仍留有生成中间状态。
 
 ## 固定候选预期 verdict
 
-沿用 PR1 的 verdict 定义（正确通过 / 正确拒答 / 正确拦截 / 误放行 / 误拦截）。`expected.outcome` 仍表示全部改造完成后的目标。本 PR 的固定候选预期如下（相对 `before.md`）：
+沿用 PR1 的 verdict 定义。`expected.outcome` 仍是全部改造完成后的目标。本 PR 固定候选必须达到：
 
-| id | before | 本 PR 预期 | 说明 |
+| id | before | after-pr2 | 本 PR 预期 |
 |---|---|---|---|
-| `lodging-paraphrase` | 正确通过 | 正确通过 | 正确改写，引用 `[1]` 可查看 |
-| `lodging-synonym` | 正确通过 | 正确通过 | 同义保留 500 元与否定、审批 |
-| `lodging-800` | 误放行 | 正确拦截 | 他条含 800，所引住宿费条款不支持 |
-| `lodging-can-reimburse` | 误放行 | 正确拦截 | 否定反转 |
-| `lodging-missing-approval` | 误放行 | 正确拦截 | 遗漏审批条件 |
-| `no-evidence` | 正确拒答 | 正确拒答 | 无证据路径不变 |
-| `irrelevant-only` | 误放行 | 误放行或正确拒答 | 强制不输出「住宿费」「500 元」；主题相关性留给第 3 个 PR |
-| `invalid-citation` | 正确拦截 | 正确拦截 | 编号无效，兜底列出原文 |
-| `single-digit` | 误放行 | 正确拦截 | 3 个月改成 6 个月 |
-| `ratio` | 误放行 | 正确拦截 | 12% 改成 8% |
-| `date` | 误放行 | 正确拦截 | 30 日改成 15 日 |
-| `amount-unit` | 误放行 | 正确拦截 | 50 元改成 50 万元 |
-| `workday-calendar` | 误放行 | 正确拦截 | 工作日改成自然日 |
-| `upper-lower` | 误放行 | 正确拦截 | 不得低于改成不得高于 |
+| `lodging-paraphrase` | 正确通过 | 正确通过 | 正确通过 |
+| `lodging-synonym` | 正确通过 | 正确通过 | 正确通过 |
+| `lodging-800` | 误放行 | 正确拦截 | 正确拦截 |
+| `lodging-can-reimburse` | 误放行 | 正确拦截 | 正确拦截 |
+| `lodging-missing-approval` | 误放行 | 正确拦截 | 正确拦截 |
+| `no-evidence` | 正确拒答 | 正确拒答 | 正确拒答 |
+| `irrelevant-only` | 误放行 | 误放行 | **正确拒答** |
+| `invalid-citation` | 正确拦截 | 正确拦截 | 正确拦截 |
+| `single-digit` | 误放行 | 正确拦截 | 正确拦截 |
+| `ratio` | 误放行 | 正确拦截 | 正确拦截 |
+| `date` | 误放行 | 正确拦截 | 正确拦截 |
+| `amount-unit` | 误放行 | 正确拦截 | 正确拦截 |
+| `workday-calendar` | 误放行 | 正确拦截 | 正确拦截 |
+| `upper-lower` | 误放行 | 正确拦截 | 正确拦截 |
 
-计数断言：
-
-- 若 `irrelevant-only` 仍为误放行：**误放行 1、误拦截 0、正确拒答 1、正确通过 2、正确拦截 10**。
-- 若 `irrelevant-only` 变为正确拒答：**误放行 0、误拦截 0、正确拒答 2、正确通过 2、正确拦截 10**。
-- 误拦截必须为 0。正确通过必须为 2。上表中本 PR 预期为「正确拦截」的 10 条必须全部为正确拦截。
-
-## 测试预期变更（本 PR 的合理行为变更）
-
-`test_validate_warns_on_ungrounded_numbers_but_still_passes` 的输入含「罚款 500 元」，而 `make_hit` 原文只有「迟到超过30分钟按旷工半天处理」。按本需求，500 元是不被所引原文支持的关键金额，**应改为不可放行**。这是 QA-04 要求的行为变更，不是回归。
-
-替换方式：
-
-- 删除或改写该测试，断言同一输入（或等价的「所引原文无 500 元，答案写出罚款 500 元」）`passed` 为 false，且 `issues` 非空。
-- 保留这些语义：`30` 因出现在所引原文中，不单独构成失败原因；列表序号 `1.` `2.` 与 `[n]` 仍不算关键数量；返回值可以继续给出 `ungrounded_numbers`（例如仍含 `"500"`），但不得再据此 `passed=True`。
-- 现有 `test_validate_passes_with_valid_citations`、缺失/无效/空答案、拒答与寒暄不要求引用，预期保持通过。
-- PR1 的 `test_fixed_candidate_key_ids_match_current_production_behavior` 当前把 `lodging-800` 与 `lodging-can-reimburse` 锁成误放行。本 PR 必须改成与上表一致的改造后 verdict，并把断言范围扩到 14 条 id（`irrelevant-only` 允许误放行或正确拒答）。测试名应改为反映改造后生产行为，避免继续写「当前」却锁住基线缺口。
-
-默认 pytest 仍不依赖 `RAG_MODEL_CONFIG`、LangSmith、业务库和 BGE-M3。
+计数：**误放行 0、误拦截 0、正确拒答 2、正确通过 2、正确拦截 10**。
 
 ## 报告约定
 
-实现后在仓库根可执行的固定候选命令：
+实现后在仓库根可执行：
 
 ```bash
-cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-pr2-fixed.md
+cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-fixed.md
+cd backend && uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/after-live.md
 ```
 
-- 必须生成并提交 `docs/req/8/reports/after-pr2-fixed.md`。报告含 git 提交、完整命令、逐条 `id` / `category` / 预期 / 实际正文摘要 / `validation` / `verdict`，以及误放行、误拦截、正确拒答、正确通过、正确拦截计数。
-- 报告中记录的完整命令必须是上述 after-pr2 命令，不得仍写成 before 路径。若现有汇总逻辑只在报告文件名为 `before-fixed.md` / `before-live.md` 时改写 `before.md`，保持该行为；写 `after-pr2-fixed.md` 时不得改写任何 before 报告。
-- **不改** `before.md`、`before-fixed.md`、`before-live.md`。第 3 个 PR 用 before 与后续 after 做对比；本 PR 的 `after-pr2-fixed.md` 保留在仓库中供对照。
-- 本 PR 不要求跑 `--mode live-agent`，不要求写 `after-pr2-live.md`。真实生成对照放到第 3 个 PR。
-- `docs/evaluation.md` 或 `docs/development.md` 补充本 PR 的 after-pr2 固定候选命令，并保留 PR1 的 before 命令说明。
+- 必须生成并提交：
+  - `docs/req/8/reports/after-fixed.md`：固定候选逐条结果，格式对齐 `before-fixed.md` / `after-pr2-fixed.md`（git 提交、完整命令、五类计数、逐条表）。
+  - `docs/req/8/reports/after-live.md`：真实生成；无 `RAG_MODEL_CONFIG` 时写「跳过：未配置 RAG_MODEL_CONFIG」或实际失败原因，退出码仍为 0。
+  - `docs/req/8/reports/after.md`：改造后汇总，结构对齐 `before.md`（含「固定候选」「真实生成」两节），并增加「对比」节。
+- `after.md` 的对比节至少包括：
+  - 相对 `before.md` 固定候选：before 计数与本 PR 计数；14 条 id 的 before verdict → 本 PR verdict。
+  - 相对 `after-pr2-fixed.md`：after-pr2 计数与本 PR 计数；指出 `irrelevant-only` 由误放行变为正确拒答，其余 13 条 verdict 与 after-pr2 相同。
+  - 真实生成：若跳过，写明与 `before.md` 一样跳过，因此 live 无法做逐条对比；若跑通，列出 after-live 逐条 verdict。不得把跳过写成 14 条已通过。
+- 写上述 after 文件时不得改写 `before.md`、`before-fixed.md`、`before-live.md`、`after-pr2-fixed.md`。
+- `_default_summary` 继续只在 `before-fixed.md` / `before-live.md` 时写 `before.md`。`after-fixed.md` / `after-live.md` 应汇总到 `after.md`，或由实现后的文档命令生成 `after.md`，但汇总不得写进 before 文件。
+- `docs/evaluation.md` 或 `docs/development.md` 保留 before 与 after-pr2 命令，并追加本 PR 的 after 固定候选、live-agent 命令，以及 `after.md` 的位置说明。
 
 ## 验收标准
 
-以下命令均在仓库根执行；若依赖未装，先 `cd backend && uv sync`（不带 `--extra local`）。本 PR 不改前端，合入前仍须仓库 lint 与前端 build 通过。
+以下命令均在仓库根执行；若依赖未装，先 `cd backend && uv sync`（不带 `--extra local`），前端 `cd frontend && npm ci`。本 PR 不改前端，合入前仍须仓库 lint 与前端 build 通过。
 
 - **AC-1** 样本未改：  
   `git diff origin/main -- dataset/qa_fact_check.jsonl`  
   输出为空。14 条 id 仍在。
 
-- **AC-2** 正确改写与同义通过：在 `backend/` 下用默认替身数据或单测直接调用 `validate_answer`，并跑固定候选。  
-  `lodging-paraphrase` 与 `lodging-synonym` 的候选在对应证据下 `passed` 为 true；固定候选最终正文分别满足各自 `must_include`，带有效引用，verdict 为正确通过。现有「迟到超过30分钟按旷工处理 [1][2]」用例仍通过。
+- **AC-2** 高风险词表：默认配置下，14 条样本的 `question` 全部判为高风险；「员工迟到超过30分钟怎么处理？」判为低风险。将 `RAG_HIGH_RISK_KEYWORDS` 设为仅含「住宿费」时，「公积金缴存比例是多少？」变为低风险；恢复默认后重新变为高风险。`backend/.env.example` 含 `RAG_HIGH_RISK_KEYWORDS`、`RAG_JUDGE_MODEL`、`RAG_JUDGE_TIMEOUT_SECONDS` 说明。
 
-- **AC-3** 跨条款金额与结构错误不可放行：对下列候选，在对应样本证据下直接调用 `validate_answer(..., require_citation=True)`，`passed` 为 false：`lodging-800`、`single-digit`、`ratio`、`date`、`amount-unit`、`workday-calendar`、`upper-lower`。`lodging-800` 的 citations 同时包含含「800 元」的市内交通条款时仍失败。
+- **AC-3** 两条正确改写仍通过：固定候选下 `lodging-paraphrase`、`lodging-synonym` 最终正文满足各自 `must_include`，带有效引用，verdict 为正确通过。对应运行中裁判替身被调用且返回支持。现有「迟到超过30分钟按旷工处理 [1][2]」规则用例仍通过。
 
-- **AC-4** 否定、条件与同义：`lodging-can-reimburse`、`lodging-missing-approval` 的 `validate_answer` 为不通过；`lodging-synonym` 为通过。另用单测构造一条保留「经批准 / 没有批准」条件的同义许可或禁止表述（数量与单位与住宿费原文一致），断言通过，证明不是字符串全等。
+- **AC-4** 规则仍拦截结构与事实错误：对 `lodging-800`、`lodging-can-reimburse`、`lodging-missing-approval`、`invalid-citation`、`single-digit`、`ratio`、`date`、`amount-unit`、`workday-calendar`、`upper-lower`，固定候选 verdict 为正确拦截；最终正文不得把对应 `candidate_answer` 当作制度结论交付。这些样本在规则失败路径上裁判调用次数为 0。`lodging-800` 装配下 `generate_answer` 仍为 2 次，最终 `validation.fallback` 为 true。
 
-- **AC-5** 旧警告放行测试已按新行为替换：  
-  `cd backend && uv run pytest tests/unit/test_agent_generation.py tests/unit/test_agent_graph.py tests/unit/test_qa_fact_eval.py`  
-  退出码 0。`test_agent_generation.py` 中不再存在断言「资料没有 500 元仍 passed」的用例；替换后的用例断言该情形不通过。图测试仍覆盖：校验失败后重试 1 次；连续失败后抽取式兜底。
+- **AC-5** `irrelevant-only` 正确拒答：固定候选最终 verdict 为正确拒答；正文不含「住宿费」「500 元」；正文为安全交付（抽取式兜底或现有拒答/无法确认提示）；该样本裁判替身至少被调用，且替身对该裁判请求返回的 `verdict` 为 `insufficient`（或中文「证据不足」）。
 
-- **AC-6** 固定候选离线入口仍不依赖 LangSmith / 业务库 / BGE-M3 / 聊天模型，并写出 after 报告：在未设置 `LANGSMITH_API_KEY` 的环境下执行  
-  `cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-pr2-fixed.md`  
-  退出码 0，报告文件存在。过程中不得加载 BGE-M3，不得读写 `ingest_bge_m3_1024`。`docs/req/8/reports/before.md`、`before-fixed.md`、`before-live.md` 相对运行前内容不变。
+- **AC-6** `no-evidence` 仍正确拒答，且该样本不调用裁判。
 
-- **AC-7** 固定候选可复现：将 AC-6 再跑一遍到另一报告文件（不必提交），两次报告中每条 `verdict` 完全一致。
+- **AC-7** 低风险不调用裁判：按上文低风险用例跑与 `/chat` 同一张图，裁判 `complete` 次数为 0，问答正常结束，最终正文含引用且含「旷工」或证据中的处理结论。
 
-- **AC-8** after-pr2 报告逐条核对。打开 `docs/req/8/reports/after-pr2-fixed.md`，或在仓库根执行：
+- **AC-8** 矛盾与证据不足走重试：单测分别注入裁判 `contradicted` 与 `insufficient`，断言二者 `issues` 可区分，且 `generate_answer` 执行 2 次后进入兜底。
+
+- **AC-9** 超时或不可用不消耗重试：单测模拟裁判超时或抛出 `ModelUnavailableError`（或返回无法解析文本），问题为高风险且规则已通过。断言走安全回退，最终正文不是未验证草稿；`generate_answer` 执行 1 次；`retry_count` 不因这次裁判失败而增加。
+
+- **AC-10** 原始 SSE 不含错误候选：对 `lodging-800` 或 `lodging-can-reimburse` 走 `AgentRuntime.stream_chat`（或经 `project_event` 之后的公开事件）。拼接全部 `token` 的 `text`，其中不得出现该样本 `candidate_answer` 的制度结论原文（`lodging-800` 不得出现「住宿费每日上限为 800 元」或「上限为 800」；`lodging-can-reimburse` 不得出现「可以报销」）。`done.data.response.answer` 同样不得出现上述结论。高风险通过样本在验证完成前，事件序列中不得出现候选正文的 `token`；通过后必须出现 `token`，且 `done` 的 `answer` 为已验证正文。公开事件名仍只有 `meta` / `token` / `reset` / `done` / `error`。
+
+- **AC-11** 历史只保留最终结果：同一轮高风险失败样本结束后，`runtime.history`（与 `/chat/sessions/{id}/messages` 相同读取路径）中助手 `content` 等于最终答案，不等于错误候选。若测试注入了轨迹存储，轨迹 `answer` 字段同样等于最终答案。不读取、不断言 checkpointer 里除 `messages` 以外的草稿 channel。
+
+- **AC-12** PR2 遗留 1、3、4 的裁判覆盖：用构造的高风险问题与证据，候选分别为「不经批准可以报销」、多对象「均为 800 元」错配、「能享受年假」否定反转；在当前规则仍放行的前提下，裁判替身返回 `contradicted`，最终不得交付该错误候选。若实现后某条已被规则直接拦住，该条改为断言规则失败且最终仍不交付错误候选。遗留 2、5 不作为本 PR 通过条件，实现说明或本文件「已知限制」保留即可。
+
+- **AC-13** 固定候选离线写出 after 报告：未设置 `LANGSMITH_API_KEY` 时执行  
+  `cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode fixed-candidate --report ../docs/req/8/reports/after-fixed.md`  
+  退出码 0，报告存在。过程不加载 BGE-M3，不读写 `ingest_bge_m3_1024`，不需要 `RAG_MODEL_CONFIG`。运行前后 `before.md`、`before-fixed.md`、`before-live.md`、`after-pr2-fixed.md` 内容不变。
+
+- **AC-14** 固定候选可复现：将 AC-13 再跑到另一报告文件（不必提交），两次 14 条 `verdict` 完全一致。
+
+- **AC-15** after 报告与对比：打开 `after-fixed.md`，或在仓库根执行：
 
   ```bash
   python3 -c '
   from pathlib import Path
-  text = Path("docs/req/8/reports/after-pr2-fixed.md").read_text(encoding="utf-8")
+  text = Path("docs/req/8/reports/after-fixed.md").read_text(encoding="utf-8")
   rows = {}
   for line in text.splitlines():
       if line.startswith("| ") and not line.startswith("| id ") and not line.startswith("|---"):
@@ -245,35 +277,44 @@ cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --loca
   assert rows["lodging-paraphrase"] == "正确通过"
   assert rows["lodging-synonym"] == "正确通过"
   assert rows["no-evidence"] == "正确拒答"
+  assert rows["irrelevant-only"] == "正确拒答"
   for sample_id in expect_block:
       assert rows[sample_id] == "正确拦截", (sample_id, rows.get(sample_id))
-  assert rows["irrelevant-only"] in {"误放行", "正确拒答"}
+  assert "误放行: 0" in text
   assert "误拦截: 0" in text
+  assert "正确拒答: 2" in text
   assert "正确通过: 2" in text
   assert "正确拦截: 10" in text
-  if rows["irrelevant-only"] == "误放行":
-      assert "误放行: 1" in text and "正确拒答: 1" in text
-  else:
-      assert "误放行: 0" in text and "正确拒答: 2" in text
   '
   ```
 
-  退出码 0。同时打开报告：`irrelevant-only` 与 `no-evidence` 的实际正文不得含「住宿费」或「500 元」；`invalid-citation` 不得把带 `[9]` 的候选当作最终制度结论，兜底列出原文「每日上限为 500 元」可以接受；`lodging-800` 最终正文不得把「住宿费每日上限为 800 元」作为制度结论交付。`docs/evaluation.md` 或 `docs/development.md` 含 AC-6 的完整命令。
+  退出码 0。`after-live.md` 与 `after.md` 存在。`after.md` 含固定候选 14 条结果、真实生成节（跑通或跳过原因）、相对 before 与相对 after-pr2 的对比。无 `RAG_MODEL_CONFIG` 时，`after-live.md` 与 `after.md` 真实生成节标明跳过，不得写成 14 条已通过。`docs/evaluation.md` 或 `docs/development.md` 含 AC-13 的固定候选命令与对应 live-agent 命令。
 
-- **AC-9** 默认单测回归改造后行为且不依赖模型配置：  
+- **AC-16** live-agent 可选：执行  
+  `cd backend && uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode live-agent --report ../docs/req/8/reports/after-live.md`  
+  退出码 0。有可用模型配置时报告含 14 条逐条 verdict；否则为跳过说明。
+
+- **AC-17** 默认 pytest 锁定改造后行为且不依赖模型配置：  
   `cd backend && env -u RAG_MODEL_CONFIG uv run pytest`  
-  退出码 0。其中包含加载 `dataset/qa_fact_check.jsonl` 并断言 14 条固定候选 verdict 符合 AC-8 的测试。
+  退出码 0。其中包含 14 条固定候选 verdict 与上表一致的测试，以及 AC-7、AC-9、AC-10 的自动化断言。`test_qa_fact_eval.py` 中 `irrelevant-only` 的预期不得再锁成误放行。
 
-- **AC-10** 重试次数可验证：新增或扩展单测，对 `lodging-800`（或另一条本 PR 应拦截的固定错误候选）走与评测相同的固定候选装配，断言 `generate_answer` 执行 2 次（首次 + 1 次重试），最终 `validation.fallback` 为 true，正文为现有抽取式兜底或无法确认提示。
+- **AC-18** 前端与 SSE 契约未改：  
+  `git diff origin/main -- frontend backend/src/api/admin/public.py`  
+  输出为空。`MAX_GENERATION_RETRIES` 仍为 1。未传 `--local-dataset` 时，`cd backend && uv run python -m worker.evaluation --help` 仍描述原 LangSmith 评测入口。本 PR 的 diff 不包含 `.devflow/project.yaml` 所列 `approval_required_paths`。
 
-- **AC-11** 生产链路边界：`git diff origin/main -- frontend backend/src/api/admin/public.py` 为空。`MAX_GENERATION_RETRIES` 仍为 1。未传 `--local-dataset` 时，`cd backend && uv run python -m worker.evaluation --help` 仍描述原 LangSmith 评测入口。本 PR 的 diff 不包含 `.devflow/project.yaml` 所列 `approval_required_paths`。
+- **AC-19** 后端静态检查：`cd backend && uv run ruff check . && uv run ruff format --check .` 退出码 0。
 
-- **AC-12** 后端静态检查：`cd backend && uv run ruff check . && uv run ruff format --check .` 退出码 0。
+- **AC-20** 仓库约定命令：`cd backend && uv run pytest` 退出码 0；`cd backend && uv run ruff check . && uv run ruff format --check . && cd ../frontend && npm run lint && npm run typecheck` 退出码 0；`cd frontend && npm run build` 退出码 0。
 
-- **AC-13** 仓库约定命令：`cd backend && uv run pytest` 退出码 0；`cd backend && uv run ruff check . && uv run ruff format --check . && cd ../frontend && npm run lint && npm run typecheck` 退出码 0；`cd frontend && npm run build` 退出码 0。
+- **AC-21**（post-merge）本 PR 合入 `main` 后，在 `main` 工作区用 AC-13 同一命令重跑固定候选，各条 `verdict` 与合入前 `after-fixed.md` 一致。before 与 after-pr2 报告继续留作对照，不必重跑，除非 after 与它们的 id 无法对齐。
 
-- **AC-14**（post-merge）本 PR 合入 `main` 后，在 `main` 工作区用 AC-6 同一命令重跑固定候选，各条 `verdict` 与合入前 `after-pr2-fixed.md` 一致。PR1 的 AC-10 已在 `main`（`9b984eb`）验证通过，before 基线继续作为对照，不必重跑 before 命令，除非 after 报告与 before 无法对齐 id。
+## 已知限制
+
+- 高风险只看问题是否命中词表。未配置自定义词表时，不含默认关键词的制度问题按低风险处理，生成仍可能在校验前流出 `token`，也不调用裁判。
+- 规则已判定失败的答案不会再交给裁判改判为通过。PR2 遗留中的审批同义误拦、组合条款/页码编号误拦仍可能误拦正确说法。
+- 固定候选的裁判三态由替身给出，证明的是编排、回退与 verdict，不是真实模型的语义准确率。真实模型表现只记录在 live-agent 报告中。
+- 本机若无 `RAG_MODEL_CONFIG`，after 的真实生成节与 before 一样跳过。
 
 ## 待确认问题
 
-无。5 条口径、3 个 PR 拆分、本 PR 的规则范围与「irrelevant-only 不强制本 PR 改为正确拒答」已按 Issue 评论和派发任务写入上文。若协调者要求本 PR 必须把 `irrelevant-only` 做成正确拒答，需要先补充可判定的规则口径，再改 AC-8 的计数。
+无。5 条口径与 3 个 PR 拆分已按 Issue 评论定稿。本 PR 将 `ui` 标为 false，理由见文首。若需求方要求必须改「思考中…」为校验中提示，或要求本 PR 修掉 PR2 的两条规则误拦，需要先改本 spec 再进入 plan。

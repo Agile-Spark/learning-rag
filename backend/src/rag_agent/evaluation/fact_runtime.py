@@ -18,8 +18,16 @@ from rag_agent.config import Settings
 from rag_agent.evaluation.fact_samples import FactSample
 from rag_agent.model_gateway.chat import ChatClient
 from rag_agent.models.schemas import ChatMessage, ChatResult, Usage
+from rag_agent.rag.generation.risk import DEFAULT_HIGH_RISK_KEYWORDS
+from rag_agent.rag.generation.semantic_judge import JUDGE_MARKER
 
 _FAST_ROUTE_JSON = json.dumps({"intent": "knowledge_qa", "needs_plan": False}, ensure_ascii=False)
+
+FIXED_JUDGE_VERDICTS = {
+    "lodging-paraphrase": "supported",
+    "lodging-synonym": "supported",
+    "irrelevant-only": "insufficient",
+}
 
 
 @dataclass
@@ -44,6 +52,9 @@ def offline_settings() -> Settings:
         agent_rerank=False,
         agent_evidence_threshold=0.6,
         model_config_path=None,
+        high_risk_keywords=DEFAULT_HIGH_RISK_KEYWORDS,
+        judge_model="",
+        judge_timeout_seconds=20,
     )
 
 
@@ -101,8 +112,18 @@ class OfflineDocs:
 class FixedCandidateChat:
     """固定候选聊天替身：快路由走 Standard 链，作答注入 candidate_answer。"""
 
-    def __init__(self, candidate_answer: str) -> None:
+    def __init__(
+        self,
+        candidate_answer: str,
+        *,
+        judge_verdict: str = "supported",
+        sample_id: str = "",
+    ) -> None:
         self.candidate_answer = candidate_answer
+        self.judge_verdict = judge_verdict
+        self.sample_id = sample_id
+        self.judge_calls = 0
+        self.judge_results: list[str] = []
 
     def complete(
         self,
@@ -110,7 +131,16 @@ class FixedCandidateChat:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> ChatResult:
+        if any(JUDGE_MARKER in message.content for message in messages):
+            self.judge_calls += 1
+            payload = json.dumps(
+                {"verdict": self.judge_verdict, "reason": "fixed-candidate"},
+                ensure_ascii=False,
+            )
+            self.judge_results.append(payload)
+            return ChatResult(text=payload, model="fixed-candidate", usage=Usage(8, 4, 12))
         return ChatResult(text=_FAST_ROUTE_JSON, model="fixed-candidate", usage=Usage(8, 4, 12))
 
     def stream(
@@ -142,17 +172,20 @@ def build_offline_runtime(
     *,
     mode: str,
     chat: ChatClient,
+    judge_chat: ChatClient | None = None,
+    settings: Settings | None = None,
 ) -> AgentRuntime:
     @contextmanager
     def open_docs() -> Iterator[OfflineDocs]:
         yield OfflineDocs()
 
     deps = AgentDeps(
-        settings=offline_settings(),
+        settings=settings or offline_settings(),
         search=EvidenceSearch(sample),  # type: ignore[arg-type]
         chat=chat,
         docs=open_docs,  # type: ignore[arg-type]
         rewrite_chat=None,
+        judge_chat=judge_chat,
         reranker=None,
         traces=None,
     )

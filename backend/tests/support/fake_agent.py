@@ -14,6 +14,7 @@ from rag_agent.config import Settings
 from rag_agent.model_gateway.exceptions import ModelUnavailableError
 from rag_agent.models.schemas import ChatMessage, ChatResult, RerankHit, Usage
 from rag_agent.rag.generation.prompts import CHITCHAT_SYSTEM, CLASSIFY_SYSTEM, REWRITE_SYSTEM
+from rag_agent.rag.generation.semantic_judge import JUDGE_MARKER
 
 
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
@@ -83,6 +84,9 @@ class FakeChat:
         classify_error: Exception | None = None,
         stream_error: Exception | None = None,
         chitchat_answers: list[str] | None = None,
+        judge_verdict: str = "supported",
+        judge_text: str | None = None,
+        judge_error: Exception | None = None,
     ) -> None:
         self.intent = intent
         self.needs_plan = needs_plan
@@ -96,8 +100,13 @@ class FakeChat:
         self.chitchat_answers = list(chitchat_answers) if chitchat_answers is not None else None
         self.classify_error = classify_error
         self.stream_error = stream_error
+        self.judge_verdict = judge_verdict
+        self.judge_text = judge_text
+        self.judge_error = judge_error
         self.complete_calls: list[list[ChatMessage]] = []
         self.complete_max_tokens: list[int | None] = []
+        self.complete_timeouts: list[float | None] = []
+        self.judge_calls = 0
         self.stream_calls: list[list[ChatMessage]] = []
 
     def complete(
@@ -106,9 +115,11 @@ class FakeChat:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> ChatResult:
         self.complete_calls.append(messages)
         self.complete_max_tokens.append(max_tokens)
+        self.complete_timeouts.append(timeout)
         system = messages[0].content
         if system in (CLASSIFY_SYSTEM, FAST_ROUTE_SYSTEM):
             if self.classify_error is not None:
@@ -139,6 +150,17 @@ class FakeChat:
         elif system == AGENTIC_SYSTEM:
             decision = self.agentic.pop(0) if self.agentic else {"action": "finish"}
             text = json.dumps(decision, ensure_ascii=False)
+        elif any(JUDGE_MARKER in message.content for message in messages):
+            self.judge_calls += 1
+            if self.judge_error is not None:
+                raise self.judge_error
+            text = (
+                self.judge_text
+                if self.judge_text is not None
+                else json.dumps(
+                    {"verdict": self.judge_verdict, "reason": "fake"}, ensure_ascii=False
+                )
+            )
         else:
             raise AssertionError(f"未预期的 complete 调用：{system[:30]}")
         return ChatResult(text=text, model="fake", usage=Usage(12, 4, 16), finish_reason="stop")
@@ -247,6 +269,7 @@ def make_deps(
     search: FakeSearch | None = None,
     chat: FakeChat | None = None,
     rewrite_chat: FakeChat | None = None,
+    judge_chat: FakeChat | None = None,
     reranker: FakeReranker | None = None,
     traces: FakeTraces | None = None,
     docs: FakeDocs | None = None,
@@ -263,6 +286,7 @@ def make_deps(
         search=search or FakeSearch(),  # type: ignore[arg-type]
         chat=chat or FakeChat(),
         rewrite_chat=rewrite_chat,
+        judge_chat=judge_chat,
         docs=open_docs,  # type: ignore[arg-type]
         reranker=reranker,
         traces=traces,  # type: ignore[arg-type]

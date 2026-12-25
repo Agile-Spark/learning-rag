@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from rag_agent.config import ConfigError, load_settings
+from rag_agent.rag.generation.risk import DEFAULT_HIGH_RISK_KEYWORDS, is_high_risk
 
 
 @pytest.fixture(autouse=True)
@@ -38,6 +39,9 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "RAG_EMBEDDING_MODEL",
         "RAG_CHAT_MODEL",
         "RAG_REWRITE_MODEL",
+        "RAG_JUDGE_MODEL",
+        "RAG_JUDGE_TIMEOUT_SECONDS",
+        "RAG_HIGH_RISK_KEYWORDS",
         "RAG_RERANK_MODEL",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -298,6 +302,95 @@ def test_rewrite_model_defaults_to_following_the_chat_model(
     assert load_settings().rewrite_model == ""
     monkeypatch.setenv("RAG_REWRITE_MODEL", "  rewrite-fast ")
     assert load_settings().rewrite_model == "rewrite-fast"
+
+
+def test_high_risk_keywords_default_cover_required_terms(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    settings = load_settings()
+    required = {
+        "审批",
+        "批准",
+        "报销",
+        "资格",
+        "义务",
+        "例外",
+        "金额",
+        "比例",
+        "期限",
+        "否定",
+        "不得",
+        "不能",
+        "不可以",
+        "住宿费",
+        "上限",
+        "下限",
+        "公积金",
+        "试用期",
+        "请假",
+        "加班",
+        "工资",
+        "工作日",
+        "自然日",
+        "补贴",
+        "年假",
+    }
+    assert required <= set(settings.high_risk_keywords)
+    assert settings.high_risk_keywords == DEFAULT_HIGH_RISK_KEYWORDS
+
+
+def test_high_risk_keywords_env_replaces_default_and_restores(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RAG_HIGH_RISK_KEYWORDS", " 住宿费 , 报销 ,, ")
+    assert load_settings().high_risk_keywords == ("住宿费", "报销")
+    for blank in ("", "   ", ",,,"):
+        monkeypatch.setenv("RAG_HIGH_RISK_KEYWORDS", blank)
+        assert load_settings().high_risk_keywords == DEFAULT_HIGH_RISK_KEYWORDS
+
+    monkeypatch.setenv("RAG_HIGH_RISK_KEYWORDS", "住宿费")
+    narrow = load_settings().high_risk_keywords
+    assert not is_high_risk("公积金缴存比例是多少？", narrow)
+    monkeypatch.delenv("RAG_HIGH_RISK_KEYWORDS")
+    restored = load_settings().high_risk_keywords
+    assert is_high_risk("公积金缴存比例是多少？", restored)
+
+
+def test_judge_model_and_timeout_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    settings = load_settings()
+    assert settings.judge_model == ""
+    assert settings.judge_timeout_seconds == 20
+
+    monkeypatch.setenv("RAG_JUDGE_MODEL", "  judge-fast ")
+    monkeypatch.setenv("RAG_JUDGE_TIMEOUT_SECONDS", " 0.5 ")
+    settings = load_settings()
+    assert settings.judge_model == "judge-fast"
+    assert settings.judge_timeout_seconds == 0.5
+
+    monkeypatch.setenv("RAG_JUDGE_MODEL", "   ")
+    monkeypatch.setenv("RAG_JUDGE_TIMEOUT_SECONDS", "  ")
+    settings = load_settings()
+    assert settings.judge_model == ""
+    assert settings.judge_timeout_seconds == 20
+
+    for bad in ("0", "-1", "abc", "nan", "inf"):
+        monkeypatch.setenv("RAG_JUDGE_TIMEOUT_SECONDS", bad)
+        with pytest.raises(ConfigError, match="RAG_JUDGE_TIMEOUT_SECONDS"):
+            load_settings()
+
+
+def test_env_example_documents_high_risk_and_judge_variables() -> None:
+    env_example = Path(__file__).resolve().parents[2] / ".env.example"
+    text = env_example.read_text(encoding="utf-8")
+    for name in (
+        "RAG_HIGH_RISK_KEYWORDS",
+        "RAG_JUDGE_MODEL",
+        "RAG_JUDGE_TIMEOUT_SECONDS",
+    ):
+        assert name in text
 
 
 def test_litellm_provider_requires_model_config(

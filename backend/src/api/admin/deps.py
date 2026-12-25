@@ -123,6 +123,11 @@ def default_rewrite_chat(settings: Settings) -> ChatClient:
     return shared_gateway(settings).chat(settings.rewrite_model)
 
 
+def default_judge_chat(settings: Settings) -> ChatClient:
+    """语义裁判专用模型（RAG_JUDGE_MODEL）；与聊天模型共用同一个 Router。"""
+    return shared_gateway(settings).chat(settings.judge_model)
+
+
 def default_reranker(settings: Settings) -> RerankClient:
     return shared_gateway(settings).reranker()
 
@@ -163,12 +168,14 @@ def get_agent(request: Request) -> AgentRuntime:
                 rewrite_chat = (
                     app.state.rewrite_chat_factory(settings) if settings.rewrite_model else None
                 )
+                judge_chat = default_judge_chat(settings) if settings.judge_model else None
                 reranker = app.state.reranker_factory(settings) if settings.agent_rerank else None
                 deps = AgentDeps(
                     settings=settings,
                     search=get_search_service(request),
                     chat=chat,
                     rewrite_chat=rewrite_chat,
+                    judge_chat=judge_chat,
                     docs=lambda: open_documents(settings),
                     reranker=reranker,
                     traces=TraceStore(settings.database_url, settings.schema),

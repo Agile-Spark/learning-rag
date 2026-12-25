@@ -9,7 +9,9 @@ from rag_agent.agent.state import AgentState, history_of
 from rag_agent.agent.tracing import emit, traced, with_usage
 from rag_agent.rag.generation.context import assemble_context as build_context
 from rag_agent.rag.generation.context import extractive_fallback
-from rag_agent.rag.generation.prompts import FALLBACK_HEADER, build_qa_messages
+from rag_agent.rag.generation.prompts import FALLBACK_HEADER, build_qa_messages, is_refusal
+from rag_agent.rag.generation.risk import is_high_risk
+from rag_agent.rag.generation.semantic_judge import run_semantic_judge
 from rag_agent.rag.generation.validation import validate_answer as check_answer
 
 MAX_GENERATION_RETRIES = 1
@@ -27,6 +29,8 @@ _ISSUE_HINTS = {
     "negation_flip": "不得把原文的禁止或否定改成可以或允许。",
     "missing_condition": "原文要求的批准等必要条件必须保留。",
     "scope_mismatch": "结论必须针对所引条款的适用对象，不要把其他制度的数量或许可套过来。",
+    "semantic_contradiction": "所引原文与回答的关键结论矛盾，请按原文改正。",
+    "semantic_insufficient": "所引原文不足以回答该问题，不要用无关条款作答。",
 }
 
 
@@ -63,7 +67,7 @@ def _coverage_note(state: AgentState) -> str:
 
 def make_generate_answer(deps: AgentDeps):
     def summarize(update: dict[str, Any]) -> dict[str, Any]:
-        return {"answer_chars": len(update["answer"])}
+        return {"answer_chars": len(update["answer"]), "high_risk": bool(update.get("high_risk"))}
 
     @traced(
         "generate_answer",
@@ -75,6 +79,7 @@ def make_generate_answer(deps: AgentDeps):
         },
     )
     def generate(state: AgentState) -> dict[str, Any]:
+        high_risk = is_high_risk(state.get("question", ""), deps.settings.high_risk_keywords)
         if state.get("retry_count", 0):
             emit({"type": "reset"})
         history = history_of(state)
@@ -89,9 +94,10 @@ def make_generate_answer(deps: AgentDeps):
         stream = deps.chat.stream(messages, temperature=0.1)
         for delta in stream:
             parts.append(delta)
-            emit({"type": "token", "text": delta})
+            if not high_risk:
+                emit({"type": "token", "text": delta})
         return with_usage(
-            {"answer": "".join(parts)},
+            {"answer": "".join(parts), "high_risk": high_risk},
             model=stream.model,
             usage=stream.usage,
             estimated=stream.estimated,
@@ -100,26 +106,115 @@ def make_generate_answer(deps: AgentDeps):
     return generate
 
 
-@traced(
-    "validate_answer",
-    lambda u: {
-        "passed": u["validation_result"]["passed"],
-        "issues": u["validation_result"]["issues"],
-        "warnings": u["validation_result"]["warnings"],
-    },
-    inputs=lambda s: {
-        "answer_chars": len(s.get("answer", "")),
-        "citations": len(s.get("citations", [])),
-    },
-)
-def validate_answer(state: AgentState) -> dict[str, Any]:
-    result = check_answer(
-        state.get("answer", ""),
-        state.get("citations", []),
-        state.get("context", ""),
-        require_citation=True,
+def _validate_summary(update: dict[str, Any]) -> dict[str, Any]:
+    validation = update["validation_result"]
+    summary = {
+        "passed": validation["passed"],
+        "issues": validation["issues"],
+        "warnings": validation["warnings"],
+    }
+    if "semantic_verdict" in validation:
+        summary["semantic_verdict"] = validation["semantic_verdict"]
+    return summary
+
+
+def make_validate_answer(deps: AgentDeps):
+    @traced(
+        "validate_answer",
+        _validate_summary,
+        inputs=lambda s: {
+            "answer_chars": len(s.get("answer", "")),
+            "citations": len(s.get("citations", [])),
+        },
     )
-    return {"validation_result": result}
+    def validate_answer(state: AgentState) -> dict[str, Any]:
+        result = check_answer(
+            state.get("answer", ""),
+            state.get("citations", []),
+            state.get("context", ""),
+            require_citation=True,
+        )
+        if not result["passed"]:
+            return {"validation_result": result}
+        if not state.get("high_risk"):
+            return {"validation_result": result}
+        answer = state.get("answer", "")
+        if is_refusal(answer):
+            return {"validation_result": result}
+        outcome = run_semantic_judge(
+            deps.judge_chat or deps.chat,
+            question=state.get("question", ""),
+            answer=answer,
+            citations=state.get("citations", []),
+            cited=list(result.get("cited") or []),
+            timeout=deps.settings.judge_timeout_seconds,
+        )
+        if outcome.status == "supported":
+            return {"validation_result": {**result, "semantic_verdict": "supported"}}
+        if outcome.status == "contradicted":
+            return {
+                "validation_result": {
+                    **result,
+                    "passed": False,
+                    "issues": [*result.get("issues", []), "semantic_contradiction"],
+                    "semantic_verdict": "contradicted",
+                }
+            }
+        if outcome.status == "insufficient":
+            return {
+                "validation_result": {
+                    **result,
+                    "passed": False,
+                    "issues": [*result.get("issues", []), "semantic_insufficient"],
+                    "semantic_verdict": "insufficient",
+                }
+            }
+        return {
+            "validation_result": {
+                **result,
+                "passed": False,
+                "issues": [*result.get("issues", []), "semantic_unavailable"],
+                "judge_unavailable": True,
+                "semantic_verdict": "unavailable",
+            }
+        }
+
+    return validate_answer
+
+
+def _fallback_citations(state: AgentState) -> list[dict[str, Any]]:
+    citations = state.get("citations", [])
+    if not state.get("high_risk"):
+        return citations
+    # 高风险兜底只列候选实际引用的有效条文，避免把无关条款（如其他制度的数字）当成依据；
+    # 候选没有有效引用时仍列出全部检索原文。
+    cited = set()
+    for raw in state.get("validation_result", {}).get("cited") or []:
+        try:
+            cited.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    picked = [item for item in citations if item.get("index") in cited]
+    return picked or citations
+
+
+def _fallback_update(state: AgentState, retry: int) -> dict[str, Any]:
+    all_citations = state.get("citations", [])
+    citations = _fallback_citations(state)
+    answer = extractive_fallback(citations, FALLBACK_HEADER) if citations else EMPTY_FALLBACK
+    emit({"type": "reset"})
+    emit({"type": "token", "text": answer})
+    # 兜底正文沿用 state.citations 的原始编号，二次校验必须对照完整列表，
+    # 否则只引 [2] / [1][3] 时会被误判为 invalid_citation，引用列表被清空。
+    fallback_check = check_answer(
+        answer, all_citations, state.get("context", ""), require_citation=False
+    )
+    return {
+        "next_action": "fallback",
+        "retry_count": retry,
+        "answer": answer,
+        "validation_result": {**fallback_check, "fallback": True},
+    }
 
 
 @traced(
@@ -132,20 +227,13 @@ def validate_answer(state: AgentState) -> dict[str, Any]:
 )
 def quality_gate(state: AgentState) -> dict[str, Any]:
     retry = state.get("retry_count", 0)
-    if state.get("validation_result", {}).get("passed"):
+    validation = state.get("validation_result", {})
+    if validation.get("passed"):
+        if state.get("high_risk"):
+            emit({"type": "token", "text": state.get("answer", "")})
         return {"next_action": "finish", "retry_count": retry}
+    if validation.get("judge_unavailable"):
+        return _fallback_update(state, retry)
     if retry < MAX_GENERATION_RETRIES:
         return {"next_action": "regenerate", "retry_count": retry + 1}
-    citations = state.get("citations", [])
-    answer = extractive_fallback(citations, FALLBACK_HEADER) if citations else EMPTY_FALLBACK
-    emit({"type": "reset"})
-    emit({"type": "token", "text": answer})
-    fallback_check = check_answer(
-        answer, citations, state.get("context", ""), require_citation=False
-    )
-    return {
-        "next_action": "fallback",
-        "retry_count": retry,
-        "answer": answer,
-        "validation_result": {**fallback_check, "fallback": True},
-    }
+    return _fallback_update(state, retry)

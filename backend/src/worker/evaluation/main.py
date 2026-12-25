@@ -87,6 +87,7 @@ def build_runtime(settings: Settings, gateway: ModelGateway) -> tuple[AgentRunti
         search=search,
         chat=gateway.chat(),
         rewrite_chat=gateway.chat(settings.rewrite_model) if settings.rewrite_model else None,
+        judge_chat=gateway.chat(settings.judge_model) if settings.judge_model else None,
         docs=open_docs,
         reranker=gateway.reranker() if settings.agent_rerank else None,
         traces=TraceStore(settings.database_url, settings.schema),

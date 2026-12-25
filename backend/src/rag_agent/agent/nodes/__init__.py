@@ -10,8 +10,8 @@ from rag_agent.agent.nodes.agentic import make_execute_agentic
 from rag_agent.agent.nodes.answer import (
     assemble_context,
     make_generate_answer,
+    make_validate_answer,
     quality_gate,
-    validate_answer,
 )
 from rag_agent.agent.nodes.bypass import make_reply_chitchat, reply_fixed
 from rag_agent.agent.nodes.finish import format_response, make_persist_trace
@@ -50,7 +50,7 @@ def build_nodes(deps: AgentDeps) -> dict[str, Node]:
         "reply_fixed": reply_fixed,
         "assemble_context": assemble_context,
         "generate_answer": make_generate_answer(deps),
-        "validate_answer": validate_answer,
+        "validate_answer": make_validate_answer(deps),
         "quality_gate": quality_gate,
         "format_response": format_response,
         "persist_trace": make_persist_trace(deps),

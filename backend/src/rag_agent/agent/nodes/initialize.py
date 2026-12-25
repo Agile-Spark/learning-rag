@@ -67,6 +67,7 @@ def initialize(state: AgentState) -> dict[str, Any]:
         "context": "",
         "citations": [],
         "answer": "",
+        "high_risk": False,
         "validation_result": {},
         "retry_count": 0,
         "retrieval_retry": 0,
