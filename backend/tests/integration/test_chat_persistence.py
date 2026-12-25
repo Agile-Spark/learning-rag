@@ -6,6 +6,7 @@ import asyncio
 import gc
 import json
 import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, TypedDict
@@ -24,7 +25,7 @@ from tests.integration.conftest import (
     BrowserClient,
     InlineWorker,
 )
-from tests.support.fake_agent import FakeChat, make_deps, unavailable
+from tests.support.fake_agent import FakeChat, FakeSearch, make_deps, unavailable
 from tests.support.fake_embedder import FakeEmbedder
 from tests.support.pdfs import make_pdf
 
@@ -37,6 +38,7 @@ from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import Settings
 from rag_agent.identity.bootstrap import bootstrap_admin
 from rag_agent.infrastructure.db.connect import connect
+from rag_agent.observability.traces import TraceStore
 
 pytestmark = pytest.mark.integration
 
@@ -285,6 +287,74 @@ def test_postgres_put_count_with_exit_durability(bootstrapped: Settings, tmp_pat
         assert counting.put_count <= 2
         assert counting.write_count == 0
         assert len(runtime.history(personal_thread_id("write-amp"))) == 2
+    finally:
+        runtime.close()
+
+
+# ---- Standard 并行检索反序完成 ----
+
+
+class DelayedStandardSearch(FakeSearch):
+    """让 dense 晚于 sparse 完成，验证 Standard 并行检索的轨迹顺序一致。"""
+
+    def __init__(self, *, dense_delay: float) -> None:
+        super().__init__()
+        self._dense_delay = dense_delay
+        self.completed: list[str] = []
+
+    def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        time.sleep(self._dense_delay)
+        hits = super().dense(query, top_k)
+        self.completed.append("dense")
+        return hits
+
+    def sparse(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        hits = super().sparse(query, top_k)
+        self.completed.append("sparse")
+        return hits
+
+
+def test_postgres_standard_parallel_retrieval_trace_order_is_consistent(
+    bootstrapped: Settings, tmp_path: Path
+) -> None:
+    search = DelayedStandardSearch(dense_delay=0.15)
+    traces = TraceStore(bootstrapped.database_url, bootstrapped.schema)
+    pool, saver = open_checkpointer(bootstrapped.database_url, bootstrapped.schema)
+    runtime = AgentRuntime(
+        make_deps(
+            tmp_path,
+            chat=FakeChat(),
+            search=search,
+            traces=traces,
+            database_url=bootstrapped.database_url,
+            schema=bootstrapped.schema,
+        ),
+        saver,
+        pool=pool,
+    )
+    try:
+        chat = AuthorizedChat(
+            user_id="u1",
+            session_id="standard-parallel",
+            thread_id=personal_thread_id("standard-parallel"),
+            request_id="r-standard-parallel",
+            kind="personal",
+        )
+        events = list(runtime.stream_chat(RULE_QUESTION, chat))
+        assert events[-1]["event"] == "done"
+        steps = [event["data"] for event in events if event["event"] == "node"]
+        trace = runtime._graph.get_state({"configurable": {"thread_id": chat.thread_id}}).values[
+            "trace"
+        ]
+        with connect(bootstrapped.database_url) as conn:
+            row = conn.execute(
+                f'SELECT steps FROM "{bootstrapped.schema}".agent_traces WHERE trace_id = %s',
+                (events[-1]["data"]["trace_id"],),
+            ).fetchone()
+        assert row is not None
+        assert search.completed == ["sparse", "dense"]
+        assert [step["node"] for step in steps][3:5] == ["dense_retrieval", "sparse_retrieval"]
+        assert steps == trace == row[0]
     finally:
         runtime.close()
 

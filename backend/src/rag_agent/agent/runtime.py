@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 GRAPH_RECURSION_LIMIT = 64
 GRAPH_MAX_CONCURRENCY = 4
 _SUBGRAPH_NODES = frozenset({"execute_agentic", "execute_adaptive"})
-# Send 并行的同批步骤在 trace.input 中携带原动作下标，用于统一排序口径。
+# 并行执行的同批步骤（Adaptive Send 动作、Standard 双路检索）在 trace.input 中携带顺序下标。
 _PARALLEL_ORDER_KEY = "order"
 
 
@@ -104,8 +104,8 @@ class AgentRuntime:
         response: dict[str, Any] = {}
         trace_id = ""
         trace_record: dict[str, Any] | None = None
-        # 并行 Send 的更新按完成顺序到达 stream，父图 reducer 按任务顺序合并；
-        # 按 trace.input 里的动作 order 缓冲同批步骤，保证 node 事件与 steps 和父状态一致。
+        # 并行步骤的更新按完成顺序到达 stream，父图 reducer 按任务顺序合并；
+        # 按 trace.input 里的 order 缓冲同批步骤，保证 node 事件与 steps 和父状态一致。
         pending: dict[tuple[str, ...], list[tuple[int, str, dict[str, Any]]]] = {}
 
         def emit_update(node: str, update: dict[str, Any]) -> list[dict[str, Any]]:

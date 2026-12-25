@@ -1680,6 +1680,79 @@ class DelayedQuerySearch(FakeSearch):
         return [dict(hit) for hit in self._by_query.get(query, [])]
 
 
+class DelayedRouteSearch(FakeSearch):
+    """按路由延迟返回，用于制造 Standard 并行检索的反序完成。"""
+
+    def __init__(self, *, dense_delay: float = 0.0, sparse_delay: float = 0.0) -> None:
+        super().__init__()
+        self._delays = {"dense": dense_delay, "sparse": sparse_delay}
+        self.completed: list[str] = []
+
+    def _delayed(self, kind: str, query: str, top_k: int) -> list[dict[str, Any]]:
+        delay = self._delays[kind]
+        if delay:
+            time.sleep(delay)
+        hits = super().dense(query, top_k) if kind == "dense" else super().sparse(query, top_k)
+        self.completed.append(kind)
+        return hits
+
+    def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        return self._delayed("dense", query, top_k)
+
+    def sparse(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        return self._delayed("sparse", query, top_k)
+
+
+def test_standard_parallel_retrieval_order_matches_when_dense_finishes_last(
+    tmp_path: Path,
+) -> None:
+    traces = FakeTraces()
+    search = DelayedRouteSearch(dense_delay=0.15)
+    runtime = _runtime(tmp_path, search=search, traces=traces)
+    session_id = "s-standard-parallel-order"
+    events = _run(runtime, "迟到怎么处理？", session_id=session_id)
+
+    assert search.completed == ["sparse", "dense"]
+    steps = [e["data"] for e in events if e["event"] == "node"]
+    trace = runtime._graph.get_state(
+        {"configurable": {"thread_id": personal_thread_id(session_id)}}
+    ).values["trace"]
+    saved = traces.saved[0]["steps"]
+    assert [step["node"] for step in steps] == STANDARD_PATH
+    assert steps == trace == saved
+
+
+class FailingDenseSearch(DelayedRouteSearch):
+    def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        time.sleep(self._delays["dense"])
+        self.completed.append("dense-error")
+        raise RuntimeError("boom")
+
+
+def test_standard_parallel_retrieval_failure_keeps_completed_branch_before_error(
+    tmp_path: Path,
+) -> None:
+    traces = FakeTraces()
+    search = FailingDenseSearch(dense_delay=0.15)
+    runtime = _runtime(tmp_path, search=search, traces=traces)
+    events = _run(runtime, "迟到怎么处理？", session_id="s-standard-parallel-error")
+
+    assert search.completed == ["sparse", "dense-error"]
+    assert events[-1] == {
+        "event": "error",
+        "data": {"code": "internal", "message": "服务内部错误，请稍后重试。"},
+    }
+    steps = [e["data"] for e in events if e["event"] == "node"]
+    assert [step["node"] for step in steps] == [
+        "initialize",
+        "fast_route",
+        "prepare_standard",
+        "sparse_retrieval",
+    ]
+    saved = traces.saved[0]
+    assert saved["status"] == "error" and saved["steps"] == steps
+
+
 def test_parallel_adaptive_steps_stream_and_saved_order_match_parent_state(
     tmp_path: Path,
 ) -> None:

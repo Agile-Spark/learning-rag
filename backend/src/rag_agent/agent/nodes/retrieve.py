@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from langgraph.runtime import Runtime
@@ -14,6 +15,10 @@ from rag_agent.agent.tools.filters import apply_filters
 from rag_agent.agent.tracing import degraded, traced
 from rag_agent.model_gateway.exceptions import ModelGatewayError
 from rag_agent.rag.retrieval.search import fuse_hits
+
+# 两路检索在主图同一批并行执行，按图上的任务顺序标号，供 runtime 统一 node 事件与落库顺序。
+_DENSE_ORDER = 0
+_SPARSE_ORDER = 1
 
 
 def _filter_hits(hits: list[dict[str, Any]], filters: dict[str, Any]) -> list[dict[str, Any]]:
@@ -35,12 +40,16 @@ def _top(hits: list[dict[str, Any]], key: str) -> float | None:
     return round(float(hits[0][key]), 4) if hits else None
 
 
-def _retrieval_input(state: AgentState) -> dict[str, Any]:
-    return {
-        "query": _retrieval_config(state).get("query", ""),
-        "candidate_k": _candidate_k(state),
-        "filtered": bool(state.get("filters")),
-    }
+def _retrieval_input(order: int) -> Callable[[AgentState], dict[str, Any]]:
+    def describe(state: AgentState) -> dict[str, Any]:
+        return {
+            "order": order,
+            "query": _retrieval_config(state).get("query", ""),
+            "candidate_k": _candidate_k(state),
+            "filtered": bool(state.get("filters")),
+        }
+
+    return describe
 
 
 @traced(
@@ -49,7 +58,7 @@ def _retrieval_input(state: AgentState) -> dict[str, Any]:
         "hits": len(u["vector_results"]),
         "top_score": _top(u["vector_results"], "vector_score"),
     },
-    inputs=_retrieval_input,
+    inputs=_retrieval_input(_DENSE_ORDER),
 )
 def dense_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
@@ -63,7 +72,7 @@ def dense_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str,
         "hits": len(u["keyword_results"]),
         "top_score": _top(u["keyword_results"], "bm25_score"),
     },
-    inputs=_retrieval_input,
+    inputs=_retrieval_input(_SPARSE_ORDER),
 )
 def sparse_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
