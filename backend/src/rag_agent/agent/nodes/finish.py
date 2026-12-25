@@ -28,6 +28,7 @@ def format_response(state: AgentState) -> dict[str, Any]:
         step["node"] for step in state.get("trace", []) if step.get("status") == "degraded"
     ]
     answer = state.get("answer", "")
+    audit = state.get("evidence_audit") or {}
     response = {
         "answer": answer,
         "citations": citations,
@@ -42,9 +43,20 @@ def format_response(state: AgentState) -> dict[str, Any]:
         "task": (state.get("need") or {}).get("task", ""),
         "evidence_kind": (state.get("need") or {}).get("evidence_kind", ""),
         "partial": bool(state.get("partial")),
+        "coverage_gaps": list(state.get("coverage_gaps") or []),
         "rewritten_query": state.get("rewritten_query", ""),
         "evidence_score": state.get("evidence_score", 0.0),
         "evidence_sufficient": state.get("evidence_sufficient", False),
+        # 取证审计（相关性 / 条件覆盖 / 冲突 / 取证预算）只在内部响应里，公开投影会裁掉。
+        "evidence_audit": {
+            "verdict": audit.get("verdict", ""),
+            "covered": audit.get("covered", []),
+            "missing": audit.get("missing", []),
+            "covered_evidence": audit.get("covered_evidence", []),
+            "conflicts": audit.get("conflicts", []),
+            "attempts": audit.get("attempts", 0),
+            "max_attempts": audit.get("max_attempts", 0),
+        },
         "validation": {
             "passed": validation.get("passed", False),
             "issues": validation.get("issues", []),

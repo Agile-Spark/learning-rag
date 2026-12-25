@@ -64,6 +64,7 @@ def initialize(state: AgentState) -> dict[str, Any]:
         "reranked_results": [],
         "evidence_score": 0.0,
         "evidence_sufficient": False,
+        "evidence_audit": {},
         "context": "",
         "citations": [],
         "answer": "",

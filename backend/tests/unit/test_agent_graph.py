@@ -21,7 +21,7 @@ from tests.support.fake_agent import (
 from rag_agent.agent.authorized import AuthorizedChat, personal_thread_id
 from rag_agent.agent.nodes.answer import EMPTY_FALLBACK, quality_gate
 from rag_agent.agent.planning.prompts import PLAN_SYSTEM
-from rag_agent.agent.planning.types import CHITCHAT_FALLBACK
+from rag_agent.agent.planning.types import CHITCHAT_FALLBACK, MAX_STANDARD_RETRIES
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.rag.generation.prompts import FALLBACK_HEADER, NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY
 
@@ -754,3 +754,176 @@ def test_pr2_leftovers_blocked_by_semantic_judge(
     assert response["answer"] != candidate
     assert candidate not in response["answer"]
     assert candidate not in _tokens(events)
+
+
+# ---- 证据审计：QA-03 判断检索证据是否足以支持回答 ----
+
+TOPICAL_ONLY_EVIDENCE = "考勤管理制度：员工应按时到岗，迟到由考勤系统自动记录，记录仅用于考勤统计。"
+LODGING_EVIDENCE = "员工出差住宿费每日上限为 500 元，未经批准不得报销。"
+LODGING_QUESTION = "员工去北京出差住宿费每天多少？"
+
+
+def _dense_calls(search: FakeSearch) -> list[str]:
+    return [query for kind, query, _ in search.queries if kind == "dense"]
+
+
+def _plan(**overrides: Any) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "rewritten_query": "员工出差住宿费每日上限是多少？",
+        "task": "lookup",
+        "evidence_kind": "passages",
+        "constraints": [],
+        "actions": [{"type": "search_passages", "query": "员工出差住宿费每日上限是多少？"}],
+        "signals": {"underspecified": False},
+    }
+    plan.update(overrides)
+    return plan
+
+
+def test_topical_only_evidence_produces_no_definite_answer(tmp_path: Path) -> None:
+    search = FakeSearch(dense=[make_hit(1, vector=0.86, text=TOPICAL_ONLY_EVIDENCE)], sparse=[])
+    chat = FakeChat()
+    events = _run(_runtime(tmp_path, chat=chat, search=search), "迟到超过30分钟怎么处理？")
+
+    response = _done(events)["response"]
+    assert response["answer"] == NO_EVIDENCE_REPLY
+    assert response["evidence_sufficient"] is False
+    assert response["citations"] == [] and response["contexts"] == []
+    assert response["evidence_audit"]["verdict"] == "topical_only"
+    assert response["evidence_audit"]["covered_evidence"] == []
+    assert "generate_answer" not in _nodes(events) and chat.stream_calls == []
+    # 取证次数不超过配置预算：首次 + 一次重试
+    assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
+
+
+def test_fixed_evidence_sample_answers_and_records_covered_evidence(tmp_path: Path) -> None:
+    hits = [
+        make_hit(1, vector=0.9, text=LODGING_EVIDENCE),
+        make_hit(2, vector=0.82, text="市内交通补贴每日上限为 800 元，凭票据报销。"),
+    ]
+    plan = _plan(
+        rewritten_query="员工出差住宿费每日上限是多少？",
+        constraints=["住宿费", "未经批准不得报销"],
+    )
+    chat = FakeChat(
+        needs_plan=True,
+        plan=plan,
+        answers=["员工出差住宿费每日上限为 500 元，未经批准不得报销 [1]。"],
+    )
+    search = FakeSearch(dense=hits, sparse=[])
+    events = _run(_runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？")
+
+    response = _done(events)["response"]
+    audit = response["evidence_audit"]
+    assert response["answer"] == "员工出差住宿费每日上限为 500 元，未经批准不得报销 [1]。"
+    assert [c["index"] for c in response["citations"]] == [1]
+    assert response["partial"] is False and audit["verdict"] == "sufficient"
+    assert audit["covered"] == ["住宿费", "未经批准不得报销"] and audit["missing"] == []
+    assert {item["title"] for item in audit["covered_evidence"]} == {"制度1", "制度2"}
+    assert audit["attempts"] == 1 and audit["max_attempts"] == MAX_STANDARD_RETRIES + 1
+    assert len(_dense_calls(search)) == 1
+
+
+def test_missing_condition_answers_partially_and_points_out_the_gap(tmp_path: Path) -> None:
+    plan = _plan(
+        rewritten_query=LODGING_QUESTION,
+        constraints=["住宿费", "北京"],
+        actions=[{"type": "search_passages", "query": LODGING_QUESTION}],
+    )
+    chat = FakeChat(
+        needs_plan=True,
+        plan=plan,
+        answers=["员工出差住宿费每日上限为 500 元 [1]，北京地区的规定资料中没有提到。"],
+    )
+    search = FakeSearch(dense=[make_hit(1, vector=0.9, text=LODGING_EVIDENCE)], sparse=[])
+    events = _run(_runtime(tmp_path, chat=chat, search=search), "住宿费怎么算？")
+
+    response = _done(events)["response"]
+    audit = response["evidence_audit"]
+    assert response["partial"] is True
+    assert audit["verdict"] == "partial" and audit["covered"] == ["住宿费"]
+    assert audit["missing"] == ["北京"]
+    assert response["coverage_gaps"] == ["北京"]
+    # 缺口写进生成提示词，回答里也保留了未覆盖说明
+    assert "北京" in chat.stream_calls[0][0].content
+    assert "资料中没有提到" in response["answer"]
+    assert [c["index"] for c in response["citations"]] == [1]
+    # 先在预算内补一次取证，预算用完后才部分回答
+    assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
+
+
+def test_conflicting_evidence_clarifies_instead_of_answering(tmp_path: Path) -> None:
+    hits = [
+        make_hit(1, text="员工出差住宿费每日上限为 500 元。"),
+        make_hit(2, text="员工出差住宿费每日上限为 800 元。"),
+    ]
+    chat = FakeChat()
+    search = FakeSearch(dense=hits, sparse=[])
+    events = _run(_runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？")
+
+    response = _done(events)["response"]
+    audit = response["evidence_audit"]
+    assert audit["verdict"] == "conflicting" and audit["conflicts"]
+    assert "500" in response["answer"] and "800" in response["answer"]
+    assert "请确认" in response["answer"] and "制度1" in response["answer"]
+    assert response["citations"] == [] and chat.stream_calls == []
+    assert "generate_answer" not in _nodes(events)
+    assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
+
+
+def test_adaptive_path_records_evidence_audit(tmp_path: Path) -> None:
+    plan = _plan(
+        mode="adaptive",
+        constraints=["住宿费"],
+        actions=[{"type": "search_passages", "query": "员工出差住宿费每日上限是多少？"}],
+    )
+    chat = FakeChat(
+        needs_plan=True,
+        plan=plan,
+        answers=["员工出差住宿费每日上限为 500 元 [1]。"],
+    )
+    search = FakeSearch(dense=[make_hit(1, vector=0.9, text=LODGING_EVIDENCE)], sparse=[])
+    events = _run(_runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？")
+
+    response = _done(events)["response"]
+    assert response["mode"] == "adaptive"
+    assert response["evidence_audit"]["covered"] == ["住宿费"]
+    assert response["evidence_audit"]["verdict"] == "sufficient"
+    assert response["evidence_sufficient"] is True
+
+
+def test_adaptive_missing_lane_is_recorded_as_partial_gap(tmp_path: Path) -> None:
+    docs = FakeDocs(
+        documents=[
+            {
+                "doc_id": "doc1",
+                "title": "制度1",
+                "category": "",
+                "status": "ok",
+                "chunk_count": 1,
+            }
+        ]
+    )
+    plan = _plan(
+        mode="adaptive",
+        actions=[
+            {"type": "search_in_docs", "query": "住宿费上限", "titles": ["制度1"]},
+            {"type": "search_in_docs", "query": "补贴上限", "titles": ["不存在的制度"]},
+        ],
+    )
+    chat = FakeChat(
+        needs_plan=True,
+        plan=plan,
+        answers=["员工出差住宿费每日上限为 500 元 [1]。"],
+    )
+    search = FakeSearch(dense=[make_hit(1, vector=0.9, text=LODGING_EVIDENCE)], sparse=[])
+    events = _run(
+        _runtime(tmp_path, chat=chat, search=search, docs=docs),
+        "员工出差住宿费每日上限是多少？",
+    )
+
+    response = _done(events)["response"]
+    assert response["mode"] == "adaptive"
+    assert response["partial"] is True and response["evidence_sufficient"] is True
+    assert response["coverage_gaps"] == ["补贴上限"]
+    assert "补贴上限" in chat.stream_calls[0][0].content

@@ -1,0 +1,225 @@
+"""证据审计：相关性、结论形态、关键条件覆盖、冲突状态与下一步动作。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from tests.support.fake_agent import make_hit
+
+from rag_agent.agent.evidence_audit import (
+    answer_kinds,
+    audit_evidence,
+    bears_conclusion,
+    clarify_reply,
+    gap_labels,
+    key_conditions,
+)
+
+THRESHOLD = 0.6
+TOPICAL_ONLY = "考勤管理制度：员工应按时到岗，迟到由考勤系统自动记录，记录仅用于考勤统计。"
+LODGING_500 = "员工出差住宿费每日上限为 500 元，未经批准不得报销。"
+
+
+def _hit(n: int = 1, **kwargs: Any) -> dict[str, Any]:
+    kwargs.setdefault("vector", 0.9)
+    return make_hit(n, **kwargs)
+
+
+def _audit(hits: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+    question = kwargs.pop("question", "迟到怎么处理？")
+    kwargs.setdefault("threshold", THRESHOLD)
+    return audit_evidence(question, hits, **kwargs)
+
+
+# ---- AC-1：同主题但不含结论的片段不产生确定答案 ----
+
+
+def test_answer_kinds_follows_what_the_question_asks() -> None:
+    assert answer_kinds("住宿费每日上限是多少？") == ("quantity",)
+    assert "permission" in answer_kinds("未经批准可以报销住宿费吗？")
+    assert "procedure" in answer_kinds("迟到超过30分钟怎么处理？")
+    assert answer_kinds("迟到怎么处理？") == ("procedure",)
+
+
+def test_topical_chunk_without_conclusion_is_not_answer_evidence() -> None:
+    audit = _audit([_hit(text=TOPICAL_ONLY)], question="迟到超过30分钟怎么处理？")
+
+    # 相关性阈值是过得去的，缺的是「结论」这一层证据。
+    assert audit["sufficient"] is True
+    assert audit["verdict"] == "topical_only"
+    assert audit["next_action"] == "refuse"
+    assert audit["covered_evidence"] == []
+
+
+def test_conclusive_chunk_counts_as_answer_evidence() -> None:
+    audit = _audit([_hit()], question="迟到超过30分钟怎么处理？")
+
+    assert audit["verdict"] == "sufficient"
+    assert audit["next_action"] == "continue"
+    assert [item["chunk_id"] for item in audit["covered_evidence"]] == ["doc1:0"]
+
+
+def test_bears_conclusion_ignores_pure_scope_statements() -> None:
+    kinds = answer_kinds("迟到超过30分钟怎么处理？")
+    assert bears_conclusion({"text": TOPICAL_ONLY}, kinds) is False
+    assert bears_conclusion({"text": "迟到超过30分钟按旷工半天处理。"}, kinds) is True
+    # 适用范围是「适用哪些人」的结论；对流程问题也按「有规范表述」保守放行。
+    assert bears_conclusion({"text": "本制度适用于全体员工。"}, ("scope",)) is True
+    assert bears_conclusion({"text": "本制度适用于全体员工。"}, kinds) is True
+    # 文档清单命中本身就是「有哪些文件」的答案。
+    assert bears_conclusion({"chunk_id": "doc1:meta", "text": "文档标题：考勤制度"}, ()) is True
+
+
+def test_topical_only_retries_within_budget_then_refuses() -> None:
+    first = _audit([_hit(text=TOPICAL_ONLY)], question="迟到怎么处理？", attempts=1, max_attempts=2)
+    assert first["next_action"] == "retry" and first["budget_left"] is True
+
+    last = _audit([_hit(text=TOPICAL_ONLY)], question="迟到怎么处理？", attempts=2, max_attempts=2)
+    assert last["next_action"] == "refuse" and last["budget_left"] is False
+
+
+# ---- AC-2：条件覆盖、冲突与取证预算 ----
+
+
+def test_full_evidence_sample_is_answerable_with_all_conditions_covered() -> None:
+    hits = [_hit(text=LODGING_500), _hit(2, text="市内交通补贴每日上限为 800 元，凭票据报销。")]
+    audit = _audit(
+        hits,
+        question="员工出差住宿费每日上限是多少？未经批准可以报销吗？",
+        conditions=["住宿费", "未经批准不得报销"],
+    )
+
+    assert audit["verdict"] == "sufficient"
+    assert audit["covered"] == ["住宿费", "未经批准不得报销"]
+    assert audit["missing"] == [] and audit["conflicts"] == [] and audit["gaps"] == []
+    assert len(audit["covered_evidence"]) == 2
+
+
+def test_missing_condition_retries_then_answers_partially() -> None:
+    hits = [_hit(text=LODGING_500)]
+    question = "员工去北京出差住宿费每天多少？"
+
+    first = _audit(
+        hits, question=question, conditions=["住宿费", "北京"], attempts=1, max_attempts=2
+    )
+    assert first["verdict"] == "partial" and first["next_action"] == "retry"
+
+    last = _audit(
+        hits, question=question, conditions=["住宿费", "北京"], attempts=2, max_attempts=2
+    )
+    assert last["verdict"] == "partial" and last["next_action"] == "continue"
+    assert last["covered"] == ["住宿费"] and last["missing"] == ["北京"]
+    assert gap_labels(last) == ["北京"]
+
+
+def test_numeric_conflict_between_near_identical_claims() -> None:
+    hits = [
+        _hit(text=LODGING_500),
+        _hit(2, text="员工出差住宿费每日上限为 800 元，未经批准不得报销。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？", attempts=2, max_attempts=2)
+
+    assert audit["verdict"] == "conflicting"
+    assert audit["next_action"] == "clarify"
+    assert [item["kind"] for item in audit["conflicts"]] == ["number"]
+    assert "500元" in audit["conflicts"][0]["summary"]
+    assert "800元" in audit["conflicts"][0]["summary"]
+
+
+def test_different_subjects_are_not_a_conflict() -> None:
+    hits = [_hit(text=LODGING_500), _hit(2, text="市内交通补贴每日上限为 800 元，凭票据报销。")]
+    audit = _audit(hits, question="住宿费和市内交通补贴每日上限是多少？")
+
+    assert audit["conflicts"] == [] and audit["verdict"] == "sufficient"
+
+
+def test_polarity_conflict_is_detected() -> None:
+    hits = [
+        _hit(text="员工出差未经批准不得报销住宿费。"),
+        _hit(2, text="员工出差未经批准可以报销住宿费。"),
+    ]
+    audit = _audit(hits, question="员工出差未经批准可以报销住宿费吗？", attempts=2, max_attempts=2)
+
+    assert audit["verdict"] == "conflicting"
+    assert audit["conflicts"][0]["kind"] == "polarity"
+
+
+def test_conflict_retries_within_budget_before_clarifying() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="员工出差住宿费每日上限为 800 元。"),
+    ]
+    question = "员工出差住宿费每日上限是多少？"
+
+    first = _audit(hits, question=question, attempts=1, max_attempts=2)
+    assert first["next_action"] == "retry"
+    last = _audit(hits, question=question, attempts=2, max_attempts=2)
+    assert last["next_action"] == "clarify"
+
+
+def test_clarify_reply_points_out_the_gap_and_asks_back() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为 500 元。"),
+        _hit(2, text="员工出差住宿费每日上限为 800 元。"),
+    ]
+    audit = _audit(
+        hits,
+        question="员工出差住宿费每日上限是多少？",
+        conditions=["住宿费", "北京"],
+        attempts=2,
+        max_attempts=2,
+    )
+    text = clarify_reply(audit)
+
+    assert "500" in text and "800" in text
+    assert "制度1" in text and "制度2" in text
+    assert "北京" in text
+    assert "请确认" in text and text.endswith("？")
+    assert gap_labels(audit) == ["北京", "证据冲突（制度1、制度2）"]
+
+
+def test_weak_relevance_refuses_without_budget() -> None:
+    hits = [_hit(vector=0.2, bm25=None, text=LODGING_500)]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？", attempts=2, max_attempts=2)
+
+    assert audit["verdict"] == "no_evidence"
+    assert audit["next_action"] == "refuse"
+
+
+def test_underspecified_question_asks_for_clarification_instead_of_refusing() -> None:
+    hits = [_hit(vector=0.2, bm25=None, text=LODGING_500)]
+    audit = _audit(
+        hits,
+        question="住宿费怎么算？",
+        attempts=2,
+        max_attempts=2,
+        underspecified=True,
+    )
+
+    assert audit["next_action"] == "clarify"
+    text = clarify_reply(audit)
+    assert "冲突" not in text
+    assert "请补充" in text and text.endswith("？")
+
+
+def test_budget_is_reused_and_never_extended() -> None:
+    hits = [_hit(text=TOPICAL_ONLY)]
+    audit = _audit(hits, question="迟到怎么处理？", attempts=3, max_attempts=2)
+
+    assert audit["budget_left"] is False
+    assert audit["attempts"] == 3 and audit["max_attempts"] == 2
+    assert audit["next_action"] == "refuse"
+
+
+@pytest.mark.parametrize(
+    ("need", "expected"),
+    [
+        ({"constraints": ["北京", "住宿费"], "targets": []}, ["北京", "住宿费"]),
+        ({"constraints": [], "targets": ["考勤管理制度"]}, ["考勤管理制度"]),
+        ({"constraints": ["北京", "北京"], "targets": ["北京"]}, ["北京"]),
+        ({}, []),
+    ],
+)
+def test_key_conditions_come_from_plan_need(need: dict[str, Any], expected: list[str]) -> None:
+    assert key_conditions(need) == expected

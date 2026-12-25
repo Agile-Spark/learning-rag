@@ -27,7 +27,7 @@ def after_standard(state: AgentState) -> str:
     action = state.get("next_action")
     if action == "retry_retrieval":
         return "prepare_standard"
-    if action == "refuse":
+    if action in ("refuse", "clarify"):
         return "reply_fixed"
     return "assemble_context"
 
@@ -36,13 +36,14 @@ def after_adaptive(state: AgentState) -> str:
     action = state.get("next_action")
     if action == "retry_missing":
         return "execute_adaptive"
-    if action == "refuse":
+    if action in ("refuse", "clarify"):
         return "reply_fixed"
     return "assemble_context"
 
 
 def after_agentic(state: AgentState) -> str:
-    return "reply_fixed" if state.get("next_action") == "refuse" else "assemble_context"
+    action = state.get("next_action")
+    return "reply_fixed" if action in ("refuse", "clarify") else "assemble_context"
 
 
 def after_gate(state: AgentState) -> str:
