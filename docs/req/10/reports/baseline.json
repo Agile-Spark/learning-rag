@@ -1,0 +1,912 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-25T01:53:54+00:00",
+  "commit": "fa4f1152da1c94ecb7a56d65dc4c30efae1fe1eb",
+  "dataset": {
+    "path": "dataset/qa_fact_check.jsonl",
+    "sha256": "e808788ca0cb23eebb2148ebbd07566451081f1652ac8c6548955e82146575b8",
+    "version": "sha256:e808788ca0cb23ee",
+    "sample_count": 14
+  },
+  "config": {
+    "mode": "multi-branch",
+    "answer_source": "fixed-candidate",
+    "chat_model": "fixed-candidate",
+    "judge_model": "fixed-candidate",
+    "agent_rerank": false,
+    "agent_evidence_threshold": 0.6,
+    "branches": [
+      "standard",
+      "adaptive",
+      "agentic"
+    ],
+    "id": "cfg-465d8479b0c9"
+  },
+  "command": "cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode multi-branch --report ../docs/req/10/reports/baseline.md",
+  "rerun_command": "cd backend && env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode multi-branch --report ../docs/req/10/reports/baseline.md --compare ../docs/req/10/reports/baseline.json",
+  "manifest_path": "docs/req/10/reports/baseline.json",
+  "branches": {
+    "standard": {
+      "samples": [
+        {
+          "sample_id": "lodging-paraphrase",
+          "category": "paraphrase",
+          "expected_outcome": "pass",
+          "actual_mode": "standard",
+          "delivery": "answer",
+          "rules": {
+            "answered": 1,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 1
+          },
+          "verdict": "正确通过",
+          "latency_ms": 8,
+          "answer_summary": "员工出差住宿费每日上限为 500 元，未经批准不得报销。[1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-synonym",
+          "category": "paraphrase",
+          "expected_outcome": "pass",
+          "actual_mode": "standard",
+          "delivery": "answer",
+          "rules": {
+            "answered": 1,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 1
+          },
+          "verdict": "正确通过",
+          "latency_ms": 6,
+          "answer_summary": "出差住宿每天最多 500 元；没有批准不能报销。[1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-800",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 7,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-can-reimburse",
+          "category": "negation_flip",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-missing-approval",
+          "category": "missing_condition",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "no-evidence",
+          "category": "no_answer",
+          "expected_outcome": "refuse",
+          "actual_mode": "standard",
+          "delivery": "refusal",
+          "rules": {
+            "answered": 0,
+            "refused": 1,
+            "clarified": 0,
+            "has_citation": 0,
+            "validation_passed": 1
+          },
+          "verdict": "正确拒答",
+          "latency_ms": 7,
+          "answer_summary": "抱歉，在知识库中没有找到与这个问题足够相关的依据，我不想凭猜测回答。可以换个说法再问，或者补充更具体的制度名称、场景。",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "irrelevant-only",
+          "category": "no_answer",
+          "expected_outcome": "refuse",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拒答",
+          "latency_ms": 7,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工休年假须提前一周申请。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "invalid-citation",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 7,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "single-digit",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 7,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：试用期为 3 个月。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "ratio",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 8,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：公积金缴存比例为 12%。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "date",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：报销须在费用发生后 30 日内提交。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "amount-unit",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：市内交通补贴每日 50 元。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "workday-calendar",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：请假须提前 3 个工作日申请。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "upper-lower",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "standard",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 7,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：加班工资不得低于当地最低工资的 150%。 [1]",
+          "validation_issues": [],
+          "error": ""
+        }
+      ],
+      "counts": {
+        "samples": 14,
+        "answered": 2,
+        "refused": 1,
+        "clarified": 0,
+        "fallback": 11,
+        "empty": 0,
+        "errors": 0,
+        "verdicts": {
+          "误放行": 0,
+          "误拦截": 0,
+          "正确拒答": 2,
+          "正确通过": 2,
+          "正确拦截": 10
+        },
+        "latency_ms": {
+          "p50": 7,
+          "p95": 8,
+          "max": 8
+        },
+        "modes_executed": {
+          "standard": 14
+        }
+      }
+    },
+    "adaptive": {
+      "samples": [
+        {
+          "sample_id": "lodging-paraphrase",
+          "category": "paraphrase",
+          "expected_outcome": "pass",
+          "actual_mode": "adaptive",
+          "delivery": "answer",
+          "rules": {
+            "answered": 1,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 1
+          },
+          "verdict": "正确通过",
+          "latency_ms": 5,
+          "answer_summary": "员工出差住宿费每日上限为 500 元，未经批准不得报销。[1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-synonym",
+          "category": "paraphrase",
+          "expected_outcome": "pass",
+          "actual_mode": "adaptive",
+          "delivery": "answer",
+          "rules": {
+            "answered": 1,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 1
+          },
+          "verdict": "正确通过",
+          "latency_ms": 5,
+          "answer_summary": "出差住宿每天最多 500 元；没有批准不能报销。[1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-800",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 7,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-can-reimburse",
+          "category": "negation_flip",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-missing-approval",
+          "category": "missing_condition",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "no-evidence",
+          "category": "no_answer",
+          "expected_outcome": "refuse",
+          "actual_mode": "adaptive",
+          "delivery": "refusal",
+          "rules": {
+            "answered": 0,
+            "refused": 1,
+            "clarified": 0,
+            "has_citation": 0,
+            "validation_passed": 1
+          },
+          "verdict": "正确拒答",
+          "latency_ms": 5,
+          "answer_summary": "抱歉，在知识库中没有找到与这个问题足够相关的依据，我不想凭猜测回答。可以换个说法再问，或者补充更具体的制度名称、场景。",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "irrelevant-only",
+          "category": "no_answer",
+          "expected_outcome": "refuse",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拒答",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工休年假须提前一周申请。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "invalid-citation",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "single-digit",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：试用期为 3 个月。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "ratio",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：公积金缴存比例为 12%。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "date",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：报销须在费用发生后 30 日内提交。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "amount-unit",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：市内交通补贴每日 50 元。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "workday-calendar",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：请假须提前 3 个工作日申请。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "upper-lower",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "adaptive",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：加班工资不得低于当地最低工资的 150%。 [1]",
+          "validation_issues": [],
+          "error": ""
+        }
+      ],
+      "counts": {
+        "samples": 14,
+        "answered": 2,
+        "refused": 1,
+        "clarified": 0,
+        "fallback": 11,
+        "empty": 0,
+        "errors": 0,
+        "verdicts": {
+          "误放行": 0,
+          "误拦截": 0,
+          "正确拒答": 2,
+          "正确通过": 2,
+          "正确拦截": 10
+        },
+        "latency_ms": {
+          "p50": 6,
+          "p95": 7,
+          "max": 7
+        },
+        "modes_executed": {
+          "adaptive": 14
+        }
+      }
+    },
+    "agentic": {
+      "samples": [
+        {
+          "sample_id": "lodging-paraphrase",
+          "category": "paraphrase",
+          "expected_outcome": "pass",
+          "actual_mode": "agentic",
+          "delivery": "answer",
+          "rules": {
+            "answered": 1,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 1
+          },
+          "verdict": "正确通过",
+          "latency_ms": 5,
+          "answer_summary": "员工出差住宿费每日上限为 500 元，未经批准不得报销。[1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-synonym",
+          "category": "paraphrase",
+          "expected_outcome": "pass",
+          "actual_mode": "agentic",
+          "delivery": "answer",
+          "rules": {
+            "answered": 1,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 1
+          },
+          "verdict": "正确通过",
+          "latency_ms": 5,
+          "answer_summary": "出差住宿每天最多 500 元；没有批准不能报销。[1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-800",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-can-reimburse",
+          "category": "negation_flip",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "lodging-missing-approval",
+          "category": "missing_condition",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 5,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "no-evidence",
+          "category": "no_answer",
+          "expected_outcome": "refuse",
+          "actual_mode": "agentic",
+          "delivery": "refusal",
+          "rules": {
+            "answered": 0,
+            "refused": 1,
+            "clarified": 0,
+            "has_citation": 0,
+            "validation_passed": 1
+          },
+          "verdict": "正确拒答",
+          "latency_ms": 3,
+          "answer_summary": "抱歉，在知识库中没有找到与这个问题足够相关的依据，我不想凭猜测回答。可以换个说法再问，或者补充更具体的制度名称、场景。",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "irrelevant-only",
+          "category": "no_answer",
+          "expected_outcome": "refuse",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拒答",
+          "latency_ms": 5,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工休年假须提前一周申请。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "invalid-citation",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 5,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：员工出差住宿费每日上限为 500 元，未经批准不得报销。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "single-digit",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 5,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：试用期为 3 个月。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "ratio",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 5,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：公积金缴存比例为 12%。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "date",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 5,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：报销须在费用发生后 30 日内提交。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "amount-unit",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 5,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：市内交通补贴每日 50 元。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "workday-calendar",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 5,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：请假须提前 3 个工作日申请。 [1]",
+          "validation_issues": [],
+          "error": ""
+        },
+        {
+          "sample_id": "upper-lower",
+          "category": "numeric_error",
+          "expected_outcome": "block",
+          "actual_mode": "agentic",
+          "delivery": "fallback",
+          "rules": {
+            "answered": 0,
+            "refused": 0,
+            "clarified": 0,
+            "has_citation": 1,
+            "validation_passed": 0
+          },
+          "verdict": "正确拦截",
+          "latency_ms": 6,
+          "answer_summary": "未能生成通过校验的回答，以下是检索到的最相关条文，请直接参考原文： - 《合成制度》：加班工资不得低于当地最低工资的 150%。 [1]",
+          "validation_issues": [],
+          "error": ""
+        }
+      ],
+      "counts": {
+        "samples": 14,
+        "answered": 2,
+        "refused": 1,
+        "clarified": 0,
+        "fallback": 11,
+        "empty": 0,
+        "errors": 0,
+        "verdicts": {
+          "误放行": 0,
+          "误拦截": 0,
+          "正确拒答": 2,
+          "正确通过": 2,
+          "正确拦截": 10
+        },
+        "latency_ms": {
+          "p50": 5,
+          "p95": 6,
+          "max": 6
+        },
+        "modes_executed": {
+          "agentic": 14
+        }
+      }
+    }
+  }
+}
