@@ -105,13 +105,19 @@ flowchart TD
 
 ## 5. 规则检查与正确性裁判
 
-这三项不调用模型：
+这几项不调用模型：
 
 | 指标 | 记 1 的条件 | 记 0 的条件 |
 |---|---|---|
-| `answered` | 答案非空，且本次问答没有 error | 空答案，或问答报错 |
+| `answered` | 答案非空、本次问答没有 error，且交付类型是真正的回答 | 空答案、问答报错、标准拒答、抽取式兜底或主动澄清 |
+| `refused` | 交付类型是标准拒答（含 `EMPTY_FALLBACK`） | 其他交付类型 |
+| `clarified` | 交付类型是主动澄清问句（「请补充 / 请说明 / 请问」等加问号） | 其他交付类型 |
 | `has_citation` | `citations` 非空 | 没有引用 |
 | `validation_passed` | 校验通过，且没有走原文兜底 | 校验失败，或 fallback |
+
+`answered` 只统计成功回答：标准拒答、抽取式兜底、空回复和问答错误都不计入，拒答另有
+`refused`。过去标准拒答文本也会让 `answered` 拿到 1.0，读回答率时容易把「不知道」当成
+「答出来了」；现在这三类交付分开计量。
 
 `correctness` 用聊天模型（或 `--judge-model`）对照参考答案打 0~1 分。空答案直接 0。裁判只看事实是否一致，不看措辞。`--no-judge` 关闭这项。
 
@@ -264,3 +270,37 @@ uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.json
 ```
 
 固定候选下高风险问题先缓冲正文，规则通过后再调用语义裁判（三态：支持 / 矛盾 / 证据不足），全部通过才补发 `token`。未配置 `RAG_MODEL_CONFIG` 时真实生成命令退出码为 0，并在 `after-live.md` 与 `after.md` 的「真实生成」节写明跳过。改造后汇总与相对 before / after-pr2 的对比见 [after.md](req/8/reports/after.md)。
+
+## 10. 多分支质量基线（QA-02）
+
+`--mode multi-branch` 复用本地事实核验入口，在 `dataset/qa_fact_check.jsonl` 的固定候选答案上
+强制跑三条流水线（`standard` / `adaptive` / `agentic`），不访问 LangSmith、业务库或 BGE-M3：
+
+```bash
+cd backend
+env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl --mode multi-branch --report ../docs/req/10/reports/baseline.md
+```
+
+一次运行写出两份结果：
+
+- Markdown 报告：生成时间、git 提交、配置版本（配置项的哈希）、数据集版本（内容哈希与条数）、
+  完整命令、复跑核对命令，以及每个分支的汇总与逐样本规则得分。
+- 同名 JSON（如 `baseline.json`）：同样的信息按分支、样本结构化保存，供离线核对与对比。
+
+汇总把交付类型分开计量：`成功回答` 只算真正的回答，`拒答`、`澄清`、`兜底`、`错误` 各自计数，
+同时给出误放行、误拦截、正确拒答、正确通过、正确拦截与延迟 P50 / P95。三条流水线的实际执行
+分支记在「分支覆盖」里；若强制分支被降级或没跑到，报告会直接标出。
+
+基线固定候选答案，只验证三条流水线的路由、取证、生成与校验是否正常执行；真实生成仍用
+`--mode live-agent`。同一命令复跑后用 `--compare` 读取既有 JSON 核对规则得分：
+
+```bash
+cd backend
+env -u LANGSMITH_API_KEY uv run python -m worker.evaluation --local-dataset ../dataset/qa_fact_check.jsonl \
+  --mode multi-branch --report /tmp/baseline-rerun.md \
+  --compare ../docs/req/10/reports/baseline.json
+```
+
+核对只比较 `answered` / `refused` / `clarified` / `has_citation` / `validation_passed`、
+交付类型、实际分支与 verdict；延迟与答案正文不参与。完全一致时退出码 0；有差异时打印
+`分支 | 样本 id | 字段 | 基线 | 本次` 的表并以 1 退出，评分差异可以直接定位到样本。

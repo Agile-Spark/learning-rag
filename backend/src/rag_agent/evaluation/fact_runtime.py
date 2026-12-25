@@ -38,6 +38,8 @@ class SampleRun:
     intent: str = ""
     evidence_sufficient: bool = False
     error: str = ""
+    mode: str = ""
+    latency_ms: int = 0
 
 
 def offline_settings() -> Settings:
@@ -205,6 +207,8 @@ def run_sample(runtime: AgentRuntime, sample: FactSample) -> SampleRun:
                 run.validation = dict(response.get("validation") or {})
                 run.intent = str(response.get("intent", ""))
                 run.evidence_sufficient = bool(response.get("evidence_sufficient"))
+                run.mode = str(response.get("mode", ""))
+                run.latency_ms = int(data.get("latency_ms") or 0)
             elif event["event"] == "error":
                 run.error = str(data.get("code", "error"))
                 run.answer = f"{data.get('code', '')}: {data.get('message', '')}".strip(": ")

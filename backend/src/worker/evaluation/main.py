@@ -13,8 +13,10 @@
 
 数据集默认 kb_qa_testset_100：输入字段 `Inputs`（问题），参考答案字段 `Reference Outputs`。
 也可用 --local-dataset 对仓库内 JSONL 做离线事实核验（固定候选或真实生成），此时不访问 LangSmith。
+--mode multi-branch 在固定候选答案上强制跑 standard / adaptive / agentic 三条流水线，输出多分支
+质量基线（Markdown + JSON）；--compare 读取既有基线 JSON，核对规则得分并按分支与样本 id 列出差异。
 评估器：
-  - answered / has_citation / validation_passed：不需要模型的规则检查；
+  - answered / refused / clarified / has_citation / validation_passed：不需要模型的规则检查；
   - correctness：用聊天模型（或 --judge-model）对照参考答案打 0~1 分（--no-judge 关闭）；
   - RAGAS：faithfulness / answer_relevancy / context_precision / context_recall / answer_correctness
     （--no-ragas 关闭）。同一实验里和规则检查一起看，做组合验证。
@@ -41,8 +43,10 @@ from rag_agent.evaluation import (
     Score,
     answered,
     build_ragas_metrics,
+    clarified,
     has_citation,
     judge_correctness,
+    refused,
     score_ragas_metric,
     validation_passed,
 )
@@ -183,6 +187,14 @@ def validation_passed_eval(outputs: dict[str, Any]) -> dict[str, Any]:
     return _feedback(validation_passed(outputs.get("validation")))
 
 
+def refused_eval(outputs: dict[str, Any]) -> dict[str, Any]:
+    return _feedback(refused(str(outputs.get("answer", "")), str(outputs.get("error", ""))))
+
+
+def clarified_eval(outputs: dict[str, Any]) -> dict[str, Any]:
+    return _feedback(clarified(str(outputs.get("answer", "")), str(outputs.get("error", ""))))
+
+
 def make_correctness(judge: ChatClient):
     def correctness(
         inputs: dict[str, Any], outputs: dict[str, Any], reference_outputs: dict[str, Any]
@@ -247,6 +259,9 @@ def main(argv: list[str] | None = None) -> int:
         "--report", default="", help="本地评测报告路径（仅 --local-dataset 时需要）"
     )
     parser.add_argument("--summary", default="", help="可选，汇总 before.md 的路径")
+    parser.add_argument(
+        "--compare", default="", help="多分支基线复跑核对：读取既有基线 JSON 并定位差异"
+    )
     args = parser.parse_args(argv)
     try:
         select_examples(
@@ -264,10 +279,12 @@ def main(argv: list[str] | None = None) -> int:
     if env_file:
         load_dotenv(env_file)
     if args.local_dataset:
-        if args.mode not in {"fixed-candidate", "live-agent"}:
-            parser.error("--local-dataset 需要 --mode fixed-candidate 或 live-agent")
+        if args.mode not in {"fixed-candidate", "live-agent", "multi-branch"}:
+            parser.error("--local-dataset 需要 --mode fixed-candidate、live-agent 或 multi-branch")
         if not args.report:
             parser.error("--local-dataset 需要 --report")
+        if args.compare and args.mode != "multi-branch":
+            parser.error("--compare 只用于 --mode multi-branch")
         from worker.evaluation.local import run_local
 
         summary = Path(args.summary) if args.summary else None
@@ -276,12 +293,19 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             report=Path(args.report),
             summary=summary,
+            compare=Path(args.compare) if args.compare else None,
         )
     settings = load_settings()
     gateway = ModelGateway(settings)
     runtime, embedder = build_runtime(settings, gateway)
 
-    evaluators: list[Any] = [answered_eval, has_citation_eval, validation_passed_eval]
+    evaluators: list[Any] = [
+        answered_eval,
+        refused_eval,
+        clarified_eval,
+        has_citation_eval,
+        validation_passed_eval,
+    ]
     if not args.no_judge:
         evaluators.append(make_correctness(gateway.chat(args.judge_model or None)))
     if not args.no_ragas:
