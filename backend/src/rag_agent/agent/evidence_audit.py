@@ -4,15 +4,16 @@
 都调用 `audit_evidence`，用同一套规则回答四个问题：
 
 1. 相关性：沿用 `score_hits` 的阈值，不重复检索。
-2. 可作答证据：命中片段必须给出问题所问的那类结论（数字、许可、适用范围或流程，
-   由 `answer_kinds` 判定）才算 covered evidence；类型命中是硬条件，没有这类结论的
-   片段（「本制度适用于全体员工」这类背景/范围描述）不算证据，也不会用通用词表兜底。
-   一个有命中却没有任何可作答证据的取证一律判不足，不产生确定答案；主题词是否重合
-   只影响判定文案（同主题但无结论 vs 证据不足），不再作为放行条件。问句解析不出
-   结论类型（含英文提问）时只认数字、许可与流程类结论，单靠范围描述不能作答。
+2. 可作答证据：命中片段必须给出问题所问的那类结论才算 covered evidence；类型命中是
+   硬条件，只认「数字值 / 许可与否 / 适用范围 / 处理结果谓语」，不带数值的量词名词
+   和背景描述（「标准由财务部另行制定」「提交备案」）都不算结论。命中的片段还必须与
+   问题主题相关：只要本次有同主题命中，support 就只收同主题片段；全部命中都与问题
+   没有词面重合时（改写 / 英文提问）才退回按结论类型判断，避免把可用证据全判死。
+   文档清单（`:meta`）只在 enumerate / documents 任务里才有结论资格。有命中却没有任何
+   可作答证据时一律判不足，不产生确定答案。
 3. 关键条件覆盖：对照计划里的 constraints / targets，记录哪些条件已有证据、
    哪些仍缺失（缺失时走部分回答，并把缺口写进生成提示词）。
-4. 冲突状态：只有主体与口径（每日 / 每月等）都一致、且整句近似时，才比较数值或
+4. 冲突状态：只有主体、口径（每日 / 每月、上限 / 最高限额）都一致时，才比较数值或
    肯否方向；不同对象（住宿费 / 伙食费）、不同期间（每日 / 每月）的不同数字不算冲突。
 
 根据审计结果给出下一步：预算内继续取证（retry）、部分回答（continue）、
@@ -33,26 +34,45 @@ MAX_CONDITIONS = 8
 MAX_CONFLICTS = 3
 MAX_CONFLICT_HITS = 12
 SNIPPET_CHARS = 48
-# 数值冲突：整句遮掉数字后仍要近似；肯否冲突：剥掉肯否词后要更近似。
-FACT_SIMILARITY = 0.7
+# 肯否冲突：剥掉肯否词后仍要近似。
 POLARITY_SIMILARITY = 0.75
 
 _QUANTITY_ASK = re.compile(
     r"多少|几(?:天|日|小时|分钟|个月|个工作日|次|年|周|成)|多久|多长时间|"
-    r"比例|金额|额度|上限|下限|标准|期限|天数|百分比|单价|费用"
+    r"比例|金额|额度|上限|下限|标准|期限|天数|百分比|单价|费用|"
+    r"怎么算|如何算|怎样算|怎么计算|如何计算|计算|核算|\d"
 )
 _SCOPE_ASK = re.compile(r"适用|哪些人|哪些情形|哪些情况|范围|对象|包括哪些")
 _PERMISSION_ASK = re.compile(r"能不能|可不可以|可以吗|能否|是否可以|允许|行不行|需不需要|用不用")
 _YES_NO_ASK = re.compile(r"吗\s*[？?]?$")
-_PROCEDURE_ASK = re.compile(r"怎么|如何|怎样|流程|步骤|怎么办|处理|办理|审批|提交|报销|申请")
+_PROCEDURE_ASK = re.compile(
+    r"怎么|如何|怎样|流程|步骤|怎么办|处理|办理|审批|提交|报销|申请|"
+    r"算|视为|填写|签字|计发|扣发|发放"
+)
 
 # 中文数字也是数量结论（如「提前一周申请」），只用于判断片段有没有数量型结论。
 _QUANTITY_VALUE_RE = re.compile(
     r"\d+(?:\.\d+)?\s*(?:万元|元|%|个工作日|工作日|自然日|个月|小时|分钟|天|日|倍|次|周|年)"
     r"|[一二三四五六七八九十百两]+(?:个)?(?:工作日|自然日|小时|分钟|天|日|个月|周|年|次|元|倍)"
 )
+_CN_NUMBER_CHARS = "零一二两三四五六七八九十百千万亿"
+_CN_DIGITS = {
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+_CN_SECTIONS = {"万": 10000, "亿": 100000000}
 _UNIT_RE = re.compile(
-    r"(?P<value>\d+(?:\.\d+)?)\s*"
+    rf"(?P<value>\d+(?:\.\d+)?|[{_CN_NUMBER_CHARS}]+)\s*"
     r"(?P<unit>万元|元|%|个工作日|工作日|自然日|个月|小时|分钟|天|日|倍|次|周|年)"
 )
 _UNIT_FAMILY = {
@@ -73,18 +93,6 @@ _UNIT_FAMILY = {
     "年": ("year", 1.0),
 }
 
-_QUANTITY_WORDS = (
-    "上限",
-    "下限",
-    "标准",
-    "不超过",
-    "不低于",
-    "至少",
-    "最多",
-    "比例",
-    "额度",
-    "期限",
-)
 _PERMISSION_WORDS = (
     "可以",
     "允许",
@@ -98,10 +106,9 @@ _PERMISSION_WORDS = (
     "须经",
 )
 _SCOPE_WORDS = ("适用", "包括", "范围", "对象")
-# 只留「答完一个问题」的谓语：泛泛的规范性表述（应当 / 必须 / 须 / 处理）不足以算结论。
+# 只留「答完一个问题」的谓语：泛泛的规范性表述（应当 / 必须 / 须 / 提交 / 办理）与
+# 背景描述都不算结论。
 _PROCEDURE_WORDS = (
-    "按照",
-    "依照",
     "视为",
     "予以",
     "给予",
@@ -119,21 +126,24 @@ _PROCEDURE_WORDS = (
     "暂停",
     "报销",
     "审批",
-    "办理",
-    "提交",
-    "受理",
-    "流程",
-    "步骤",
-    "申请",
-    "执行",
     "发放",
     "归还",
     "计算",
     "结算",
-    "记入",
+    "计发",
+    "签字",
+    "填写",
+    "补发",
+    "退还",
+    "免于",
+    "降级",
+    "辞退",
 )
 # 「按……处理」这类句式是条文结论，单独用正则，避免把「按时到岗」当成结论。
-_PROCEDURE_PATTERN = re.compile(r"按.{0,12}(?:处理|规定|标准|执行|计算|发放|报销|结算|扣除|处罚)")
+_PROCEDURE_PATTERN = re.compile(
+    r"(?:按|依照|按照).{0,12}"
+    r"(?:处理|规定|标准|执行|计算|发放|报销|结算|扣除|处罚|计发|签字|填写)"
+)
 _NEGATION_WORDS = ("不得", "禁止", "不允许", "不可以", "不能", "不予", "严禁")
 _AFFIRM_WORDS = ("可以", "允许", "能够")
 
@@ -159,7 +169,29 @@ _GENERIC_SUBJECT = re.compile(r"^(?:全体员工|员工|职工|公司|企业|本
 # 条号 / 序号同样不属于主体：不同条文写同一对象的不同数字仍然算冲突。
 _LEADING_ARTICLE = re.compile(r"^(?:第\d+条|第\d+款|第\d+页|\d+[.、)）]|[（(]\d+[)）])")
 SUBJECT_WINDOW = 24
-_MASKED_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+# 同一类限额的不同写法（上限 / 最高限额 / 不超过）算同一口径；上限与下限、标准、
+# 超过阈值不是同一口径，不互相比较数值。
+_LIMIT_CLASSES = (
+    (
+        "upper",
+        (
+            "最高限额",
+            "最高限额标准",
+            "上限标准",
+            "上限",
+            "最高",
+            "最多",
+            "不超过",
+            "不得超过",
+            "不高于",
+            "至多",
+            "封顶",
+        ),
+    ),
+    ("lower", ("最低限额", "下限", "最低", "至少", "不低于", "不得低于", "不少于", "最少")),
+    ("standard", ("标准", "基准", "额度", "单价")),
+    ("exceed", ("超过", "高于", "大于", "超出")),
+)
 # 只出现在问题里、本身不携带主题的二字组合，不能当作「同主题」证据。
 _GENERIC_GRAMS = frozenset(
     {
@@ -182,7 +214,6 @@ _GENERIC_GRAMS = frozenset(
         "一下",
         "问题",
         "需要",
-        "处理",
         "哪些",
         "时候",
         "如果",
@@ -222,17 +253,27 @@ def answer_kinds(question: str) -> tuple[str, ...]:
 def conclusion_checks(text: str) -> dict[str, bool]:
     """片段给出了哪几类结论（数字 / 许可 / 适用范围 / 流程）。"""
     return {
-        "quantity": _QUANTITY_VALUE_RE.search(text) is not None or _has(text, _QUANTITY_WORDS),
+        # 数量结论必须落到具体数值：只有「标准 / 期限 / 上限」这类名词不算。
+        "quantity": _QUANTITY_VALUE_RE.search(text) is not None,
         "permission": _has(text, _PERMISSION_WORDS),
         "scope": _has(text, _SCOPE_WORDS),
         "procedure": _has_procedure(text),
     }
 
 
-def bears_conclusion(hit: dict[str, Any], kinds: tuple[str, ...] = ()) -> bool:
+def documents_mode(need: dict[str, Any] | None) -> bool:
+    """计划是在列举文档（enumerate / documents）时才让文档清单命中充当结论。"""
+    need = need or {}
+    return need.get("task") == "enumerate" or need.get("evidence_kind") == "documents"
+
+
+def bears_conclusion(
+    hit: dict[str, Any], kinds: tuple[str, ...] = (), *, allow_meta: bool = False
+) -> bool:
     """片段是否给出了问题所问的那一类结论，而不只是同主题的背景描述。"""
     if str(hit.get("chunk_id", "")).endswith(":meta"):
-        return True  # 文档清单本身就是「有哪些文件」的结论
+        # 文档清单只回答「有哪些文件」，条文问题不能拿标题当结论。
+        return allow_meta
     text = str(hit.get("text") or "")
     if not text.strip():
         return False
@@ -316,11 +357,6 @@ def _similarity(left: str, right: str) -> float:
     return len(a & b) / len(a | b)
 
 
-def _masked(text: str) -> str:
-    """把数字遮掉，只比较句式与限定词，避免数值差异拉低相似度。"""
-    return _normalize(_MASKED_NUMBER.sub("X", text))
-
-
 def _sentences(text: str) -> list[str]:
     return [part for part in _SENTENCE_SPLIT.split(text) if len(_normalize(part)) >= 4]
 
@@ -332,6 +368,7 @@ class _Claim:
     raw: str
     subject: str
     period: str
+    limit: str
 
 
 def _strip_claim_tail(text: str) -> str:
@@ -364,7 +401,42 @@ def _polarity_subject(text: str) -> str:
     """肯否词之前的定语：用来判断两句话说的是不是同一个对象。"""
     positions = [text.find(word) for word in (*_NEGATION_WORDS, *_AFFIRM_WORDS) if word in text]
     cut = min(positions) if positions else len(text)
-    return _strip_claim_tail(_normalize(text[:cut]))
+    return _normalize_condition(_strip_claim_tail(_normalize(text[:cut])))
+
+
+def _chinese_number(token: str) -> float | None:
+    """把「五百 / 三千 / 一百五十」这类中文数字换算成数值。"""
+    total = 0
+    section = 0
+    number = 0
+    for char in token:
+        if char in _CN_DIGITS:
+            number = _CN_DIGITS[char]
+        elif char in _CN_UNITS:
+            unit = _CN_UNITS[char]
+            section += (number or 1) * unit
+            number = 0
+        elif char in _CN_SECTIONS:
+            section += number
+            total += (section or 1) * _CN_SECTIONS[char]
+            section = 0
+            number = 0
+        else:
+            return None
+    return float(total + section + number)
+
+
+def _parse_value(token: str) -> float | None:
+    if re.fullmatch(r"\d+(?:\.\d+)?", token):
+        return float(token)
+    return _chinese_number(token)
+
+
+def _limit_class(window: str) -> str:
+    for name, markers in _LIMIT_CLASSES:
+        if any(marker in window for marker in markers):
+            return name
+    return ""
 
 
 def _claims(sentence: str) -> list[_Claim]:
@@ -373,31 +445,36 @@ def _claims(sentence: str) -> list[_Claim]:
         unit = match.group("unit")
         family, factor = _UNIT_FAMILY[unit]
         before = sentence[: match.start()]
+        window = _normalize(before)[-SUBJECT_WINDOW:]
+        value = _parse_value(match.group("value"))
+        if value is None:
+            continue
         claims.append(
             _Claim(
                 family=family,
-                value=float(match.group("value")) * factor,
-                raw=match.group(0),
-                subject=_strip_claim_tail(_normalize(before)[-SUBJECT_WINDOW:]),
+                value=value * factor,
+                raw=_normalize(match.group(0)),
+                subject=_normalize_condition(_strip_claim_tail(window)),
                 period=_period_of(before),
+                limit=_limit_class(window),
             )
         )
     return claims
 
 
 def _numeric_conflict(left: str, right: str) -> str | None:
-    if _similarity(_masked(left), _masked(right)) < FACT_SIMILARITY:
-        return None
     for claim in _claims(left):
         for other in _claims(right):
             if claim.family != other.family:
                 continue
             if abs(claim.value - other.value) < 1e-6:
                 continue
-            # 只有主体与口径都一致时，数值不同才算冲突。
-            if claim.period != other.period or claim.subject != other.subject:
+            # 只有主体与口径（期间、限额类别）都一致时，数值不同才算冲突。
+            if claim.period != other.period or claim.limit != other.limit:
                 continue
-            return f"{_normalize(claim.raw)} 与 {_normalize(other.raw)} 不一致"
+            if claim.subject != other.subject:
+                continue
+            return f"{claim.raw} 与 {other.raw} 不一致"
     return None
 
 
@@ -422,8 +499,8 @@ def _polarity_conflict(left: str, right: str) -> str | None:
     # 计费期间或主体不同，肯否方向不同不算冲突（例如每日可以报销 / 每月不得报销）。
     if _period_of(left) != _period_of(right):
         return None
-    left_text = _normalize(_strip_polarity(left)).rstrip("。")
-    right_text = _normalize(_strip_polarity(right)).rstrip("。")
+    left_text = _normalize_condition(_normalize(_strip_polarity(left))).rstrip("。")
+    right_text = _normalize_condition(_normalize(_strip_polarity(right))).rstrip("。")
     if left_text != right_text:
         if _similarity(left_text, right_text) < POLARITY_SIMILARITY:
             return None
@@ -535,15 +612,27 @@ def audit_evidence(
     max_attempts: int = 1,
     allow_retry: bool = True,
     underspecified: bool = False,
+    documents: bool = False,
 ) -> dict[str, Any]:
     """审计一次取证的证据，给出判定与下一步动作。"""
     conditions = list(conditions or [])
     relevance, sufficient = score_hits(hits, query=query or question, threshold=threshold)
     kinds = answer_kinds(question)
-    support = [hit for hit in hits if bears_conclusion(hit, kinds)]
+    # 主题关联：只要本次命中里有同主题片段，就只收同主题片段作证据；全部命中都与
+    # 问题没有词面重合时（改写 / 英文提问）才退回按结论类型判断，避免整段误拒。
+    topic_source = question if not query or query == question else f"{question} {query}"
+    topical = any(shares_topic(topic_source, hit) for hit in hits)
+
+    def answerable(hit: dict[str, Any]) -> bool:
+        if not bears_conclusion(hit, kinds, allow_meta=documents):
+            return False
+        if str(hit.get("chunk_id", "")).endswith(":meta"):
+            return documents  # 只有列举文档的任务才把标题清单当结论
+        return True if not topical else shares_topic(topic_source, hit)
+
+    support = [hit for hit in hits if answerable(hit)]
     conflicts = find_conflicts(hits)
     covered, missing = condition_coverage(hits, conditions)
-    topical = any(shares_topic(question, hit) for hit in hits)
     budget_left = allow_retry and attempts < max_attempts
 
     if not hits or not sufficient:

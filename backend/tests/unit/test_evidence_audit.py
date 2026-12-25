@@ -73,8 +73,10 @@ def test_bears_conclusion_requires_the_asked_kind() -> None:
     # 解析不出结论类型（含英文提问）时，只认数字、许可与流程类结论。
     assert bears_conclusion({"text": "本制度适用于全体员工。"}, ()) is False
     assert bears_conclusion({"text": "每日上限为 500 元。"}, ()) is True
-    # 文档清单命中本身就是「有哪些文件」的答案。
-    assert bears_conclusion({"chunk_id": "doc1:meta", "text": "文档标题：考勤制度"}, ()) is True
+    # 文档清单命中只在列举文档时才算答案。
+    meta = {"chunk_id": "doc1:meta", "text": "文档标题：考勤制度"}
+    assert bears_conclusion(meta, ()) is False
+    assert bears_conclusion(meta, (), allow_meta=True) is True
 
 
 # ---- 回归：review 阻塞 1（背景句被当成结论） ----
@@ -391,3 +393,147 @@ def test_same_subject_across_articles_is_still_a_conflict() -> None:
     audit = _audit(hits, question="员工出差住宿费每日上限是多少？")
 
     assert [item["kind"] for item in audit["conflicts"]] == ["number"]
+
+
+# ---- 回归：review 第 2 轮阻塞 1（通用名词/动词被当成结论） ----
+
+VAGUE_CONCLUSIONS = (
+    ("员工出差住宿费每天多少？", "员工出差住宿费标准由财务部另行制定。"),
+    ("迟到超过30分钟怎么处理？", "考勤管理制度：员工迟到由考勤系统自动记录并提交人力资源部备案。"),
+)
+
+
+@pytest.mark.parametrize(("question", "evidence"), VAGUE_CONCLUSIONS)
+def test_vague_evidence_is_not_a_conclusion(question: str, evidence: str) -> None:
+    audit = _audit([_hit(vector=0.86, text=evidence)], question=question)
+
+    assert audit["verdict"] == "topical_only"
+    assert audit["next_action"] == "refuse"
+    assert audit["covered_evidence"] == []
+
+
+def test_quantity_requires_an_actual_value() -> None:
+    assert bears_conclusion({"text": "住宿费标准由财务部另行制定。"}, ("quantity",)) is False
+    assert bears_conclusion({"text": "住宿费上限以文件为准。"}, ("quantity",)) is False
+    assert bears_conclusion({"text": "住宿费每日上限为 500 元。"}, ("quantity",)) is True
+    assert bears_conclusion({"text": "住宿费每日上限为五百元。"}, ("quantity",)) is True
+
+
+# ---- 回归：review 第 2 轮阻塞 2（support 缺主题关联、:meta 无条件算结论） ----
+
+
+def test_off_topic_conclusive_hit_is_not_answer_evidence() -> None:
+    hits = [
+        _hit(text="员工迟到记录不得作为处罚依据。"),
+        _hit(2, text="员工请假须提前提交请假申请。"),
+    ]
+    audit = _audit(hits, question="迟到超过30分钟怎么处理？")
+
+    assert audit["verdict"] == "topical_only"
+    assert audit["covered_evidence"] == []
+
+
+def test_off_topic_conclusion_with_topic_present_is_excluded() -> None:
+    """同主题背景片段存在时，support 只收同主题片段。"""
+    hits = [
+        _hit(text="员工迟到记录不得作为处罚依据。"),
+        _hit(2, text="员工请假须经主管签字。"),
+    ]
+    audit = _audit(hits, question="迟到超过30分钟怎么处理？")
+
+    assert audit["verdict"] == "topical_only"
+    assert audit["covered_evidence"] == []
+
+
+def _meta_hit() -> dict[str, Any]:
+    return {
+        "chunk_id": "d1:meta",
+        "doc_id": "d1",
+        "title": "差旅费管理办法",
+        "category": "现行制度",
+        "chunk_index": 0,
+        "text": "文档标题：差旅费管理办法；类别：现行制度",
+        "metadata": {},
+        "score": 1.0,
+        "vector_rank": 1,
+        "vector_score": 1.0,
+        "bm25_rank": None,
+        "bm25_score": None,
+    }
+
+
+def test_document_meta_only_answers_document_tasks() -> None:
+    lookup = _audit(
+        [_meta_hit()],
+        question="员工出差住宿费每日上限是多少？",
+        attempts=2,
+        max_attempts=2,
+    )
+    assert lookup["verdict"] == "insufficient"
+    assert lookup["next_action"] == "refuse"
+    assert lookup["covered_evidence"] == []
+
+    listing = _audit([_meta_hit()], question="库里有哪些制度？", documents=True)
+    assert listing["verdict"] == "sufficient"
+    assert listing["covered_evidence"][0]["chunk_id"] == "d1:meta"
+
+
+# ---- 回归：review 第 2 轮阻塞 3（等价写法 / 中文数字漏判冲突） ----
+
+EQUIVALENT_CONFLICTS = (
+    ("员工出差住宿费每日上限为 500 元。", "员工出差住宿费用每日上限为 800 元。"),
+    ("员工出差住宿费每日上限为五百元。", "员工出差住宿费每日上限为八百元。"),
+    ("员工出差住宿费每日上限为 500 元。", "员工出差住宿费每日最高限额为 800 元。"),
+)
+
+
+@pytest.mark.parametrize(("left", "right"), EQUIVALENT_CONFLICTS)
+def test_equivalent_wording_still_conflicts(left: str, right: str) -> None:
+    audit = _audit(
+        [_hit(text=left), _hit(2, text=right)],
+        question="员工出差住宿费每日上限是多少？",
+    )
+
+    assert [item["kind"] for item in audit["conflicts"]] == ["number"]
+    assert audit["verdict"] == "conflicting"
+
+
+def test_chinese_numbers_are_compared_numerically() -> None:
+    hits = [
+        _hit(text="员工出差住宿费每日上限为一百五十元。"),
+        _hit(2, text="员工出差住宿费每日上限为 150 元。"),
+    ]
+    audit = _audit(hits, question="员工出差住宿费每日上限是多少？")
+
+    assert audit["conflicts"] == []
+
+
+# ---- 回归：review 第 2 轮阻塞 4（问句类型单一导致证据齐全仍拒答） ----
+
+ANSWERABLE_SAMPLES = (
+    ("迟到超过30分钟算旷工吗？", "迟到超过30分钟视为旷工半天。"),
+    ("住宿费怎么算？", "员工出差住宿费每日上限为 500 元。"),
+    ("病假工资怎么算？", "病假工资按基本工资的 80% 计发。"),
+    ("员工请假怎么办理？", "员工请假需填写请假单并经主管签字。"),
+)
+
+
+@pytest.mark.parametrize(("question", "evidence"), ANSWERABLE_SAMPLES)
+def test_evidence_complete_samples_are_answerable(question: str, evidence: str) -> None:
+    audit = _audit([_hit(text=evidence)], question=question)
+
+    assert audit["verdict"] == "sufficient"
+    assert audit["next_action"] == "continue"
+    assert audit["covered_evidence"] == [
+        {"chunk_id": "doc1:0", "title": "制度1", "article_no": "第1条"}
+    ]
+
+
+def test_answer_kinds_combine_question_features() -> None:
+    assert set(answer_kinds("迟到超过30分钟算旷工吗？")) == {
+        "quantity",
+        "permission",
+        "procedure",
+    }
+    assert "quantity" in answer_kinds("住宿费怎么算？")
+    assert "quantity" in answer_kinds("病假工资怎么算？")

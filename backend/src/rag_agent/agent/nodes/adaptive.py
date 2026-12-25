@@ -7,7 +7,7 @@ from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.evidence import score_hits
-from rag_agent.agent.evidence_audit import audit_evidence, key_conditions
+from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.types import MAX_ADAPTIVE_RETRIES, TOP_K
 from rag_agent.agent.state import AgentState
 from rag_agent.agent.tools.actions import run_action
@@ -105,6 +105,7 @@ def make_evaluate_adaptive(deps: AgentDeps):
             attempts=state.get("adaptive_retry", 0) + 1,
             max_attempts=MAX_ADAPTIVE_RETRIES + 1,
             underspecified=bool((need.get("signals") or {}).get("underspecified")),
+            documents=documents_mode(need),
         )
         verdict = audit["verdict"]
         # 某一路取证没拿到证据时，也要把这个缺口记录下来（旧行为保留 partial）。

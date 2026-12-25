@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
-from rag_agent.agent.evidence_audit import audit_evidence, key_conditions
+from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.types import FILTER_OVERSAMPLE, MAX_CANDIDATES, MAX_STANDARD_RETRIES
 from rag_agent.agent.state import AgentState
 from rag_agent.agent.tools.filters import apply_filters
@@ -162,6 +162,7 @@ def make_evaluate_retrieval(deps: AgentDeps):
             attempts=state.get("retrieval_retry", 0) + 1,
             max_attempts=MAX_STANDARD_RETRIES + 1,
             underspecified=bool((need.get("signals") or {}).get("underspecified")),
+            documents=documents_mode(need),
         )
         action = audit["next_action"]
         update: dict[str, Any] = {

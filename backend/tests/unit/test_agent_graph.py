@@ -983,3 +983,168 @@ def test_different_objects_or_periods_do_not_raise_conflicts(tmp_path: Path) -> 
     assert response["evidence_audit"]["verdict"] == "sufficient"
     assert "generate_answer" in _nodes(events) and "reply_fixed" not in _nodes(events)
     assert response["answer"] == "员工出差住宿费每日上限为 500 元 [1]。"
+
+
+# ---- review 第 2 轮回归：通用名词/背景动词不是结论 ----
+
+VAGUE_EVIDENCE = (
+    ("员工出差住宿费每天多少？", "员工出差住宿费标准由财务部另行制定。"),
+    ("迟到超过30分钟怎么处理？", "考勤管理制度：员工迟到由考勤系统自动记录并提交人力资源部备案。"),
+)
+
+
+@pytest.mark.parametrize(("question", "evidence"), VAGUE_EVIDENCE)
+def test_vague_evidence_does_not_generate_answer(
+    tmp_path: Path, question: str, evidence: str
+) -> None:
+    search = FakeSearch(dense=[make_hit(1, vector=0.86, text=evidence)], sparse=[])
+    chat = FakeChat()
+    events = _run(_runtime(tmp_path, chat=chat, search=search), question)
+
+    response = _done(events)["response"]
+    assert response["answer"] == NO_EVIDENCE_REPLY
+    assert response["evidence_audit"]["covered_evidence"] == []
+    assert chat.stream_calls == [] and "generate_answer" not in _nodes(events)
+
+
+# ---- review 第 2 轮回归：support 必须与问题主题相关、:meta 只在文档任务算证据 ----
+
+
+def test_mixed_background_and_off_topic_evidence_does_not_answer(tmp_path: Path) -> None:
+    hits = [
+        make_hit(1, text="员工迟到记录不得作为处罚依据。"),
+        make_hit(2, text="员工请假须经主管签字。"),
+    ]
+    chat = FakeChat()
+    events = _run(
+        _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[])),
+        "迟到超过30分钟怎么处理？",
+    )
+
+    response = _done(events)["response"]
+    assert response["answer"] == NO_EVIDENCE_REPLY
+    assert response["evidence_audit"]["verdict"] == "topical_only"
+    assert response["evidence_audit"]["covered_evidence"] == []
+    assert chat.stream_calls == []
+
+
+def test_document_meta_alone_does_not_answer_passage_question(tmp_path: Path) -> None:
+    meta = {
+        "chunk_id": "d1:meta",
+        "doc_id": "d1",
+        "title": "差旅费管理办法",
+        "category": "现行制度",
+        "chunk_index": 0,
+        "text": "文档标题：差旅费管理办法；类别：现行制度",
+        "metadata": {},
+        "score": 1.0,
+        "vector_rank": 1,
+        "vector_score": 1.0,
+        "bm25_rank": None,
+        "bm25_score": None,
+    }
+    chat = FakeChat()
+    events = _run(
+        _runtime(tmp_path, chat=chat, search=FakeSearch(dense=[meta], sparse=[])),
+        "员工出差住宿费每日上限是多少？",
+    )
+
+    response = _done(events)["response"]
+    assert response["answer"] == NO_EVIDENCE_REPLY
+    assert response["evidence_audit"]["verdict"] == "insufficient"
+    assert response["evidence_audit"]["covered_evidence"] == []
+    assert chat.stream_calls == []
+
+
+# ---- review 第 2 轮回归：等价写法/中文数字冲突要澄清 ----
+
+
+def test_equivalent_conflicting_wording_clarifies(tmp_path: Path) -> None:
+    hits = [
+        make_hit(1, text="员工出差住宿费每日上限为五百元。"),
+        make_hit(2, text="员工出差住宿费用每日最高限额为八百元。"),
+    ]
+    chat = FakeChat()
+    events = _run(
+        _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[])),
+        "员工出差住宿费每日上限是多少？",
+    )
+
+    response = _done(events)["response"]
+    assert response["evidence_audit"]["verdict"] == "conflicting"
+    assert "五百元" in response["answer"] and "八百元" in response["answer"]
+    assert "请确认" in response["answer"]
+    assert chat.stream_calls == [] and "generate_answer" not in _nodes(events)
+
+
+# ---- review 第 2 轮回归：证据齐全的多类问句可作答 ----
+
+
+@pytest.mark.parametrize(
+    ("question", "evidence", "answer"),
+    [
+        (
+            "迟到超过30分钟算旷工吗？",
+            "迟到超过30分钟视为旷工半天。",
+            "迟到超过30分钟视为旷工半天 [1]。",
+        ),
+        (
+            "住宿费怎么算？",
+            "员工出差住宿费每日上限为 500 元。",
+            "员工出差住宿费每日上限为 500 元 [1]。",
+        ),
+        (
+            "病假工资怎么算？",
+            "病假工资按基本工资的 80% 计发。",
+            "病假工资按基本工资的 80% 计发 [1]。",
+        ),
+        (
+            "员工请假怎么办理？",
+            "员工请假需填写请假单并经主管签字。",
+            "员工请假需填写请假单并经主管签字 [1]。",
+        ),
+    ],
+)
+def test_conclusive_evidence_answers_multi_kind_questions(
+    tmp_path: Path, question: str, evidence: str, answer: str
+) -> None:
+    chat = FakeChat(answers=[answer])
+    events = _run(
+        _runtime(
+            tmp_path, chat=chat, search=FakeSearch(dense=[make_hit(1, text=evidence)], sparse=[])
+        ),
+        question,
+    )
+
+    response = _done(events)["response"]
+    assert response["evidence_audit"]["verdict"] == "sufficient"
+    assert "generate_answer" in _nodes(events)
+    assert response["validation"]["passed"] and response["citations"]
+
+
+def test_agentic_path_audits_evidence_and_refuses_background_only(tmp_path: Path) -> None:
+    plan = _plan(
+        mode="agentic",
+        actions=[{"type": "search_passages", "query": "迟到"}],
+        signals={"needs_iteration": True},
+    )
+    chat = FakeChat(
+        needs_plan=True,
+        plan=plan,
+        agentic=[
+            {"action": "tool", "name": "search_passages", "query": "迟到"},
+            {"action": "finish"},
+        ],
+    )
+    hits = [make_hit(1, vector=0.86, text="考勤管理制度：员工迟到由考勤系统自动记录。")]
+    events = _run(
+        _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[])),
+        "迟到超过30分钟怎么处理？",
+    )
+
+    response = _done(events)["response"]
+    assert response["mode"] == "agentic"
+    assert response["evidence_audit"]["verdict"] == "topical_only"
+    assert response["evidence_audit"]["covered_evidence"] == []
+    assert response["answer"] == NO_EVIDENCE_REPLY
+    assert "generate_answer" not in _nodes(events)

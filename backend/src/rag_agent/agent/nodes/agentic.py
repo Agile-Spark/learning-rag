@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
-from rag_agent.agent.evidence_audit import audit_evidence, key_conditions
+from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.parse import parse_agentic_decision
 from rag_agent.agent.planning.prompts import build_agentic_messages
 from rag_agent.agent.planning.types import (
@@ -136,6 +136,7 @@ def make_execute_agentic(deps: AgentDeps):
             max_attempts=MAX_AGENTIC_TOOLS,
             allow_retry=False,
             underspecified=bool(signals.get("underspecified")),
+            documents=documents_mode(state.get("need")),
         )
         verdict = audit["verdict"]
         action = audit["next_action"]
