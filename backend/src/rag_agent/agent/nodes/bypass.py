@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
+from rag_agent.agent.evidence_audit import clarify_reply
 from rag_agent.agent.planning.types import CHITCHAT_FALLBACK, MAX_CHITCHAT_TRIES
 from rag_agent.agent.state import AgentState, history_of
 from rag_agent.agent.tracing import emit, traced, with_usage
@@ -89,7 +90,11 @@ def reply_fixed(state: AgentState) -> dict[str, Any]:
     reason = state.get("fixed_reply") or (
         "out_of_scope" if state.get("intent") == "out_of_scope" else "no_evidence"
     )
-    text = OUT_OF_SCOPE_REPLY if reason == "out_of_scope" else NO_EVIDENCE_REPLY
+    if reason == "clarify":
+        # 冲突 / 条件缺失时明确列出缺口并反问，不给确定答案。
+        text = clarify_reply(state.get("evidence_audit") or {})
+    else:
+        text = OUT_OF_SCOPE_REPLY if reason == "out_of_scope" else NO_EVIDENCE_REPLY
     _emit(text)
     return {
         "answer": text,

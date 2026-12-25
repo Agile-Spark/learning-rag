@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
-from rag_agent.agent.evidence import score_hits
+from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.types import FILTER_OVERSAMPLE, MAX_CANDIDATES, MAX_STANDARD_RETRIES
 from rag_agent.agent.state import AgentState
 from rag_agent.agent.tools.filters import apply_filters
@@ -129,10 +129,15 @@ def make_rerank(deps: AgentDeps):
 
 def make_evaluate_retrieval(deps: AgentDeps):
     def summarize(update: dict[str, Any]) -> dict[str, Any]:
+        audit = update["evidence_audit"]
         return {
             "evidence_score": update["evidence_score"],
             "evidence_sufficient": update["evidence_sufficient"],
             "next_action": update["next_action"],
+            "verdict": audit["verdict"],
+            "covered": audit["covered"],
+            "missing": audit["missing"],
+            "conflicts": len(audit["conflicts"]),
         }
 
     @traced(
@@ -147,22 +152,33 @@ def make_evaluate_retrieval(deps: AgentDeps):
     def evaluate_retrieval(state: AgentState) -> dict[str, Any]:
         hits = state.get("reranked_results", [])
         query = str(_retrieval_config(state).get("query", "") or state.get("question", ""))
-        score, sufficient = score_hits(
-            hits, query=query, threshold=deps.settings.agent_evidence_threshold
+        need = state.get("need") or {}
+        audit = audit_evidence(
+            state.get("question", "") or query,
+            hits,
+            query=query,
+            threshold=deps.settings.agent_evidence_threshold,
+            conditions=key_conditions(need),
+            attempts=state.get("retrieval_retry", 0) + 1,
+            max_attempts=MAX_STANDARD_RETRIES + 1,
+            underspecified=bool((need.get("signals") or {}).get("underspecified")),
+            documents=documents_mode(need),
         )
-        retry = state.get("retrieval_retry", 0)
-        can_retry = not sufficient and retry < MAX_STANDARD_RETRIES
+        action = audit["next_action"]
         update: dict[str, Any] = {
-            "evidence_score": score,
-            "evidence_sufficient": sufficient,
-            "next_action": "retry_retrieval"
-            if can_retry
-            else ("continue" if sufficient else "refuse"),
+            "evidence_score": audit["relevance"],
+            "evidence_sufficient": audit["verdict"] in ("sufficient", "partial"),
+            "evidence_audit": audit,
+            "coverage_gaps": audit["gaps"],
+            "partial": audit["verdict"] == "partial",
+            "next_action": "continue",
         }
-        if can_retry:
-            update["retrieval_retry"] = retry + 1
-        elif not sufficient:
-            update["fixed_reply"] = "no_evidence"
+        if action == "retry":
+            update["retrieval_retry"] = state.get("retrieval_retry", 0) + 1
+            update["next_action"] = "retry_retrieval"
+        elif action in ("refuse", "clarify"):
+            update["fixed_reply"] = "no_evidence" if action == "refuse" else "clarify"
+            update["next_action"] = action
         return update
 
     return evaluate_retrieval

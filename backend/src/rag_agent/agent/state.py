@@ -63,6 +63,7 @@ class AgentState(TypedDict, total=False):
     reranked_results: list[dict[str, Any]]
     evidence_score: float
     evidence_sufficient: bool
+    evidence_audit: dict[str, Any]
     # 生成
     context: str
     citations: list[dict[str, Any]]

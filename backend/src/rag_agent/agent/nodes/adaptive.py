@@ -7,6 +7,7 @@ from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.evidence import score_hits
+from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.types import MAX_ADAPTIVE_RETRIES, TOP_K
 from rag_agent.agent.state import AgentState
 from rag_agent.agent.tools.actions import run_action
@@ -79,6 +80,8 @@ def make_evaluate_adaptive(deps: AgentDeps):
             "evidence_sufficient": u["evidence_sufficient"],
             "missing": u.get("retry_lane_ids") or [],
             "next_action": u["next_action"],
+            "verdict": u["evidence_audit"]["verdict"],
+            "conflicts": len(u["evidence_audit"]["conflicts"]),
         },
         inputs=lambda s: {"lanes": len(s.get("lanes") or []), "retry": s.get("adaptive_retry", 0)},
     )
@@ -92,35 +95,46 @@ def make_evaluate_adaptive(deps: AgentDeps):
             if not _lane_ok(lane, query=str(lane.get("query") or query), threshold=threshold)
         ]
         hits = state.get("reranked_results") or []
-        score, any_ok = score_hits(hits, query=query, threshold=threshold)
-        if any(lane.get("type") == "list_documents" and lane.get("hits") for lane in lanes):
-            score, any_ok = 1.0, True
-        retry = state.get("adaptive_retry", 0)
-        if missing and retry < MAX_ADAPTIVE_RETRIES:
-            return {
-                "evidence_score": score,
-                "evidence_sufficient": False,
-                "retry_lane_ids": missing,
-                "adaptive_retry": retry + 1,
-                "coverage_gaps": missing,
-                "next_action": "retry_missing",
-            }
-        if not any_ok:
-            return {
-                "evidence_score": score,
-                "evidence_sufficient": False,
-                "retry_lane_ids": [],
-                "coverage_gaps": missing,
-                "fixed_reply": "no_evidence",
-                "next_action": "refuse",
-            }
-        return {
-            "evidence_score": score,
-            "evidence_sufficient": True,
+        need = state.get("need") or {}
+        audit = audit_evidence(
+            state.get("question", "") or query,
+            hits,
+            query=query,
+            threshold=threshold,
+            conditions=key_conditions(need),
+            attempts=state.get("adaptive_retry", 0) + 1,
+            max_attempts=MAX_ADAPTIVE_RETRIES + 1,
+            underspecified=bool((need.get("signals") or {}).get("underspecified")),
+            documents=documents_mode(need),
+        )
+        verdict = audit["verdict"]
+        # 某一路取证没拿到证据时，也要把这个缺口记录下来（旧行为保留 partial）。
+        lane_gaps = [str(lane.get("query") or query) for lane in lanes if lane["id"] in missing]
+        gaps = list(dict.fromkeys([*audit["gaps"], *lane_gaps]))
+        audit = {**audit, "gaps": gaps}
+        update: dict[str, Any] = {
+            "evidence_score": audit["relevance"],
+            "evidence_sufficient": verdict in ("sufficient", "partial"),
+            "evidence_audit": audit,
+            "coverage_gaps": gaps,
+            "partial": verdict == "partial" or bool(lane_gaps),
             "retry_lane_ids": [],
-            "coverage_gaps": missing,
-            "partial": bool(missing),
             "next_action": "continue",
         }
+        wants_retry = audit["next_action"] == "retry" or (bool(missing) and audit["budget_left"])
+        if wants_retry:
+            update["retry_lane_ids"] = missing or [lane["id"] for lane in lanes]
+            update["adaptive_retry"] = state.get("adaptive_retry", 0) + 1
+            update["next_action"] = "retry_missing"
+            update["coverage_gaps"] = gaps or missing
+            update["evidence_sufficient"] = False
+            update["partial"] = False
+            return update
+        if audit["next_action"] in ("refuse", "clarify"):
+            update["fixed_reply"] = "no_evidence" if audit["next_action"] == "refuse" else "clarify"
+            update["next_action"] = audit["next_action"]
+            update["evidence_sufficient"] = False
+            update["partial"] = False
+        return update
 
     return evaluate_adaptive

@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from rag_agent.agent.deps import AgentDeps
-from rag_agent.agent.evidence import score_hits
+from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.parse import parse_agentic_decision
 from rag_agent.agent.planning.prompts import build_agentic_messages
 from rag_agent.agent.planning.types import (
@@ -124,29 +124,36 @@ def make_execute_agentic(deps: AgentDeps):
                 }
             )
 
-        score, sufficient = score_hits(
-            hits, query=question, threshold=deps.settings.agent_evidence_threshold
+        # Agentic 的取证预算在循环里已经用完，这里只做最终判定，不再发起新检索。
+        signals = (state.get("need") or {}).get("signals") or {}
+        audit = audit_evidence(
+            state.get("question", "") or question,
+            hits,
+            query=question,
+            threshold=deps.settings.agent_evidence_threshold,
+            conditions=key_conditions(state.get("need")),
+            attempts=max(tool_calls, 1),
+            max_attempts=MAX_AGENTIC_TOOLS,
+            allow_retry=False,
+            underspecified=bool(signals.get("underspecified")),
+            documents=documents_mode(state.get("need")),
         )
-        if any(str(hit.get("chunk_id", "")).endswith(":meta") for hit in hits):
-            score, sufficient = 1.0, True
+        verdict = audit["verdict"]
+        action = audit["next_action"]
         update: dict[str, Any] = {
             "reranked_results": hits,
             "react_steps": steps,
-            "evidence_score": score,
-            "evidence_sufficient": sufficient,
-            "partial": False,
-            "coverage_gaps": [],
-            "next_action": "continue" if sufficient else "refuse",
+            "evidence_score": audit["relevance"],
+            "evidence_sufficient": verdict in ("sufficient", "partial"),
+            "evidence_audit": audit,
+            "partial": verdict == "partial",
+            "coverage_gaps": audit["gaps"],
+            "next_action": action,
         }
-        if not hits:
-            update["next_action"] = "refuse"
-            update["fixed_reply"] = "no_evidence"
+        if action in ("refuse", "clarify"):
             update["evidence_sufficient"] = False
-        elif not sufficient:
-            update["evidence_sufficient"] = True
-            update["partial"] = True
-            update["coverage_gaps"] = ["未完全覆盖问题"]
-            update["next_action"] = "continue"
+            update["partial"] = False
+            update["fixed_reply"] = "no_evidence" if action == "refuse" else "clarify"
         if degraded_reason:
             update = degraded(update, degraded_reason)
         if last_usage is None:
