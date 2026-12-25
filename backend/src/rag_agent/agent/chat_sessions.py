@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Any
 from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from psycopg import Connection, sql
-from psycopg import connect as connect_lease_db
+from psycopg import Connection, Error, sql, waiting
 from psycopg.rows import dict_row
 
 from rag_agent.agent.authorized import (
@@ -34,6 +35,40 @@ VISIBLE_STATES = ("running", "ready")
 logger = logging.getLogger(__name__)
 
 
+class _LeaseConnection(Connection):
+    """在心跳线程内轮询 libpq，避免从其他线程关闭连接。"""
+
+    def wait(self, gen, interval=0.1, timeout=None):
+        deadline = monotonic() + (3 if timeout is None else timeout)
+
+        def interruptible():
+            try:
+                state = next(gen)
+                while True:
+                    if self.stop_event.is_set():
+                        raise InterruptedError("会话租约心跳已停止")
+                    if monotonic() >= deadline:
+                        raise TimeoutError("等待会话租约数据库响应超时")
+                    ready = yield state
+                    if self.stop_event.is_set():
+                        raise InterruptedError("会话租约心跳已停止")
+                    state = gen.send(ready)
+            except StopIteration as exc:
+                return exc.value
+            finally:
+                gen.close()
+
+        return waiting.wait_selector(interruptible(), self.pgconn.socket, interval=interval)
+
+
+def connect_lease_db(database_url: str, *, stop_event: threading.Event) -> _LeaseConnection:
+    conn = _LeaseConnection.connect(
+        database_url, connect_timeout=3, options="-c statement_timeout=2000", autocommit=True
+    )
+    conn.stop_event = stop_event
+    return conn
+
+
 class LeaseKeeper:
     def __init__(
         self,
@@ -50,14 +85,17 @@ class LeaseKeeper:
         self._ttl = lease_ttl_seconds
         self._interval = heartbeat_interval_seconds
         self._max = lease_max_seconds
-        self._active: dict[tuple[str, str], float] = {}
+        self._active: dict[tuple[str, str], tuple[float, datetime]] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
     def register(self, session_id: str, request_id: str) -> None:
         with self._lock:
-            self._active[(session_id, request_id)] = time.monotonic() + self._max
+            self._active[(session_id, request_id)] = (
+                time.monotonic() + self._max,
+                datetime.now(UTC) + timedelta(seconds=self._max),
+            )
 
     def unregister(self, session_id: str, request_id: str) -> None:
         with self._lock:
@@ -92,29 +130,51 @@ class LeaseKeeper:
         now = time.monotonic()
         with self._lock:
             self._active = {
-                key: deadline for key, deadline in self._active.items() if deadline > now
+                key: deadlines for key, deadlines in self._active.items() if deadlines[0] > now
             }
             active = list(self._active.items())
         if not active:
             return
-        # 硬上限从语句开始计时，避免 SQL 等锁的时间延长租约。
+        # 先锁行，再用数据库时钟复核硬期限，覆盖 SQL 发送与行锁等待。
         update = sql.SQL(
-            "UPDATE {}.chat_sessions SET lease_expires_at = "
-            "LEAST(clock_timestamp() + make_interval(secs => %s), "
-            "statement_timestamp() + make_interval(secs => %s)) "
-            "WHERE session_id = %s AND state = 'running' AND active_request_id = %s"
+            """
+            WITH locked AS MATERIALIZED (
+                SELECT session_id FROM {0}.chat_sessions
+                WHERE session_id = %s AND state = 'running' AND active_request_id = %s
+                FOR UPDATE
+            )
+            UPDATE {0}.chat_sessions
+            SET lease_expires_at = LEAST(clock_timestamp() + make_interval(secs => %s), %s)
+            WHERE session_id = (SELECT session_id FROM locked WHERE clock_timestamp() < %s)
+            """
         ).format(self._ident)
-        with connect_lease_db(
-            self._database_url, connect_timeout=3, options="-c statement_timeout=2000"
-        ) as conn:
-            for (session_id, request_id), deadline in active:
+        conn = None
+        try:
+            for (session_id, request_id), (deadline, hard_deadline_at) in active:
                 if self._stop_event.is_set():
                     break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if conn is None or conn.closed:
+                    conn = connect_lease_db(self._database_url, stop_event=self._stop_event)
+                if self._stop_event.is_set():
+                    break
+                if time.monotonic() >= deadline:
                     self.unregister(session_id, request_id)
                     continue
-                conn.execute(update, (self._ttl, remaining, session_id, request_id))
+                try:
+                    conn.execute(
+                        update,
+                        (session_id, request_id, self._ttl, hard_deadline_at, hard_deadline_at),
+                    )
+                except InterruptedError:
+                    break
+                except TimeoutError:
+                    conn.close()
+                    logger.warning("续租会话租约失败", exc_info=True)
+                except Error:
+                    logger.warning("续租会话租约失败", exc_info=True)
+        finally:
+            if conn is not None:
+                conn.close()
 
 
 class ChatSessionService:

@@ -49,14 +49,8 @@ def run_action(
     return {"ok": bool(hits), "hits": hits, "documents": []}
 
 
-def execute_action(
-    deps: AgentDeps, action: dict[str, Any], *, category: str, top_k: int = TOP_K
-) -> dict[str, Any]:
-    """执行动作并将所有受控故障归一为脱敏错误码。"""
-    empty = {"ok": False, "hits": [], "documents": [], "error_code": None, "retryable": False}
-    if not isinstance(action, dict) or action.get("type") not in ACTION_TYPES:
-        return {**empty, "error_code": "invalid_action_type"}
-    if (
+def _valid_field_types(action: dict[str, Any]) -> bool:
+    return not (
         any(
             not isinstance(action[field], str) for field in ("query", "category") if field in action
         )
@@ -66,7 +60,18 @@ def execute_action(
             for field in ("doc_ids", "titles", "title_keywords")
             if field in action
         )
-        or (action["type"] != "list_documents" and not action.get("query", "").strip())
+    )
+
+
+def execute_action(
+    deps: AgentDeps, action: dict[str, Any], *, category: str, top_k: int = TOP_K
+) -> dict[str, Any]:
+    """执行动作并将所有受控故障归一为脱敏错误码。"""
+    empty = {"ok": False, "hits": [], "documents": [], "error_code": None, "retryable": False}
+    if not isinstance(action, dict) or action.get("type") not in ACTION_TYPES:
+        return {**empty, "error_code": "invalid_action_type"}
+    if not _valid_field_types(action) or (
+        action["type"] != "list_documents" and not action.get("query", "").strip()
     ):
         return {**empty, "error_code": "invalid_action_params"}
     try:
@@ -92,7 +97,9 @@ def execute_action(
         return {**empty, "error_code": "tool_execution_error", "retryable": True}
 
 
-def action_key(action: dict[str, Any]) -> str:
+def action_key(action: dict[str, Any]) -> str | None:
+    if not _valid_field_types(action):
+        return None
     titles = ",".join(action.get("titles") or [])
     keywords = ",".join(action.get("title_keywords") or [])
     doc_ids = ",".join(action.get("doc_ids") or [])

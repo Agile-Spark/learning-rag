@@ -26,7 +26,9 @@ from rag_agent.agent.nodes.agentic import (
     STOP_TOOL_ERROR,
 )
 from rag_agent.agent.planning.prompts import AGENTIC_SYSTEM
+from rag_agent.agent.planning.validate import validate_plan
 from rag_agent.agent.runtime import GRAPH_MAX_CONCURRENCY
+from rag_agent.agent.tools import actions as action_tools
 
 QUESTION = "迟到怎么处理？"
 HIT_TEXT = "迟到超过30分钟按旷工半天处理。"
@@ -314,6 +316,49 @@ def test_agentic_tool_failure_circuit_breaker(tmp_path, failure, expected_querie
     assert audit_summary["error_codes"] == [code] * len(expected_queries)
     assert projected["steps"][-2]["summary"]["error_code"] == code
     assert "SECRET" not in str(projected) and "SELECT private" not in str(projected)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"query": {"value": "考勤"}},
+        {"query": False},
+        {"category": 0},
+        {"titles": 12},
+        {"titles": [None]},
+        {"doc_ids": ["doc1", 12]},
+        {"title_keywords": False},
+    ],
+)
+@pytest.mark.parametrize("mode", ["agentic", "adaptive"])
+def test_malformed_model_action_is_rejected_in_subgraph(tmp_path, monkeypatch, params, mode):
+    executed = []
+    monkeypatch.setattr(
+        action_tools,
+        "run_action",
+        lambda *args, **kwargs: executed.append(args) or {"hits": []},
+    )
+    fields = {"query": QUESTION, **params}
+    if mode == "agentic":
+        chat = FakeChat(agentic=[{"action": "tool", "name": "search_passages", **fields}])
+        output = _run_agentic(make_deps(tmp_path, chat=chat))
+        assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_audit"]
+        assert len(chat.complete_calls) == 1
+        assert output["fixed_reply"] == "tool_unavailable"
+        assert output["trace"][1]["summary"]["error_code"] == "invalid_action_params"
+        assert output["trace"][1]["summary"]["stop_reason"] == STOP_TOOL_ERROR
+    else:
+        plan = validate_plan(
+            {"mode": "adaptive", "actions": [{"type": "search_passages", **fields}]},
+            question=QUESTION,
+            rewritten="",
+            category="",
+        )
+        output = _run_adaptive(make_deps(tmp_path), plan["actions"])
+        steps = [step for step in output["trace"] if step["node"] == "adaptive_run_action"]
+        assert steps
+        assert all(step["summary"]["error"] == "invalid_action_params" for step in steps)
+    assert executed == []
 
 
 def test_agentic_success_resets_failure_count_and_does_not_expose_tool_exception(tmp_path) -> None:

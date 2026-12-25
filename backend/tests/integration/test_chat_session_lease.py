@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import logging
+import select
+import socket
+import socketserver
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
-from types import SimpleNamespace
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
+from psycopg import conninfo
 from psycopg.rows import dict_row
 from tests.integration.conftest import ADMIN_PASSWORD, ADMIN_USER, BrowserClient
 from tests.support.fake_agent import FakeChat
@@ -304,27 +308,19 @@ def test_heartbeat_rechecks_hard_deadline(kb_settings, owner, monkeypatch, delay
     before = _row(kb_settings, second.session_id)
     connect_lease_db = chat_sessions.connect_lease_db
 
-    class DelayedConnection:
-        def __init__(self, conn):
-            self.conn = conn
+    def delayed_connect(*args, **kwargs):
+        conn = connect_lease_db(*args, **kwargs)
+        execute = conn.execute
 
-        def __enter__(self):
-            self.conn.__enter__()
-            return self
-
-        def __exit__(self, *exc):
-            return self.conn.__exit__(*exc)
-
-        def execute(self, sql, params):
-            result = self.conn.execute(sql, params)
+        def execute_then_advance_clock(query, params):
+            result = execute(query, params)
             clock.value = 102.0
             return result
 
-    def delayed_connect(*args, **kwargs):
-        conn = connect_lease_db(*args, **kwargs)
         if delay_at == "connection":
             clock.value = 102.0
-        return DelayedConnection(conn)
+        monkeypatch.setattr(conn, "execute", execute_then_advance_clock)
+        return conn
 
     if delay_at == "snapshot":
         clock.value = 102.0
@@ -351,14 +347,13 @@ def test_heartbeat_caps_lease_at_remaining_hard_deadline(kb_settings, owner, mon
     service = _service(kb_settings, lease_keeper=keeper)
     chat = service.begin(owner, "问题", None)
     _set_lease(kb_settings, chat.session_id, _EXPIRED[0])
-    deadline = keeper._active[chat.session_id, chat.request_id]
-    monkeypatch.setattr(chat_sessions, "time", SimpleNamespace(monotonic=lambda: deadline - 1))
-    with connect(kb_settings.database_url) as conn:
-        before = conn.execute("SELECT clock_timestamp()").fetchone()[0]
-        keeper._renew_active()
-        after = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    key = (chat.session_id, chat.request_id)
+    monotonic_deadline, _ = keeper._active[key]
+    hard_deadline_at = datetime.now(UTC) + timedelta(seconds=5)
+    keeper._active[key] = (monotonic_deadline, hard_deadline_at)
+    keeper._renew_active()
     renewed = _row(kb_settings, chat.session_id)["lease_expires_at"]
-    assert before + timedelta(seconds=1) <= renewed <= after + timedelta(seconds=1)
+    assert renewed == hard_deadline_at
 
 
 @pytest.mark.parametrize("startup_fails", [False, True])
@@ -439,3 +434,222 @@ def test_stop_retains_live_thread_and_registrations_after_join_timeout(
         keeper.stop()
     assert not thread.is_alive()
     assert keeper._thread is None and not keeper._active
+
+
+def test_heartbeat_rejects_sql_sent_after_hard_deadline(kb_settings, owner, monkeypatch):
+    keeper = LeaseKeeper(
+        kb_settings.database_url,
+        kb_settings.schema,
+        lease_ttl_seconds=2,
+        lease_max_seconds=2,
+    )
+    chat = _service(kb_settings, lease_keeper=keeper).begin(owner, "问题", None)
+    _set_lease(kb_settings, chat.session_id, _EXPIRED[0])
+    before = _row(kb_settings, chat.session_id)
+    connect_lease_db = chat_sessions.connect_lease_db
+    sent = threading.Event()
+
+    def delay_send(*args, **kwargs):
+        conn = connect_lease_db(*args, **kwargs)
+        execute = conn.execute
+
+        def execute_after_deadline(query, params):
+            with connect(kb_settings.database_url) as clock_conn:
+                clock_conn.execute("SELECT pg_sleep(2.1)")
+            result = execute(query, params)
+            sent.set()
+            return result
+
+        monkeypatch.setattr(conn, "execute", execute_after_deadline)
+        return conn
+
+    monkeypatch.setattr(chat_sessions, "connect_lease_db", delay_send)
+    keeper._renew_active()
+    assert sent.is_set()
+    assert _row(kb_settings, chat.session_id) == before
+
+
+def test_locked_session_does_not_abort_other_renewals(kb_settings, owner, caplog):
+    keeper = LeaseKeeper(kb_settings.database_url, kb_settings.schema)
+    service = _service(kb_settings, lease_keeper=keeper)
+    sessions = [service.begin(owner, f"问题 {i}", None) for i in range(3)]
+    for chat in sessions:
+        _set_lease(kb_settings, chat.session_id, _EXPIRED[0])
+    first, locked, last = sessions
+    before = _row(kb_settings, locked.session_id)
+    with connect(kb_settings.database_url) as lock_conn:
+        lock_conn.execute(
+            f'SELECT 1 FROM "{kb_settings.schema}".chat_sessions WHERE session_id = %s FOR UPDATE',
+            (locked.session_id,),
+        )
+        keeper._renew_active()
+    assert "statement timeout" in caplog.text
+    assert _row(kb_settings, locked.session_id) == before
+    for chat in (first, last):
+        renewed = _row(kb_settings, chat.session_id)
+        assert renewed["lease_expires_at"] > before["lease_expires_at"]
+        assert renewed["active_request_id"] == chat.request_id
+        with pytest.raises(ConflictError):
+            service.begin(owner, "不能接管", chat.session_id)
+
+
+@pytest.fixture
+def stalled_lease_connection(kb_settings, monkeypatch):
+    address = conninfo.conninfo_to_dict(kb_settings.database_url)
+    host = address.get("host", "/tmp")
+    hostaddr = address.get("hostaddr", host)
+    port = int(address.get("port", "5432"))
+    pause = threading.Event()
+    stalled = threading.Event()
+    finish = threading.Event()
+
+    class Proxy(socketserver.BaseRequestHandler):
+        def handle(self):
+            if hostaddr.startswith("/"):
+                upstream = socket.socket(socket.AF_UNIX)
+                upstream.connect(f"{hostaddr}/.s.PGSQL.{port}")
+            else:
+                upstream = socket.create_connection((hostaddr, port), timeout=2)
+            with upstream:
+                peers = {self.request: upstream, upstream: self.request}
+                while not finish.is_set():
+                    readable, _, _ = select.select(list(peers), [], [], 0.1)
+                    for source in readable:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        if source is upstream and pause.is_set():
+                            stalled.set()
+                        else:
+                            peers[source].sendall(data)
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Proxy) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever)
+        thread.start()
+        proxy_url = conninfo.make_conninfo(
+            kb_settings.database_url,
+            host="127.0.0.1",
+            hostaddr="127.0.0.1",
+            port=proxy.server_address[1],
+            sslmode="disable",
+            gssencmode="disable",
+        )
+        connect_lease_db = chat_sessions.connect_lease_db
+
+        def connect_then_stall(*args, **kwargs):
+            conn = connect_lease_db(*args, **kwargs)
+            if not stalled.is_set():
+                pause.set()
+            return conn
+
+        monkeypatch.setattr(chat_sessions, "connect_lease_db", connect_then_stall)
+        try:
+            yield proxy_url, stalled, pause
+        finally:
+            finish.set()
+            proxy.shutdown()
+            thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("stop_while_stalled", [True, False])
+def test_heartbeat_socket_wait_is_interruptible_and_bounded(
+    kb_settings, owner, stalled_lease_connection, monkeypatch, stop_while_stalled
+):
+    proxy_url, stalled, pause = stalled_lease_connection
+    keeper = LeaseKeeper(proxy_url, kb_settings.schema, heartbeat_interval_seconds=1)
+    service = _service(kb_settings, lease_keeper=keeper)
+    chat = service.begin(owner, "问题", None)
+    first_cycle_finished = threading.Event()
+    next_cycle_finished = threading.Event()
+    renew = keeper._renew_active
+
+    def observe_cycle():
+        try:
+            renew()
+        finally:
+            if first_cycle_finished.is_set():
+                next_cycle_finished.set()
+            else:
+                first_cycle_finished.set()
+
+    monkeypatch.setattr(keeper, "_renew_active", observe_cycle)
+    keeper.start()
+    thread = keeper._thread
+    try:
+        assert stalled.wait(timeout=4)
+        if stop_while_stalled:
+            before_stop = time.monotonic()
+            keeper.stop()
+            assert not thread.is_alive()
+            assert time.monotonic() - before_stop < 2
+        else:
+            _set_lease(kb_settings, chat.session_id, _EXPIRED[0])
+            assert first_cycle_finished.wait(timeout=5)
+            pause.clear()
+            assert next_cycle_finished.wait(timeout=5)
+            with pytest.raises(ConflictError):
+                service.begin(owner, "不能接管", chat.session_id)
+    finally:
+        keeper.stop()
+
+
+def test_chat_http_registers_renews_and_unregisters_app_keeper(kb_settings, owner, monkeypatch):
+    settings = replace(
+        kb_settings, chat_session_heartbeat_interval_seconds=1, chat_session_lease_ttl_seconds=4
+    )
+    in_chat = threading.Event()
+    finish_chat = threading.Event()
+
+    class HeldChat(FakeChat):
+        def stream(self, *args, **kwargs):
+            in_chat.set()
+            assert finish_chat.wait(timeout=8)
+            return super().stream(*args, **kwargs)
+
+    app = create_app(
+        settings,
+        chat_factory=lambda _: HeldChat(intent="chitchat"),
+        embedder_factory=lambda _: FakeEmbedder(),
+    )
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as executor:
+        keeper = app.state.lease_keeper
+        registered = []
+        unregistered = []
+        register, unregister = keeper.register, keeper.unregister
+
+        def record_register(session_id, request_id):
+            register(session_id, request_id)
+            registered.append((session_id, request_id, _row(settings, session_id)))
+
+        def record_unregister(session_id, request_id):
+            unregister(session_id, request_id)
+            unregistered.append((session_id, request_id))
+
+        monkeypatch.setattr(keeper, "register", record_register)
+        monkeypatch.setattr(keeper, "unregister", record_unregister)
+        browser = BrowserClient(client)
+        assert browser.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
+        request = executor.submit(browser.post, "/chat", json={"question": "你好"})
+        try:
+            assert in_chat.wait(timeout=4)
+            assert len(registered) == 1
+            session_id, request_id, initial = registered[0]
+            assert initial["state"] == "running" and initial["active_request_id"] == request_id
+            assert (session_id, request_id) in keeper._active
+            deadline = time.monotonic() + 4
+            while True:
+                active = _row(settings, session_id)
+                if active["lease_expires_at"] > initial["lease_expires_at"]:
+                    break
+                assert time.monotonic() < deadline, "等待应用心跳续租超时"
+                time.sleep(0.05)
+            assert active["updated_at"] == initial["updated_at"]
+        finally:
+            finish_chat.set()
+        response = request.result(timeout=5)
+        assert response.status_code == 200 and "event: done" in response.text
+        assert unregistered == [(session_id, request_id)]
+        assert (session_id, request_id) not in keeper._active
+        released = _row(settings, session_id)
+        assert released["state"] == "ready"
+        assert released["active_request_id"] is released["lease_expires_at"] is None

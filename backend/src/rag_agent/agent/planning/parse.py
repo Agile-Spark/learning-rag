@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from rag_agent.agent.planning.types import EVIDENCE_KINDS, INTENTS, MODES, TASKS
+from rag_agent.agent.planning.validate import normalize_action_fields
 from rag_agent.rag.generation.prompts import extract_json
 
 
@@ -48,13 +49,4 @@ def parse_agentic_decision(text: str) -> dict[str, Any] | None:
     name = str(data.get("name", "")).strip()
     if name not in ("search_passages", "list_documents", "search_in_docs"):
         return None
-    return {
-        "action": "tool",
-        "name": name,
-        "query": str(data.get("query", "")).strip(),
-        "titles": [str(t).strip() for t in data.get("titles") or [] if str(t).strip()],
-        "category": str(data.get("category", "")).strip(),
-        "title_keywords": [
-            str(t).strip() for t in data.get("title_keywords") or [] if str(t).strip()
-        ],
-    }
+    return {"action": "tool", "name": name, **normalize_action_fields(data)}

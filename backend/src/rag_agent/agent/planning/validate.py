@@ -87,22 +87,37 @@ def normalize_need(draft: dict[str, Any] | None, *, category: str) -> dict[str, 
     return need
 
 
+def normalize_action_fields(raw: dict[str, Any], *, fallback_query: str = "") -> dict[str, Any]:
+    """清理合法字符串，保留非法参数供工具边界判定。"""
+    query = raw.get("query", "")
+    category = raw.get("category", "")
+    fields = {
+        "query": (query.strip() or fallback_query) if isinstance(query, str) else query,
+        "category": category.strip() if isinstance(category, str) else category,
+    }
+    for key in ("titles", "title_keywords", "doc_ids"):
+        values = raw.get(key, [])
+        if isinstance(values, list):
+            values = [
+                value.strip() if isinstance(value, str) else value
+                for value in values
+                if not isinstance(value, str) or value.strip()
+            ]
+        fields[key] = values
+    return fields
+
+
 def _normalize_action(raw: Any, index: int, fallback_query: str) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     action_type = str(raw.get("type", "")).strip()
     if action_type not in ACTION_TYPES:
         return None
-    action = {
+    return {
         "id": str(raw.get("id") or f"a{index}"),
         "type": action_type,
-        "query": str(raw.get("query") or fallback_query).strip() or fallback_query,
-        "titles": _as_str_list(raw.get("titles")),
-        "category": str(raw.get("category", "")).strip(),
-        "title_keywords": _as_str_list(raw.get("title_keywords")),
-        "doc_ids": _as_str_list(raw.get("doc_ids")),
+        **normalize_action_fields(raw, fallback_query=fallback_query),
     }
-    return action
 
 
 def choose_mode(need: dict[str, Any], requested: str) -> str:

@@ -130,11 +130,11 @@ def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str
     action = {
         "id": f"t{iteration}",
         "type": decision["name"],
-        "query": decision.get("query") or question,
-        "titles": decision.get("titles") or [],
-        "category": decision.get("category") or category,
-        "title_keywords": decision.get("title_keywords") or [],
-        "doc_ids": [],
+        "query": question if decision["query"] == "" else decision["query"],
+        "category": category if decision["category"] == "" else decision["category"],
+        "titles": decision["titles"],
+        "title_keywords": decision["title_keywords"],
+        "doc_ids": decision["doc_ids"],
     }
     key = action_key(action)
     seen_calls = list(state.get("seen_calls") or [])
@@ -152,7 +152,8 @@ def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str
             update, model=result.model, usage=result.usage, estimated=result.estimated
         )
 
-    seen_calls.append(key)
+    if key is not None:
+        seen_calls.append(key)
     update["consecutive_dups"] = 0
     update["seen_calls"] = seen_calls
     update["tool_calls"] = tool_calls + 1
