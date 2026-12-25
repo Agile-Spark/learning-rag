@@ -260,9 +260,20 @@ export default function ChatPage() {
   const localSessionRef = useRef("");
   const questionRef = useRef("");
   const abortRef = useRef<AbortController | null>(null);
-  const waitingForHistory = historyState === "loading" || historyState === "generating";
+  const usageSeqRef = useRef(0);
+  const waitingForHistory = historyState !== "idle";
+
+  const refreshUsage = useCallback((id: string, options?: { poll?: boolean; signal?: AbortSignal }) => {
+    const seq = ++usageSeqRef.current;
+    void api.chatSessionUsage(id, options)
+      .then((usage) => {
+        if (seq === usageSeqRef.current) setSessionUsage(usage);
+      })
+      .catch(() => undefined);
+  }, []);
 
   const leaveMissingSession = useCallback(() => {
+    usageSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     sessionRef.current = "";
@@ -276,6 +287,7 @@ export default function ChatPage() {
   }, [navigate]);
 
   useEffect(() => {
+    usageSeqRef.current += 1;
     if (sessionId && sessionId === localSessionRef.current) {
       sessionRef.current = sessionId;
       return;
@@ -332,11 +344,7 @@ export default function ChatPage() {
         return;
       }
       setHistoryState("idle");
-      void api.chatSessionUsage(sessionId, options)
-        .then((usage) => {
-          if (!signal.aborted) setSessionUsage(usage);
-        })
-        .catch(() => undefined);
+      refreshUsage(sessionId, options);
     };
 
     setHistoryState("loading");
@@ -345,7 +353,7 @@ export default function ChatPage() {
       window.clearTimeout(timerId);
       controller.abort();
     };
-  }, [sessionId, historyReloadSeq, leaveMissingSession]);
+  }, [sessionId, historyReloadSeq, leaveMissingSession, refreshUsage]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -457,10 +465,7 @@ export default function ChatPage() {
         setBusy(false);
         refreshSessions();
         if (sessionRef.current) {
-          void api
-            .chatSessionUsage(sessionRef.current)
-            .then(setSessionUsage)
-            .catch(() => undefined);
+          refreshUsage(sessionRef.current);
         }
       }
     }
@@ -477,10 +482,7 @@ export default function ChatPage() {
     );
     refreshSessions();
     if (sessionRef.current) {
-      void api
-        .chatSessionUsage(sessionRef.current)
-        .then(setSessionUsage)
-        .catch(() => undefined);
+      refreshUsage(sessionRef.current);
     }
   };
 
@@ -510,6 +512,7 @@ export default function ChatPage() {
           aria-label="问题"
           placeholder="输入问题（Enter 发送，Shift + Enter 换行）"
           value={input}
+          disabled={waitingForHistory}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {

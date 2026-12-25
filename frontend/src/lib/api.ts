@@ -447,9 +447,18 @@ export async function fetchMe(): Promise<AuthUser> {
   if (resp.status === 503) throw new ApiError(503, "认证服务暂不可用，请稍后重试。");
   if (resp.status === 401) throw new ApiError(401, "未登录。");
   if (!resp.ok) throw new ApiError(resp.status, "无法确认登录状态。");
-  const user = (await resp.json()) as AuthUser;
+  const user = (await resp.json()) as Partial<AuthUser> | null;
+  if (
+    !user ||
+    typeof user.id !== "string" ||
+    typeof user.username !== "string" ||
+    (user.role !== "employee" && user.role !== "admin") ||
+    typeof user.csrf_token !== "string"
+  ) {
+    throw new SyntaxError("认证响应格式无效。");
+  }
   if (started !== generation) throw new ApiError(0, "请求已取消。");
-  return user;
+  return user as AuthUser;
 }
 
 export async function logout(): Promise<void> {
