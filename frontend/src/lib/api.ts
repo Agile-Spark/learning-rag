@@ -498,8 +498,8 @@ export const api = {
       `/chat/sessions/${sessionId}/messages`,
       options,
     ),
-  chatTrace: (traceId: string) =>
-    request<TraceRecord>(`/chat/traces/${traceId}`),
+  chatTrace: (traceId: string, options?: { signal?: AbortSignal }) =>
+    request<TraceRecord>(`/chat/traces/${traceId}`, options),
   chatSessionUsage: (sessionId: string, options?: { poll?: boolean; signal?: AbortSignal }) =>
     request<SessionUsage>(`/chat/sessions/${sessionId}/usage`, options),
   usageStats: (days = 30, poll = false) =>

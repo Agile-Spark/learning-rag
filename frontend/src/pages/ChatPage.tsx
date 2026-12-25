@@ -5,7 +5,7 @@ import {
   Square,
   ArrowUp,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 
 import { Badge } from "@/components/ui/badge";
@@ -73,6 +73,7 @@ import {
 import { useAuth } from "../lib/auth";
 import { useChatContext } from "../lib/chatContext";
 import { notifyError } from "../lib/notify";
+import { createTypewriterController } from "../lib/typewriter";
 
 // 限定检索的文档类别；空字符串表示不限。可选值与上传时填写的「类别」一致
 const ALL_CATEGORIES = "all";
@@ -105,9 +106,23 @@ interface ChatMessage {
   latencyMs?: number;
 }
 
+type PendingDone = Extract<ChatEvent, { event: "done" }>["data"];
+
+interface RunContext {
+  messageId: string;
+  controller: AbortController;
+  typewriter: ReturnType<typeof createTypewriterController>;
+  pendingDone: PendingDone | null;
+  hasContent: boolean;
+}
+
 const newId = () => Math.random().toString(36).slice(2);
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+const isCanceled = (e: unknown) =>
+  (e instanceof DOMException && e.name === "AbortError") ||
+  (e instanceof ApiError && e.message === "请求已取消。");
 
 function CitationList({ citations }: { citations: Citation[] }) {
   if (!citations.length) return null;
@@ -136,32 +151,89 @@ function CitationList({ citations }: { citations: Citation[] }) {
   );
 }
 
-function TraceLoader({ traceId }: { traceId: string }) {
-  const [steps, setSteps] = useState<TraceStep[] | null>(null);
-  const [loading, setLoading] = useState(false);
+function MessageTrace({ traceId, steps }: { traceId: string; steps: TraceStep[] }) {
+  const [open, setOpen] = useState(false);
+  const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "error">("idle");
+  const [cachedSteps, setCachedSteps] = useState<TraceStep[] | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const errorBoxRef = useRef<HTMLDivElement>(null);
+  const resolvedSteps = steps.length > 0 ? steps : cachedSteps;
+
+  useLayoutEffect(() => () => {
+    requestRef.current?.abort();
+    requestRef.current = null;
+  }, []);
+
   const load = async () => {
-    setLoading(true);
+    if (requestRef.current || resolvedSteps !== null) return;
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setStatus("loading");
     try {
-      setSteps((await api.chatTrace(traceId)).steps);
+      const record = await api.chatTrace(traceId, { signal: controller.signal });
+      if (requestRef.current !== controller || controller.signal.aborted) return;
+      setCachedSteps(record.steps);
+      setStatus("loaded");
     } catch (e) {
-      notifyError(e);
+      if (requestRef.current === controller && !controller.signal.aborted && !isCanceled(e)) {
+        setStatus("error");
+      }
     } finally {
-      setLoading(false);
+      if (requestRef.current === controller) requestRef.current = null;
     }
   };
-  if (steps) return <StepTimeline steps={steps} />;
+
   return (
-    <div className="flex items-center gap-2 text-xs">
-      <Button
-        variant="link"
-        size="xs"
-        className="px-0"
-        disabled={loading}
-        onClick={() => void load()}
+    <Trace className="mt-3">
+      <TraceCollapsible
+        open={open}
+        onOpenChange={(nextOpen) => {
+          setOpen(nextOpen);
+          if (nextOpen && status === "idle") void load();
+        }}
+        className="motion-reduce:[&_[data-slot=trace-collapsible-content]]:animate-none motion-reduce:[&_[data-slot=trace-collapsible-content]]:duration-0"
       >
-        {loading ? "加载中…" : "加载详情"}
-      </Button>
-    </div>
+        <TraceCollapsibleTrigger ref={triggerRef} className="motion-reduce:[&_[data-slot=trace-icon]]:transition-none">
+          <TraceLine>
+            <TraceIcon>
+              <ListChecks />
+            </TraceIcon>
+            <span className="shrink-0">执行过程</span>
+            <TraceTitle>· {traceId.slice(0, 8)}</TraceTitle>
+          </TraceLine>
+        </TraceCollapsibleTrigger>
+        <TraceCollapsibleContent className="ml-0 border-l-0 pl-0">
+          {resolvedSteps !== null && (resolvedSteps.length > 0 ? (
+            <StepTimeline steps={resolvedSteps} />
+          ) : (
+            <p role="status" className="text-xs text-muted-foreground">暂无执行步骤。</p>
+          ))}
+          {resolvedSteps === null && status === "loading" && (
+            <div role="status" className="flex items-center gap-2 text-xs">
+              <Spinner aria-hidden="true" role={undefined} className="motion-reduce:animate-none" />
+              <span>加载中…</span>
+            </div>
+          )}
+          {resolvedSteps === null && status === "error" && (
+            <div ref={errorBoxRef} className="flex flex-wrap items-center gap-x-2 text-xs">
+              <p role="alert" className="text-destructive">执行过程加载失败。</p>
+              <Button
+                variant="link"
+                size="xs"
+                className="px-0"
+                onClick={() => {
+                  if (errorBoxRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
+                  void load();
+                }}
+              >
+                重试
+              </Button>
+            </div>
+          )}
+        </TraceCollapsibleContent>
+      </TraceCollapsible>
+    </Trace>
   );
 }
 
@@ -176,10 +248,12 @@ function AssistantMessage({
   message,
   usage,
   showTrace,
+  isReleasing,
 }: {
   message: ChatMessage;
   usage: UsageTotals | null;
   showTrace: boolean;
+  isReleasing: boolean;
 }) {
   const { response } = message;
   const waiting = message.status === "streaming" && !message.content;
@@ -190,13 +264,28 @@ function AssistantMessage({
           <Trace>
             <TraceLine status="running">
               <TraceIcon>
-                <LoaderCircle className="animate-spin" />
+                <LoaderCircle className="animate-spin motion-reduce:animate-none" />
               </TraceIcon>
               <TraceTitle>思考中…</TraceTitle>
             </TraceLine>
           </Trace>
         ) : (
-          <Markdown>{message.content}</Markdown>
+          <div
+            data-releasing={isReleasing && message.content ? "" : undefined}
+            className="
+              data-releasing:[&>div>:is(p,h1,h2,h3,h4):last-child]:after:inline-block
+              data-releasing:[&>div>:is(ul,ol):last-child>li:last-child:not(:has(>p:last-child))]:after:inline-block
+              data-releasing:[&>div>:is(ul,ol):last-child>li:last-child>p:last-child]:after:inline-block
+              data-releasing:[&>div>:is(p,h1,h2,h3,h4):last-child,&>div>:is(ul,ol):last-child>li:last-child:not(:has(>p:last-child)),&>div>:is(ul,ol):last-child>li:last-child>p:last-child]:after:ms-[0.2em]
+              data-releasing:[&>div>:is(p,h1,h2,h3,h4):last-child,&>div>:is(ul,ol):last-child>li:last-child:not(:has(>p:last-child)),&>div>:is(ul,ol):last-child>li:last-child>p:last-child]:after:align-[-0.12em]
+              data-releasing:[&>div>:is(p,h1,h2,h3,h4):last-child,&>div>:is(ul,ol):last-child>li:last-child:not(:has(>p:last-child)),&>div>:is(ul,ol):last-child>li:last-child>p:last-child,&:has(>div>:is(pre,div,blockquote,hr):last-child)]:after:h-[0.95em]
+              data-releasing:[&>div>:is(p,h1,h2,h3,h4):last-child,&>div>:is(ul,ol):last-child>li:last-child:not(:has(>p:last-child)),&>div>:is(ul,ol):last-child>li:last-child>p:last-child,&:has(>div>:is(pre,div,blockquote,hr):last-child)]:after:w-0.5
+              data-releasing:[&>div>:is(p,h1,h2,h3,h4):last-child,&>div>:is(ul,ol):last-child>li:last-child:not(:has(>p:last-child)),&>div>:is(ul,ol):last-child>li:last-child>p:last-child,&:has(>div>:is(pre,div,blockquote,hr):last-child)]:after:bg-muted-foreground
+              data-releasing:[&:has(>div>:is(pre,div,blockquote,hr):last-child)]:after:mt-1.5
+              data-releasing:[&:has(>div>:is(pre,div,blockquote,hr):last-child)]:after:block"
+          >
+            <Markdown>{message.content}</Markdown>
+          </div>
         )}
         {message.error && (
           <p className="mt-2 text-sm text-destructive">{message.error}</p>
@@ -214,28 +303,7 @@ function AssistantMessage({
           </div>
         )}
         {showTrace && message.traceId && (
-          <Trace className="mt-3">
-            <TraceCollapsible>
-              <TraceCollapsibleTrigger>
-                <TraceLine>
-                  <TraceIcon>
-                    <ListChecks />
-                  </TraceIcon>
-                  <TraceTitle>
-                    执行过程
-                    {message.traceId ? ` · ${message.traceId.slice(0, 8)}` : ""}
-                  </TraceTitle>
-                </TraceLine>
-              </TraceCollapsibleTrigger>
-              <TraceCollapsibleContent className="ml-0 border-l-0 pl-0">
-                {message.steps.length > 0 ? (
-                  <StepTimeline steps={message.steps} />
-                ) : (
-                  <TraceLoader traceId={message.traceId} />
-                )}
-              </TraceCollapsibleContent>
-            </TraceCollapsible>
-          </Trace>
+          <MessageTrace key={message.traceId} traceId={message.traceId} steps={message.steps} />
         )}
       </MessageContent>
     </Message>
@@ -256,10 +324,13 @@ export default function ChatPage() {
   const [historyState, setHistoryState] = useState<HistoryState>(sessionId ? "loading" : "idle");
   const [historyReloadSeq, setHistoryReloadSeq] = useState(0);
   const [sessionUsage, setSessionUsage] = useState<SessionUsage | null>(null);
+  const [releasingMessageId, setReleasingMessageId] = useState<string | null>(null);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
   const sessionRef = useRef("");
   const localSessionRef = useRef("");
-  const questionRef = useRef("");
-  const abortRef = useRef<AbortController | null>(null);
+  const activeRunRef = useRef<RunContext | null>(null);
+  const stopButtonRef = useRef<HTMLButtonElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const usageSeqRef = useRef(0);
   const waitingForHistory = historyState !== "idle";
 
@@ -272,37 +343,46 @@ export default function ChatPage() {
       .catch(() => undefined);
   }, []);
 
+  const cancelActiveRun = useCallback(() => {
+    const run = activeRunRef.current;
+    if (!run) return;
+    activeRunRef.current = null;
+    run.pendingDone = null;
+    run.typewriter.clear();
+    run.controller.abort();
+  }, []);
+
   const leaveMissingSession = useCallback(() => {
     usageSeqRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
+    cancelActiveRun();
     sessionRef.current = "";
     localSessionRef.current = "";
     setMessages([]);
     setSessionUsage(null);
     setBusy(false);
+    setReleasingMessageId(null);
+    setStatusAnnouncement("");
     setHistoryState("idle");
     notifyError("会话不存在或已删除。");
     navigate("/chat");
-  }, [navigate]);
+  }, [cancelActiveRun, navigate]);
 
-  useEffect(() => {
-    usageSeqRef.current += 1;
+  useLayoutEffect(() => {
     if (sessionId && sessionId === localSessionRef.current) {
       sessionRef.current = sessionId;
       return;
     }
-    abortRef.current?.abort();
-    abortRef.current = null;
+    usageSeqRef.current += 1;
+    cancelActiveRun();
     sessionRef.current = sessionId ?? "";
     localSessionRef.current = "";
     setBusy(false);
+    setReleasingMessageId(null);
+    setStatusAnnouncement("");
     setMessages([]);
     setSessionUsage(null);
-    if (!sessionId) {
-      setHistoryState("idle");
-      return;
-    }
+    setHistoryState(sessionId ? "loading" : "idle");
+    if (!sessionId) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timerId: number | undefined;
@@ -347,65 +427,96 @@ export default function ChatPage() {
       refreshUsage(sessionId, options);
     };
 
-    setHistoryState("loading");
     void loadHistory(0);
     return () => {
       window.clearTimeout(timerId);
       controller.abort();
     };
-  }, [sessionId, historyReloadSeq, leaveMissingSession, refreshUsage]);
+  }, [sessionId, historyReloadSeq, cancelActiveRun, leaveMissingSession, refreshUsage]);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useLayoutEffect(() => () => {
+    cancelActiveRun();
+    usageSeqRef.current += 1;
+  }, [cancelActiveRun]);
 
-  const patchLast = useCallback((patch: (m: ChatMessage) => Partial<ChatMessage>) => {
-    setMessages((prev) => {
-      const last = prev[prev.length - 1];
-      if (!last) return prev;
-      return [...prev.slice(0, -1), { ...last, ...patch(last) }];
-    });
-  }, []);
+  const patchMessage = (messageId: string, patch: (m: ChatMessage) => Partial<ChatMessage>) => {
+    setMessages((prev) =>
+      prev.map((m) => m.id === messageId ? { ...m, ...patch(m) } : m),
+    );
+  };
 
-  const handleEvent = useCallback(
-    (ev: ChatEvent) => {
-      switch (ev.event) {
-        case "meta":
-          if (sessionRef.current !== ev.data.session_id) {
-            sessionRef.current = ev.data.session_id;
-            localSessionRef.current = ev.data.session_id;
-            navigate(`/chat/${ev.data.session_id}`);
-          }
-          touchSession(ev.data.session_id, questionRef.current);
-          break;
-        case "token":
-          patchLast((m) => ({ content: m.content + ev.data.text }));
-          break;
-        case "reset":
-          patchLast(() => ({ content: "" }));
-          break;
-        case "done":
-          patchLast(() => ({
-            status: "done",
-            content: ev.data.response.answer,
-            citations: ev.data.response.citations,
-            traceId: ev.data.trace_id,
-            response: ev.data.response,
-            latencyMs: ev.data.latency_ms,
-          }));
-          break;
-        case "error":
-          patchLast(() => ({ status: "error", error: ev.data.message }));
-          break;
-      }
-    },
-    [patchLast, navigate, touchSession],
-  );
+  const finishRun = (announcement: string) => {
+    if (document.activeElement === stopButtonRef.current) inputRef.current?.focus();
+    setReleasingMessageId(null);
+    setBusy(false);
+    setStatusAnnouncement(announcement);
+    refreshSessions();
+    if (sessionRef.current) refreshUsage(sessionRef.current);
+  };
+
+  const append = (run: RunContext, text: string) => {
+    if (!text) return;
+    if (!run.hasContent) {
+      run.hasContent = true;
+      setStatusAnnouncement("正在显示回答。");
+    }
+    patchMessage(run.messageId, (m) => ({ content: m.content + text }));
+  };
+
+  const finalizeDone = (run: RunContext, done: PendingDone) => {
+    activeRunRef.current = null;
+    run.pendingDone = null;
+    patchMessage(run.messageId, () => ({
+      status: "done",
+      content: done.response.answer,
+      citations: done.response.citations,
+      traceId: done.trace_id,
+      response: done.response,
+      latencyMs: done.latency_ms,
+    }));
+    finishRun("回答已完成。");
+  };
+
+  const finalizeError = (run: RunContext, error: string) => {
+    cancelActiveRun();
+    patchMessage(run.messageId, () => ({ status: "error", error }));
+    finishRun(error);
+  };
+
+  const finalizeStop = (run: RunContext, visibleContent?: string) => {
+    cancelActiveRun();
+    patchMessage(run.messageId, (m) => ({
+      status: "done",
+      content: (visibleContent ?? m.content) || "（已停止生成）",
+    }));
+    finishRun("已停止生成。");
+  };
 
   const send = async (preset?: string) => {
     const question = (preset ?? input).trim();
-    if (!question || busy || waitingForHistory) return;
-    questionRef.current = question;
+    if (!question || busy || activeRunRef.current || waitingForHistory) return;
+    const run: RunContext = {
+      messageId: newId(),
+      controller: new AbortController(),
+      pendingDone: null,
+      hasContent: false,
+      typewriter: createTypewriterController({
+        onEmit: (chunk) => {
+          if (activeRunRef.current === run) append(run, chunk);
+        },
+        onDrain: () => {
+          if (activeRunRef.current !== run) return;
+          if (run.pendingDone) finalizeDone(run, run.pendingDone);
+          else setReleasingMessageId(null);
+        },
+      }),
+    };
+    activeRunRef.current = run;
     setInput("");
     setBusy(true);
+    setReleasingMessageId(null);
+    setStatusAnnouncement("思考中。");
+    const { messageId } = run;
     setMessages((prev) => [
       ...prev,
       {
@@ -418,7 +529,7 @@ export default function ChatPage() {
         traceId: "",
       },
       {
-        id: newId(),
+        id: messageId,
         role: "assistant",
         content: "",
         status: "streaming",
@@ -427,8 +538,43 @@ export default function ChatPage() {
         traceId: "",
       },
     ]);
-    const controller = new AbortController();
-    abortRef.current = controller;
+
+    const handleEvent = (ev: ChatEvent) => {
+      if (activeRunRef.current !== run) return;
+      switch (ev.event) {
+        case "meta":
+          if (sessionRef.current !== ev.data.session_id) {
+            sessionRef.current = ev.data.session_id;
+            localSessionRef.current = ev.data.session_id;
+            navigate(`/chat/${ev.data.session_id}`);
+          }
+          touchSession(ev.data.session_id, question);
+          break;
+        case "token":
+          if (run.typewriter.push(ev.data.text) === "queued") {
+            setReleasingMessageId(run.messageId);
+          } else {
+            append(run, ev.data.text);
+          }
+          break;
+        case "reset":
+          run.typewriter.clear();
+          run.pendingDone = null;
+          run.hasContent = false;
+          setReleasingMessageId(null);
+          setStatusAnnouncement("思考中。");
+          patchMessage(run.messageId, () => ({ content: "" }));
+          break;
+        case "done":
+          run.pendingDone = ev.data;
+          if (!run.typewriter.isActive()) finalizeDone(run, ev.data);
+          break;
+        case "error":
+          finalizeError(run, ev.data.message);
+          break;
+      }
+    };
+
     try {
       await api.chatStream(
         {
@@ -437,53 +583,34 @@ export default function ChatPage() {
           category: category.trim() || undefined,
         },
         handleEvent,
-        controller.signal,
+        run.controller.signal,
       );
-      patchLast((m) =>
-        m.status === "streaming" ? { status: "error", error: "连接意外中断。" } : {},
-      );
+      if (activeRunRef.current === run && !run.pendingDone) {
+        finalizeError(run, "连接意外中断。");
+      }
     } catch (e) {
-      if (controller.signal.aborted) return;
-      if (e instanceof ApiError && e.message === "请求已取消。") return;
+      if (activeRunRef.current !== run) return;
+      if (isCanceled(e)) {
+        finalizeStop(run);
+        return;
+      }
       if (e instanceof ApiError && e.status === 404) {
         leaveMissingSession();
         return;
       }
-      if (e instanceof ApiError && e.status === 409) {
-        notifyError("该会话正在生成回答，请稍后再试。");
-        patchLast(() => ({
-          status: "error",
-          error: "该会话正在生成回答，请稍后再试。",
-        }));
-        return;
-      }
-      notifyError(e);
-      patchLast(() => ({ status: "error", error: errorText(e) }));
-    } finally {
-      if (abortRef.current === controller) {
-        abortRef.current = null;
-        setBusy(false);
-        refreshSessions();
-        if (sessionRef.current) {
-          refreshUsage(sessionRef.current);
-        }
-      }
+      const message = e instanceof ApiError && e.status === 409
+        ? "该会话正在生成回答，请稍后再试。"
+        : errorText(e);
+      notifyError(message);
+      finalizeError(run, message);
     }
   };
 
   const stop = () => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setBusy(false);
-    patchLast((m) =>
-      m.status === "streaming"
-        ? { status: "done", content: m.content || "（已停止生成）" }
-        : {},
-    );
-    refreshSessions();
-    if (sessionRef.current) {
-      refreshUsage(sessionRef.current);
-    }
+    const run = activeRunRef.current;
+    if (!run) return;
+    const content = messages.find((m) => m.id === run.messageId)?.content ?? "";
+    finalizeStop(run, content);
   };
 
   const suggestions = (
@@ -508,6 +635,7 @@ export default function ChatPage() {
     <div className="flex flex-col gap-2">
       <InputGroup className="rounded-lg has-[[data-slot=input-group-control]:focus-visible]:border-input! has-[[data-slot=input-group-control]:focus-visible]:ring-0!">
         <InputGroupTextarea
+          ref={inputRef}
           rows={2}
           aria-label="问题"
           placeholder="输入问题（Enter 发送，Shift + Enter 换行）"
@@ -546,6 +674,7 @@ export default function ChatPage() {
           </Select>
           {busy ? (
             <InputGroupButton
+              ref={stopButtonRef}
               variant="secondary"
               size="sm"
               className="ml-auto"
@@ -578,9 +707,12 @@ export default function ChatPage() {
     </p>
   );
 
+  const announcement = <div className="sr-only" role="status" aria-live="polite">{statusAnnouncement}</div>;
+
   if (messages.length === 0 && historyState === "idle") {
     return (
       <div className="flex h-full flex-col items-center justify-center px-4">
+        {announcement}
         <div className="w-full max-w-3xl">
           <Empty className="mb-4 flex-none">
             <EmptyHeader className="max-w-none">
@@ -604,6 +736,7 @@ export default function ChatPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {announcement}
       <MessageScrollerProvider autoScroll defaultScrollPosition="end">
         <div className="min-h-0 flex-1">
           <MessageScroller>
@@ -652,6 +785,7 @@ export default function ChatPage() {
                         message={m}
                         usage={turnUsage(m, sessionUsage)}
                         showTrace={isAdmin}
+                        isReleasing={m.id === releasingMessageId}
                       />
                     )}
                   </MessageScrollerItem>
