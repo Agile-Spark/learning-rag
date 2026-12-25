@@ -21,7 +21,9 @@ FALLBACK_HEADER = "未能生成通过校验的回答，以下是检索到的最�
 _REFUSAL_MARKERS = ("没有找到", "未找到", "没有相关", "无法从", "资料中没有", "知识库中没有")
 
 # 纯拒答：整段回复只有拒答与澄清引导，不夹带任何业务/规则断言。
-_REFUSAL_CLAUSE_SPLIT = re.compile(r"[。！？!?；;，,、\n]+")
+_REFUSAL_SENTENCE_SPLIT = re.compile(r"[。！？!?\n]+")
+_REFUSAL_CLAUSE_SPLIT = re.compile(r"[；;，,、]+")
+_REFUSAL_CONTRAST_SPLIT = re.compile(r"但|但是|不过|然而|可是|却|只是|并且|而且|同时|另外|此外")
 _REFUSAL_GUIDANCE_PREFIXES = (
     "请补充",
     "请说明",
@@ -61,6 +63,18 @@ _REFUSAL_ASSERTION_WORDS = (
     "条件",
     "资格",
     "义务",
+    "计入",
+    "享受",
+    "发放",
+    "扣除",
+    "缴纳",
+    "视为",
+    "属于",
+    "按照",
+    "参照",
+    "算作",
+    "纳入",
+    "适用",
 )
 _REFUSAL_TOPIC_WORDS = (
     "报销",
@@ -77,6 +91,47 @@ _REFUSAL_TOPIC_WORDS = (
     "加班",
     "工作日",
     "自然日",
+)
+_REFUSAL_FILLER_PHRASES = (
+    "抱歉",
+    "很抱歉",
+    "对不起",
+    "不好意思",
+    "谢谢",
+    "感谢",
+    "我不确定",
+    "我不能确定",
+    "无法确定",
+    "无法判断",
+    "不能确定",
+    "我不想凭猜测回答",
+    "我不希望凭猜测回答",
+    "我不能凭猜测回答",
+    "不想凭猜测回答",
+    "暂时无法回答",
+    "无法回答",
+    "不能回答",
+    "无法给出",
+    "无法提供",
+    "关于这个问题",
+    "这个问题",
+    "您的问题",
+    "该问题",
+    "请见谅",
+    "理解",
+    "场景",
+    "情况",
+    "细节",
+    "信息",
+    "名称",
+    "制度名称",
+    "具体制度名称",
+    "具体名称",
+    "具体场景",
+    "具体细节",
+    "更多信息",
+    "更多细节",
+    "相关制度",
 )
 _REFUSAL_ASSERTION_RE = re.compile(r"\d|\[|元|%|％|个月|小时|工作日|自然日|天|日")
 
@@ -108,24 +163,56 @@ def is_refusal(text: str) -> bool:
 def _has_refusal_assertion(clause: str) -> bool:
     if _REFUSAL_ASSERTION_RE.search(clause):
         return True
-    return any(word in clause for word in _REFUSAL_ASSERTION_WORDS)
+    if any(word in clause for word in _REFUSAL_ASSERTION_WORDS):
+        return True
+    return any(word in clause for word in _REFUSAL_TOPIC_WORDS)
+
+
+def _is_filler_clause(clause: str) -> bool:
+    remainder = clause
+    for phrase in sorted(_REFUSAL_FILLER_PHRASES, key=len, reverse=True):
+        remainder = remainder.replace(phrase, "")
+    return not remainder.strip()
+
+
+def _refusal_clause_is_pure(clause: str) -> bool:
+    for segment in _REFUSAL_CONTRAST_SPLIT.split(clause):
+        if any(marker in segment for marker in _REFUSAL_MARKERS):
+            continue
+        if not segment.strip() or _is_filler_clause(segment):
+            continue
+        if _has_refusal_assertion(segment):
+            return False
+    return True
 
 
 def is_pure_refusal(text: str) -> bool:
     """仅当整段回复只是在拒答、没有夹带实质性业务/规则断言时返回 True。"""
     if not is_refusal(text):
         return False
-    for raw in _REFUSAL_CLAUSE_SPLIT.split(text):
-        clause = raw.strip()
-        if not clause:
+    for sentence in _REFUSAL_SENTENCE_SPLIT.split(text):
+        if not sentence.strip():
             continue
-        if any(marker in clause for marker in _REFUSAL_MARKERS):
-            if _has_refusal_assertion(clause):
-                return False
-            continue
-        if any(clause.startswith(prefix) for prefix in _REFUSAL_GUIDANCE_PREFIXES):
-            continue
-        if _has_refusal_assertion(clause) or any(word in clause for word in _REFUSAL_TOPIC_WORDS):
+        guidance_active = False
+        for raw in _REFUSAL_CLAUSE_SPLIT.split(sentence):
+            clause = raw.strip()
+            if not clause:
+                continue
+            if any(marker in clause for marker in _REFUSAL_MARKERS):
+                if not _refusal_clause_is_pure(clause):
+                    return False
+                guidance_active = False
+                continue
+            prefix = next((p for p in _REFUSAL_GUIDANCE_PREFIXES if clause.startswith(p)), "")
+            if prefix:
+                if _has_refusal_assertion(clause[len(prefix) :]):
+                    return False
+                guidance_active = True
+                continue
+            if guidance_active and _is_filler_clause(clause):
+                continue
+            if _is_filler_clause(clause):
+                continue
             return False
     return True
 

@@ -728,9 +728,9 @@ def test_high_risk_failed_turn_history_and_trace_keep_only_final_answer(tmp_path
     ("question", "evidence", "candidate"),
     [
         (
-            "员工出差未经批准可以报销住宿费吗？",
-            ["未经批准不得报销。"],
-            "不经批准可以报销。[1]",
+            "员工能使用年假吗？",
+            ["员工不得使用年假。"],
+            "员工能使用年假。[1]",
         ),
         (
             "住宿费和市内交通补贴每日上限是多少？",
@@ -793,6 +793,109 @@ def test_pure_refusal_skips_judge_but_mixed_refusal_runs_judge(tmp_path: Path) -
     mixed_response = _done(mixed_events)["response"]
     assert mixed_response["validation"]["fallback"] is True
     assert mixed not in _tokens(mixed_events)
+
+
+@pytest.mark.parametrize(
+    ("question", "evidence", "candidate"),
+    [
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "员工出差住宿费审批通过前可以报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "员工出差住宿费只需提交审批即可报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "员工出差住宿费有审批记录即可报销。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "有权审批的领导可以报销住宿费。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "员工出差住宿费可凭发票报销。[1]",
+        ),
+        (
+            "员工出差住宿费可以报销吗？",
+            ["出差申请须审批。住宿费一律不得报销。"],
+            "审批通过后可以报销住宿费。[1]",
+        ),
+        (
+            "迟到不得申诉吗？",
+            ["未经批准不得报销。迟到不得申诉。"],
+            "审批通过后可以申诉迟到记录。[1]",
+        ),
+        (
+            "员工出差住宿费每日上限是多少？",
+            [LODGING_TEXT],
+            "资料中没有找到相关规定，未经批准可以报销住宿费。",
+        ),
+    ],
+)
+def test_rule_failures_are_not_overturned_by_supported_judge(
+    tmp_path: Path, question: str, evidence: list[str], candidate: str
+) -> None:
+    hits = [make_hit(index + 1, text=text) for index, text in enumerate(evidence)]
+    chat = FakeChat(answers=[candidate], judge_verdict="supported")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, question)
+
+    assert chat.judge_calls == 0
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert candidate not in _tokens(events)
+    assert candidate not in response["answer"]
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expect_judge"),
+    [
+        ("没有找到相关规定。建议按照每天 500 元的标准报销[1]。", True),
+        ("没有找到相关规定。病假计入考勤。", False),
+        ("没有找到相关规定但按旷工处理。", False),
+    ],
+)
+def test_mixed_refusal_with_assertion_is_not_treated_as_pure(
+    tmp_path: Path, candidate: str, expect_judge: bool
+) -> None:
+    hits = [make_hit(1, text=LODGING_TEXT)]
+    chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+
+    assert (chat.judge_calls > 0) is expect_judge
+    response = _done(events)["response"]
+    assert response["validation"]["fallback"] is True
+    assert candidate not in _tokens(events)
+    assert candidate not in response["answer"]
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "资料中没有找到与请假审批有关的规定。",
+        "资料中没有找到住宿费的每日上限。",
+        "无法从资料判断是否可以请假。",
+    ],
+)
+def test_pure_refusal_mentioning_rule_topic_skips_judge(tmp_path: Path, candidate: str) -> None:
+    hits = [make_hit(1, text=LODGING_TEXT)]
+    chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
+    runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
+    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+
+    assert chat.judge_calls == 0
+    response = _done(events)["response"]
+    assert response["validation"]["passed"] and not response["validation"]["fallback"]
+    assert response["answer"] == candidate
 
 
 # ---- 证据审计：QA-03 判断检索证据是否足以支持回答 ----

@@ -13,7 +13,7 @@ from typing import Any
 
 from rag_agent.rag.generation.fact_numbers import parse_number_token, parse_year_token
 from rag_agent.rag.generation.fact_spans import direction_in, direction_near, period_near
-from rag_agent.rag.generation.prompts import is_refusal
+from rag_agent.rag.generation.prompts import is_pure_refusal
 
 _CITATION = re.compile(r"\[(\d{1,3})\]")
 _LIST_NUMBER = re.compile(r"(?m)^\s*\d+[.、)）]\s*")
@@ -60,17 +60,38 @@ _UNAPPROVED_RE = re.compile(
     r".{0,8}(?:批准|审批)"
     r"|(?:没有|未|没)(?:批准|审批)"
 )
+_APPROVER = (
+    r"(?:领导|部门|公司|主管|经理|上级|人事|财务|相关|有关|直接|分管|"
+    r"总经理|负责人|书面|事先|提前)"
+)
 _GRANTED_APPROVAL_RE = re.compile(
     r"(?:获得|已获|得到).{0,8}(?:批准|审批)"
     r"|(?<![未没])经.{0,8}(?:批准|审批)"
-    r"|(?<![无毋不未没])(?:需要|必须|须经|须|需(?!求)).{0,4}(?:批准|审批)"
-    r"|(?<![没未不])有.{0,4}(?:批准|审批)(?!权)"
+    rf"|(?<![无毋不未没])(?:需要|必须|须经|须|需(?!求))(?:经)?(?:{_APPROVER}){{0,2}}"
+    r"(?:的)?(?:批准|审批)"
+    rf"|(?<![没未不])有(?:{_APPROVER}){{0,2}}(?:的)?(?:批准|审批)"
+    r"(?!权|记录|记|手续|流程|制度|文件|证明|材料)"
     r"|(?:批准|审批)(?:已经|已)?(?:通过|同意|完成|办结)(?:了)?(?:之后|以后|后)?"
     r"|(?:批准|审批)(?:之后|以后|后)"
     r"|已(?:经)?(?:通过|同意|完成)?(?:批准|审批)"
 )
-_REIMBURSE_GRANT_RE = re.compile(r"(?:可以|允许|能够|许可|可|能|即可)报销")
-_POS_CAPABILITY_RE = re.compile(r"(?:可|能)(?=报销|申诉|申请|请假|咨询)")
+_APPROVAL_WAIVER_RE = re.compile(r"(?:无需|无须|不需要|不用|不必|不需).{0,6}(?:批准|审批)")
+_GRANTED_APPROVAL_BAD_AFTER_RE = re.compile(r"(?:之前|以前|前|与否|是否|能否|尚未|还没|未|没|不)")
+_GRANTED_APPROVAL_BAD_BEFORE_RE = re.compile(
+    r"(?:无需|无须|不需要|不用|不必|不需).{0,4}$|(?:无|毋|不|未|没)$"
+)
+_APPROVAL_CONDITION_RE = re.compile(
+    r"(?:未经|没经|没有经过|未经过|没有得到|未得到|没有获|未获)"
+    r".{0,8}(?:批准|审批)"
+    r"|(?:没有|未|没)(?:批准|审批)"
+    rf"|(?<![无毋不未没])(?:需要|必须|须经|须|需(?!求))(?:经)?(?:{_APPROVER}){{0,2}}"
+    r"(?:的)?(?:批准|审批)"
+    r"|(?<![未没])经.{0,8}(?:批准|审批)"
+    r"|(?:批准|审批)(?:已经|已)?(?:通过|同意|完成|办结)?(?:了)?(?:之后|以后|后)"
+)
+_GRANT_COMPLEMENT = r"[^，。；！？、\s]{0,6}?"
+_REIMBURSE_GRANT_RE = re.compile(rf"(?:可以|允许|能够|许可|即可|可|能){_GRANT_COMPLEMENT}报销")
+_POS_CAPABILITY_RE = re.compile(rf"(?:可|能){_GRANT_COMPLEMENT}(?=报销|申诉|申请|请假|咨询)")
 
 _NEG_MARKERS = (
     "不允许",
@@ -133,6 +154,12 @@ class _SupportUnit:
     facts: tuple[_Fact, ...]
 
 
+@dataclass(frozen=True)
+class _ApprovalRequirement:
+    actions: frozenset[str]
+    objects: frozenset[str]
+
+
 class _SpanMatch:
     def __init__(self, start: int, end: int) -> None:
         self._span = (start, end)
@@ -156,7 +183,7 @@ def validate_answer(
     valid = [n for n in cited if 1 <= n <= len(citations)]
     if any(n not in valid for n in cited):
         issues.append("invalid_citation")
-    if require_citation and text and not valid and not is_refusal(text):
+    if require_citation and text and not valid and not is_pure_refusal(text):
         issues.append("missing_citation")
 
     ungrounded: list[str] = []
@@ -199,6 +226,12 @@ def _check_claims(
     return issues, sorted(missing_values, key=_number_sort_key)
 
 
+def _is_dangling_approval(part: str) -> bool:
+    if not any(marker in part for marker in _APPROVAL_MARKERS):
+        return False
+    return not any(word in part for word in _BEHAVIOR_WORDS) and _REIMBURSE not in part
+
+
 def _iter_claims(answer: str, valid: list[int]) -> list[tuple[str, list[int]]]:
     claims: list[tuple[str, list[int]]] = []
     valid_set = set(valid)
@@ -211,19 +244,40 @@ def _iter_claims(answer: str, valid: list[int]) -> list[tuple[str, list[int]]]:
                 continue
             segment_cites = [n for n in _citation_ids(segment) if n in valid_set]
             last_objects: set[str] = set()
+            pending_approval = ""
+            pending_cites: list[int] = []
             for part in _CLAIM_SPLIT.split(segment):
                 if not part.strip():
                     continue
                 part_cites = [n for n in _citation_ids(part) if n in valid_set]
                 inherited = part_cites or segment_cites or sentence_cites
-                part_objects = _objects_in(_prepare(part))
+                prepared_part = _prepare(part)
+                part_objects = _objects_in(prepared_part)
                 if part_objects:
                     last_objects = part_objects
+                if _is_dangling_approval(prepared_part):
+                    pending_approval = f"{pending_approval}{part}"
+                    pending_cites = part_cites or pending_cites
+                    continue
+                if pending_approval:
+                    combined = f"{pending_approval}{part}"
+                    cites = part_cites or pending_cites or inherited
+                    if not _objects_in(_prepare(combined)) and last_objects:
+                        combined = _with_objects(combined, last_objects)
+                    claims.append((combined, cites))
+                    pending_approval = ""
+                    pending_cites = []
+                    continue
+                if part_objects:
                     claims.append((part, inherited))
                 elif last_objects:
                     claims.append((_with_objects(part, last_objects), inherited))
                 else:
                     claims.append((part, inherited))
+            if pending_approval:
+                if not _objects_in(_prepare(pending_approval)) and last_objects:
+                    pending_approval = _with_objects(pending_approval, last_objects)
+                claims.append((pending_approval, pending_cites or segment_cites or sentence_cites))
     return claims
 
 
@@ -255,7 +309,9 @@ def _check_one_claim(claim: str, cited_texts: list[str]) -> tuple[list[str], set
 
     prepared_sources = [_prepare(text) for text in cited_texts]
     claim_objects = _objects_in(claim_text)
-    matched_support = _support_for_objects(prepared_sources, claim_objects)
+    matched_support_texts = _support_texts_for_objects(cited_texts, claim_objects)
+    matched_support = "".join(_prepare(text) for text in matched_support_texts)
+    requirements = _approval_requirements(matched_support_texts)
     support_units = _support_units(cited_texts)
     claim_facts = _extract_facts(claim_text)
     for fact in claim_facts:
@@ -267,22 +323,79 @@ def _check_one_claim(claim: str, cited_texts: list[str]) -> tuple[list[str], set
         elif status == "mismatch":
             issues.append("unsupported_fact")
 
-    if _is_negation_flip(claim_text, matched_support):
+    if _is_negation_flip(claim_text, matched_support, requirements):
         issues.append("negation_flip")
-    if _is_missing_condition(claim_text, matched_support):
+    if _is_missing_condition(claim_text, matched_support, requirements):
         issues.append("missing_condition")
     if _is_scope_mismatch(claim_text, "".join(prepared_sources)):
         issues.append("scope_mismatch")
     return issues, missing
 
 
-def _support_for_objects(sources: list[str], objects: set[str]) -> str:
+def _support_texts_for_objects(texts: list[str], objects: set[str]) -> list[str]:
     if not objects:
-        return "".join(sources)
-    matched = [text for text in sources if _objects_in(text) & objects]
-    if matched:
-        return "".join(matched)
-    return "".join(sources)
+        return list(texts)
+    matched = [text for text in texts if _objects_in(_prepare(text)) & objects]
+    return matched or list(texts)
+
+
+def _approval_requirements(texts: list[str]) -> list[_ApprovalRequirement]:
+    requirements: list[_ApprovalRequirement] = []
+    for text in texts:
+        for sentence in _SOURCE_SENTENCE_SPLIT.split(text):
+            if not sentence.strip():
+                continue
+            last_objects: set[str] = set()
+            pending_objects: set[str] = set()
+            pending = False
+            for part in _SOURCE_PART_SPLIT.split(sentence):
+                prepared = _prepare(part)
+                if not prepared:
+                    continue
+                objects = _objects_in(prepared)
+                if objects:
+                    last_objects = objects
+                else:
+                    objects = set(last_objects)
+                has_condition = bool(_APPROVAL_CONDITION_RE.search(prepared)) and not any(
+                    marker in prepared for marker in _WAIVE_APPROVAL_MARKERS
+                )
+                actions = {word for word in _BEHAVIOR_WORDS if word in prepared}
+                if pending:
+                    if actions:
+                        requirements.append(
+                            _ApprovalRequirement(
+                                actions=frozenset(actions),
+                                objects=frozenset(pending_objects | objects),
+                            )
+                        )
+                        pending = False
+                        pending_objects = set()
+                    elif objects:
+                        pending_objects |= objects
+                    if has_condition:
+                        pending = True
+                        pending_objects |= objects
+                    continue
+                if has_condition:
+                    if actions:
+                        requirements.append(
+                            _ApprovalRequirement(
+                                actions=frozenset(actions),
+                                objects=frozenset(objects),
+                            )
+                        )
+                    else:
+                        pending = True
+                        pending_objects = set(objects)
+            if pending:
+                requirements.append(
+                    _ApprovalRequirement(
+                        actions=frozenset(),
+                        objects=frozenset(pending_objects),
+                    )
+                )
+    return requirements
 
 
 def _support_units(sources: list[str]) -> list[_SupportUnit]:
@@ -556,16 +669,38 @@ def _permission_markers() -> tuple[str, ...]:
     return _POS_MARKERS + ("可", "能")
 
 
-def _is_negation_flip(claim: str, support: str) -> bool:
+def _requirements_cover(
+    requirements: list[_ApprovalRequirement], actions: set[str], objects: set[str]
+) -> bool:
+    for requirement in requirements:
+        if requirement.actions:
+            if requirement.actions & actions:
+                return True
+            continue
+        if requirement.objects and objects:
+            if requirement.objects & objects:
+                return True
+            continue
+        if not requirement.objects:
+            return True
+    return False
+
+
+def _is_negation_flip(claim: str, support: str, requirements: list[_ApprovalRequirement]) -> bool:
     if _polarity(support) != "neg" or _polarity(claim) != "pos":
-        return False
-    if _requires_approval(support) and _has_granted_approval(claim):
         return False
     claim_actions = _marker_actions(claim, _permission_markers()) | _reimburse_grant_actions(claim)
     support_actions = _marker_actions(support, _NEG_MARKERS)
-    if claim_actions and support_actions:
-        return bool(claim_actions & support_actions)
     claim_objects = _objects_in(claim)
+    if claim_actions and support_actions:
+        flipped = claim_actions & support_actions
+        if not flipped:
+            return False
+        if _has_granted_approval(claim):
+            return any(
+                not _requirements_cover(requirements, {action}, claim_objects) for action in flipped
+            )
+        return True
     support_objects = _objects_in(support)
     return bool(claim_objects and support_objects and not claim_objects.isdisjoint(support_objects))
 
@@ -588,8 +723,8 @@ def _marker_actions(text: str, markers: tuple[str, ...]) -> set[str]:
             if idx < 0:
                 break
             if marker in {"可", "能"}:
-                nxt = text[idx + 1 : idx + 3]
-                if not any(nxt.startswith(word) for word in _BEHAVIOR_WORDS):
+                tail_window = masked[idx + 1 : idx + 9]
+                if not any(word in tail_window for word in _BEHAVIOR_WORDS):
                     start = idx + 1
                     continue
             window = text[max(0, idx - 4) : idx + len(marker) + 10]
@@ -609,13 +744,24 @@ def _marker_actions(text: str, markers: tuple[str, ...]) -> set[str]:
 def _is_unapproved(text: str) -> bool:
     if any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
         return False
+    if _APPROVAL_WAIVER_RE.search(text):
+        return False
     return bool(_UNAPPROVED_RE.search(text))
 
 
 def _has_granted_approval(text: str) -> bool:
     if _is_unapproved(text) or any(marker in text for marker in _WAIVE_APPROVAL_MARKERS):
         return False
-    return bool(_GRANTED_APPROVAL_RE.search(text))
+    if _APPROVAL_WAIVER_RE.search(text):
+        return False
+    for match in _GRANTED_APPROVAL_RE.finditer(text):
+        start, end = match.span()
+        if _GRANTED_APPROVAL_BAD_AFTER_RE.match(text, end):
+            continue
+        if _GRANTED_APPROVAL_BAD_BEFORE_RE.search(text[max(0, start - 6) : start]):
+            continue
+        return True
+    return False
 
 
 def _retains_approval(text: str) -> bool:
@@ -626,17 +772,18 @@ def _retains_approval(text: str) -> bool:
     return _has_granted_approval(text)
 
 
-def _is_missing_condition(claim: str, support: str) -> bool:
-    if not _requires_approval(support):
+def _is_missing_condition(
+    claim: str, support: str, requirements: list[_ApprovalRequirement]
+) -> bool:
+    del support
+    if not requirements:
         return False
     if not _grants_reimburse(claim):
         return False
+    claim_objects = _objects_in(claim)
+    if not _requirements_cover(requirements, {_REIMBURSE}, claim_objects):
+        return False
     return not _retains_approval(claim)
-
-
-def _requires_approval(text: str) -> bool:
-    has_approval = any(marker in text for marker in _APPROVAL_MARKERS)
-    return has_approval and _REIMBURSE in text and _polarity(text) == "neg"
 
 
 def _grants_reimburse(text: str) -> bool:

@@ -293,6 +293,7 @@ def test_unapproved_phrases_are_not_treated_as_granted() -> None:
         "未得到批准可以报销",
         "没有经过批准可以报销",
         "没经批准可以报销",
+        "不经批准可以报销",
     )
     for phrase in phrases:
         answer = f"员工出差住宿费每日上限为 500 元，{phrase}。[1]"
@@ -674,3 +675,86 @@ def test_non_integer_wan_conversion_is_exact() -> None:
     assert same["passed"], same
     assert chinese_same["passed"], chinese_same
     assert not wrong["passed"], wrong
+
+
+def test_approval_temporal_and_alternative_qualifiers_are_blocked() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    phrases = (
+        "审批通过前可以报销",
+        "审批通过之前可以报销",
+        "审批通过与否都可以报销",
+        "无需等审批通过可以报销",
+        "批准前可以报销",
+    )
+    for phrase in phrases:
+        answer = f"员工出差住宿费每日上限为 500 元，{phrase}。[1]"
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (phrase, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+
+
+def test_non_granting_approval_phrases_are_blocked() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    phrases = (
+        "只需提交审批即可报销",
+        "有审批记录即可报销",
+        "有权审批的领导可以报销",
+    )
+    for phrase in phrases:
+        answer = f"员工出差住宿费每日上限为 500 元，{phrase}。[1]"
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (phrase, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+
+
+def test_approval_condition_is_bound_to_action_and_clause() -> None:
+    cases = (
+        (
+            "出差申请须审批。住宿费一律不得报销。",
+            "审批通过后可以报销住宿费。[1]",
+        ),
+        (
+            "未经批准不得报销。迟到不得申诉。",
+            "审批通过后可以申诉迟到记录。[1]",
+        ),
+    )
+    for source, answer in cases:
+        result = _check_source(answer, source)
+        assert not result["passed"], (source, answer, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+
+
+def test_approval_condition_with_chinese_comma_passes() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    answers = (
+        "员工出差住宿费审批通过后，可以报销。[1]",
+        "员工出差住宿费每日上限为 500 元，需领导批准，方可报销。[1]",
+    )
+    for answer in answers:
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert result["passed"], (answer, result)
+
+
+def test_bare_ke_with_complement_is_blocked_as_missing_condition() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    answers = (
+        "员工出差住宿费可凭发票报销。[1]",
+        "员工出差住宿费可按标准报销。[1]",
+    )
+    for answer in answers:
+        result = validate_answer(answer, citations, _LODGING, require_citation=True)
+        assert not result["passed"], (answer, result)
+        assert "negation_flip" in result["issues"] or "missing_condition" in result["issues"]
+
+
+def test_mixed_refusal_without_citation_is_blocked_by_rules() -> None:
+    citations = [{"index": 1, "text": _LODGING}]
+    mixed = validate_answer(
+        "资料中没有找到相关规定，未经批准可以报销住宿费。",
+        citations,
+        _LODGING,
+        require_citation=True,
+    )
+    pure = validate_answer("资料中没有找到相关规定。", citations, _LODGING, require_citation=True)
+    assert not mixed["passed"] and "missing_citation" in mixed["issues"]
+    assert pure["passed"]

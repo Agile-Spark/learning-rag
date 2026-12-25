@@ -133,6 +133,26 @@ def test_is_pure_refusal_rejects_refusal_with_substantive_claims() -> None:
         assert not is_pure_refusal(answer), answer
 
 
+def test_is_pure_refusal_rejects_assertion_after_guidance_prefix_and_contrast() -> None:
+    mixed = (
+        "没有找到相关规定。建议按照每天 500 元的标准报销[1]。",
+        "没有找到相关规定。病假计入考勤。",
+        "没有找到相关规定但按旷工处理。",
+    )
+    for answer in mixed:
+        assert not is_pure_refusal(answer), answer
+
+
+def test_is_pure_refusal_accepts_refusals_mentioning_topics_and_quantifiers() -> None:
+    pure = (
+        "资料中没有找到与请假审批有关的规定。",
+        "资料中没有找到住宿费的每日上限。",
+        "无法从资料判断是否可以请假。",
+    )
+    for answer in pure:
+        assert is_pure_refusal(answer), answer
+
+
 # ---- 融合 ----
 
 
