@@ -77,6 +77,8 @@ import { notifyError } from "../lib/notify";
 // 限定检索的文档类别；空字符串表示不限。可选值与上传时填写的「类别」一致
 const ALL_CATEGORIES = "all";
 const CATEGORY_OPTIONS = ["现行制度", "内控"];
+const HISTORY_POLL_INTERVAL_MS = 1000;
+const HISTORY_POLL_MAX_ATTEMPTS = 60;
 
 // 从评测集 dataset/kb_qa_testset_100.csv 随机抽取的短问句，空对话时一键发送
 const CHAT_SUGGESTIONS = [
@@ -88,6 +90,7 @@ const CHAT_SUGGESTIONS = [
 ];
 
 type MessageStatus = "streaming" | "done" | "error";
+type HistoryState = "idle" | "loading" | "generating" | "poll-timeout";
 
 interface ChatMessage {
   id: string;
@@ -250,14 +253,27 @@ export default function ChatPage() {
   const [input, setInput] = useState("");
   const [category, setCategory] = useState("");
   const [busy, setBusy] = useState(false);
-  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyState, setHistoryState] = useState<HistoryState>(sessionId ? "loading" : "idle");
+  const [historyReloadSeq, setHistoryReloadSeq] = useState(0);
   const [sessionUsage, setSessionUsage] = useState<SessionUsage | null>(null);
   const sessionRef = useRef("");
   const localSessionRef = useRef("");
   const questionRef = useRef("");
   const abortRef = useRef<AbortController | null>(null);
+  const usageSeqRef = useRef(0);
+  const waitingForHistory = historyState !== "idle";
+
+  const refreshUsage = useCallback((id: string, options?: { poll?: boolean; signal?: AbortSignal }) => {
+    const seq = ++usageSeqRef.current;
+    void api.chatSessionUsage(id, options)
+      .then((usage) => {
+        if (seq === usageSeqRef.current) setSessionUsage(usage);
+      })
+      .catch(() => undefined);
+  }, []);
 
   const leaveMissingSession = useCallback(() => {
+    usageSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     sessionRef.current = "";
@@ -265,11 +281,13 @@ export default function ChatPage() {
     setMessages([]);
     setSessionUsage(null);
     setBusy(false);
+    setHistoryState("idle");
     notifyError("会话不存在或已删除。");
     navigate("/chat");
   }, [navigate]);
 
   useEffect(() => {
+    usageSeqRef.current += 1;
     if (sessionId && sessionId === localSessionRef.current) {
       sessionRef.current = sessionId;
       return;
@@ -282,14 +300,18 @@ export default function ChatPage() {
     setMessages([]);
     setSessionUsage(null);
     if (!sessionId) {
-      setLoadingHistory(false);
+      setHistoryState("idle");
       return;
     }
     const controller = new AbortController();
-    setLoadingHistory(true);
-    Promise.all([api.chatHistory(sessionId), api.chatSessionUsage(sessionId)])
-      .then(([history, usage]) => {
-        if (controller.signal.aborted) return;
+    const { signal } = controller;
+    let timerId: number | undefined;
+
+    const loadHistory = async (attempt: number) => {
+      const options = { poll: attempt > 0, signal };
+      try {
+        const history = await api.chatHistory(sessionId, options);
+        if (signal.aborted) return;
         setMessages(
           history.messages.map((m) => ({
             id: newId(),
@@ -301,26 +323,37 @@ export default function ChatPage() {
             traceId: m.trace_id ?? "",
           })),
         );
-        setSessionUsage(usage);
-      })
-      .catch((e) => {
-        if (controller.signal.aborted) return;
+      } catch (e) {
+        if (signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
         if (e instanceof ApiError && e.message === "请求已取消。") return;
+        if (e instanceof ApiError && e.status === 409) {
+          if (attempt >= HISTORY_POLL_MAX_ATTEMPTS) {
+            setHistoryState("poll-timeout");
+            return;
+          }
+          setHistoryState("generating");
+          timerId = window.setTimeout(() => void loadHistory(attempt + 1), HISTORY_POLL_INTERVAL_MS);
+          return;
+        }
+        setHistoryState("idle");
         if (e instanceof ApiError && e.status === 404) {
           leaveMissingSession();
-          return;
+        } else if (!(e instanceof ApiError && e.status === 401)) {
+          notifyError(e);
         }
-        if (e instanceof ApiError && e.status === 409) {
-          notifyError("该会话正在生成回答，请稍后再试。");
-          return;
-        }
-        notifyError(e);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoadingHistory(false);
-      });
-    return () => controller.abort();
-  }, [sessionId, leaveMissingSession]);
+        return;
+      }
+      setHistoryState("idle");
+      refreshUsage(sessionId, options);
+    };
+
+    setHistoryState("loading");
+    void loadHistory(0);
+    return () => {
+      window.clearTimeout(timerId);
+      controller.abort();
+    };
+  }, [sessionId, historyReloadSeq, leaveMissingSession, refreshUsage]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -369,7 +402,7 @@ export default function ChatPage() {
 
   const send = async (preset?: string) => {
     const question = (preset ?? input).trim();
-    if (!question || busy) return;
+    if (!question || busy || waitingForHistory) return;
     questionRef.current = question;
     setInput("");
     setBusy(true);
@@ -432,10 +465,7 @@ export default function ChatPage() {
         setBusy(false);
         refreshSessions();
         if (sessionRef.current) {
-          void api
-            .chatSessionUsage(sessionRef.current)
-            .then(setSessionUsage)
-            .catch(() => undefined);
+          refreshUsage(sessionRef.current);
         }
       }
     }
@@ -452,10 +482,7 @@ export default function ChatPage() {
     );
     refreshSessions();
     if (sessionRef.current) {
-      void api
-        .chatSessionUsage(sessionRef.current)
-        .then(setSessionUsage)
-        .catch(() => undefined);
+      refreshUsage(sessionRef.current);
     }
   };
 
@@ -485,6 +512,7 @@ export default function ChatPage() {
           aria-label="问题"
           placeholder="输入问题（Enter 发送，Shift + Enter 换行）"
           value={input}
+          disabled={waitingForHistory}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -531,7 +559,7 @@ export default function ChatPage() {
               variant="default"
               size="sm"
               className="ml-auto"
-              disabled={!input.trim()}
+              disabled={!input.trim() || waitingForHistory}
               onClick={() => void send()}
             >
               <ArrowUp />
@@ -550,7 +578,7 @@ export default function ChatPage() {
     </p>
   );
 
-  if (messages.length === 0 && !loadingHistory) {
+  if (messages.length === 0 && historyState === "idle") {
     return (
       <div className="flex h-full flex-col items-center justify-center px-4">
         <div className="w-full max-w-3xl">
@@ -584,9 +612,23 @@ export default function ChatPage() {
                 aria-busy={busy}
                 className="mx-auto w-full max-w-3xl px-4 pt-14 pb-6"
               >
-                {loadingHistory && (
+                {historyState === "loading" && (
                   <div className="flex justify-center py-16">
                     <Spinner className="size-6" />
+                  </div>
+                )}
+                {historyState === "generating" && (
+                  <div role="status" className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+                    <Spinner className="size-5" />
+                    <span>该会话正在生成回答，完成后将自动加载历史…</span>
+                  </div>
+                )}
+                {historyState === "poll-timeout" && (
+                  <div className="flex flex-col items-center gap-3 py-16 text-sm text-muted-foreground">
+                    <p role="status">回答仍在生成中，自动等待已超时，请稍后重试。</p>
+                    <Button variant="outline" onClick={() => setHistoryReloadSeq((n) => n + 1)}>
+                      重新加载
+                    </Button>
                   </div>
                 )}
                 {messages.map((m) => (

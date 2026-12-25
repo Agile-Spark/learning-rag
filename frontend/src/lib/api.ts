@@ -442,14 +442,36 @@ export async function login(username: string, password: string): Promise<AuthUse
 
 export async function fetchMe(): Promise<AuthUser> {
   const started = generation;
-  const resp = await fetch("/api/auth/me", { credentials: "include" });
+  let resp: Response;
+  try {
+    resp = await fetch("/api/auth/me", { credentials: "include" });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new ApiError(0, "认证服务暂不可用，请稍后重试。");
+  }
   if (started !== generation) throw new ApiError(0, "请求已取消。");
   if (resp.status === 503) throw new ApiError(503, "认证服务暂不可用，请稍后重试。");
   if (resp.status === 401) throw new ApiError(401, "未登录。");
   if (!resp.ok) throw new ApiError(resp.status, "无法确认登录状态。");
-  const user = (await resp.json()) as AuthUser;
+  let user: Partial<AuthUser> | null;
+  try {
+    user = (await resp.json()) as Partial<AuthUser> | null;
+  } catch {
+    throw new ApiError(502, "认证响应格式无效。");
+  }
+  if (
+    !user ||
+    typeof user.id !== "string" ||
+    user.id.trim().length === 0 ||
+    typeof user.username !== "string" ||
+    (user.role !== "employee" && user.role !== "admin") ||
+    typeof user.csrf_token !== "string" ||
+    user.csrf_token.trim().length === 0
+  ) {
+    throw new ApiError(502, "认证响应格式无效。");
+  }
   if (started !== generation) throw new ApiError(0, "请求已取消。");
-  return user;
+  return user as AuthUser;
 }
 
 export async function logout(): Promise<void> {
@@ -471,14 +493,15 @@ export const api = {
     request<{ sessions: ChatSessionItem[] }>("/chat/sessions", { poll }),
   deleteChatSession: (sessionId: string) =>
     request<void>(`/chat/sessions/${sessionId}`, { method: "DELETE" }),
-  chatHistory: (sessionId: string) =>
+  chatHistory: (sessionId: string, options?: { poll?: boolean; signal?: AbortSignal }) =>
     request<{ session_id: string; messages: ChatHistoryMessage[] }>(
       `/chat/sessions/${sessionId}/messages`,
+      options,
     ),
   chatTrace: (traceId: string) =>
     request<TraceRecord>(`/chat/traces/${traceId}`),
-  chatSessionUsage: (sessionId: string) =>
-    request<SessionUsage>(`/chat/sessions/${sessionId}/usage`),
+  chatSessionUsage: (sessionId: string, options?: { poll?: boolean; signal?: AbortSignal }) =>
+    request<SessionUsage>(`/chat/sessions/${sessionId}/usage`, options),
   usageStats: (days = 30, poll = false) =>
     request<UsageStats>(`/chat/usage/stats?days=${days}`, { poll }),
   settings: (poll = false) => request<KbSettings>("/settings", { poll }),

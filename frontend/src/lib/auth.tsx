@@ -145,23 +145,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const authBusy = useRef(false);
   const refreshSeq = useRef(0);
   const statusRef = useRef<Status>(status);
+  const userRef = useRef<AuthUser | null>(user);
   const channelRef = useRef<BroadcastChannel | null>(null);
 
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
 
+  const updateUser = useCallback((me: AuthUser | null) => {
+    userRef.current = me;
+    setUser(me);
+  }, []);
+
   const resetUi = useCallback(() => {
     const next = bumpGeneration();
     setGeneration(next);
-    setUser(null);
-  }, []);
+    updateUser(null);
+  }, [updateUser]);
 
   const hideUi = useCallback(() => {
     const next = abortInflight();
     setGeneration(next);
-    setUser(null);
-  }, []);
+    updateUser(null);
+  }, [updateUser]);
 
   const lockForLogout = useCallback(() => {
     logoutLock.current = true;
@@ -190,14 +196,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     ) {
       return false;
     }
+    const current = userRef.current;
+    if (current && (me.id !== current.id || me.role !== current.role)) hideUi();
     setCsrfToken(me.csrf_token);
-    setUser(me);
+    updateUser(me);
     setStatus("authenticated");
     setError(null);
     return true;
-  }, []);
+  }, [hideUi, updateUser]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { silent?: boolean }) => {
     if (loginLock.current) return;
     const started = getGeneration();
     const seq = ++refreshSeq.current;
@@ -232,12 +240,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       ) {
         return;
       }
+      if (e instanceof DOMException && e.name === "AbortError") return;
       if (e instanceof ApiError && e.message === "请求已取消。") return;
-      const statusCode = e instanceof Error && "status" in e ? (e as { status: number }).status : 0;
+      const statusCode = e instanceof ApiError ? e.status : undefined;
       if (statusCode === 503 || statusCode === 0) {
-        const message = e instanceof Error ? e.message : "认证服务暂不可用。";
-        setStatus("unavailable");
-        setError(message);
+        const message = e instanceof ApiError ? e.message : "认证服务暂不可用，请稍后重试。";
+        if (!options?.silent) {
+          setStatus("unavailable");
+          setError(message);
+        }
         notifyError(message);
         return;
       }
@@ -274,11 +285,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         void refresh();
         return;
       }
-      if (statusRef.current === "authenticated") {
-        hideUi();
-        setStatus("loading");
-      }
-      void refresh();
+      void refresh({ silent: statusRef.current === "authenticated" && userRef.current !== null });
     };
     const onPendingLogout = () => {
       lockForLogout();
@@ -326,7 +333,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         refreshSeq.current += 1;
         if (logoutLock.current || readLogoutPending() || started !== getGeneration()) return;
         setCsrfToken(me.csrf_token);
-        setUser(me);
+        updateUser(me);
         setStatus("authenticated");
         setError(null);
       } catch (e) {
@@ -340,7 +347,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         authBusy.current = false;
       }
     },
-    [resetUi],
+    [resetUi, updateUser],
   );
 
   const signOut = useCallback(async () => {
