@@ -1,11 +1,11 @@
-ui: true
+ui: false
 
 # 需求 61：修复问答生成期间切窗/重挂载触发 GET /messages 409 并中断流
 
 - Issue：[Agile-Spark/nexa-agent#61](https://github.com/Agile-Spark/nexa-agent/issues/61)
 - 基准分支：`main`
 - 需求分级：`high`
-- 界面标记说明：`ui: true`。虽然本需求不新增页面或重构布局，但会改动用户可见的聊天页加载/等待与超限重试界面及交互状态（`ChatPage` 收到 `409` 时从空白/错误态改为展示「回答生成中」等待状态及超限后的手动重试提示；`AuthProvider` 回焦遇 `503`/断网时由全屏错误页改为保留当前页面并 toast 提示）。按 `devflow-spec` 规范，涉及用户可见组件状态与交互改动须标记为 `ui: true`。
+- 界面标记说明：`ui: false`（经用户确认：仅聊天页历史加载中的状态提示与回焦 503 toast 微调，无新增页面或布局重构，跳过 design 阶段直接进入 plan）。
 
 ## 背景与目标
 
