@@ -178,7 +178,11 @@ def get_agent(request: Request) -> AgentRuntime:
                     judge_chat=judge_chat,
                     docs=lambda: open_documents(settings),
                     reranker=reranker,
-                    traces=TraceStore(settings.database_url, settings.schema),
+                    traces=TraceStore(
+                        settings.database_url,
+                        settings.schema,
+                        pool=getattr(request.app.state, "db_pool", None),
+                    ),
                 )
                 factory = app.state.agent_factory
                 if factory is default_agent:

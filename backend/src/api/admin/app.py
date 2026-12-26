@@ -31,7 +31,7 @@ from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, Settings, load_settings
 from rag_agent.identity.clock import SystemClock
-from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.connect import connect, open_db_pool
 from rag_agent.infrastructure.db.migrate import migrate
 from rag_agent.infrastructure.storage import Storage
 from rag_agent.knowledge import jobs
@@ -95,6 +95,12 @@ def create_app(
         loaded: Settings = app.state.settings
         if loaded.app_env == "production":
             _disable_docs(app)
+        db_pool = open_db_pool(
+            loaded.database_url,
+            max_size=loaded.db_pool_max_size,
+            timeout=loaded.db_pool_timeout_seconds,
+        )
+        app.state.db_pool = db_pool
         conn = connect(loaded.database_url)
         try:
             migrate(conn, loaded.schema)
@@ -108,6 +114,7 @@ def create_app(
             loaded.database_url,
             loaded.schema,
             lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
+            pool=db_pool,
         ).recover_stale()
         logger.info("启动时回收过期会话租约 %d 条", recovered)
         lease_keeper = LeaseKeeper(
@@ -133,6 +140,7 @@ def create_app(
             pool = getattr(app.state, "checkpoint_pool", None)
             if pool is not None:
                 pool.close()
+            db_pool.close()
             if vector_store is not None:
                 await vector_store.close()
 
@@ -164,6 +172,7 @@ def create_app(
     app.state.checkpointer = None
     app.state.checkpoint_pool = None
     app.state.lease_keeper = None
+    app.state.db_pool = None
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:

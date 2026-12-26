@@ -13,6 +13,7 @@ from uuid import UUID
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from psycopg import Connection, Error, sql, waiting
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from rag_agent.agent.authorized import (
     AuthorizedChat,
@@ -27,7 +28,7 @@ from rag_agent.config.settings import (
     DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS,
 )
 from rag_agent.identity.errors import ConflictError, NotFoundError
-from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.connect import borrow_connection
 from rag_agent.infrastructure.schema_bind import validate_schema_name
 from rag_agent.observability.traces import TraceStore
 
@@ -185,12 +186,14 @@ class ChatSessionService:
         *,
         lease_ttl_seconds: int = DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS,
         lease_keeper: LeaseKeeper | None = None,
+        pool: ConnectionPool | None = None,
     ) -> None:
         self._database_url = database_url
         self._schema = validate_schema_name(schema)
         self._ident = sql.Identifier(self._schema)
         self._lease_ttl = lease_ttl_seconds
         self._lease_keeper = lease_keeper
+        self._pool = pool
 
     def _lease_expired_sql(self) -> str:
         return "GREATEST(lease_expires_at, updated_at + make_interval(secs => %s)) < NOW()"
@@ -200,7 +203,7 @@ class ChatSessionService:
 
     def begin(self, owner_id: UUID, question: str, session_id: str | None) -> AuthorizedChat:
         request_id = new_request_id()
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             if session_id is None:
                 chat = self._create(conn, owner_id, question, request_id)
             else:
@@ -289,7 +292,7 @@ class ChatSessionService:
         if row["state"] == "running" and not row.get("lease_expired"):
             raise ConflictError("该会话正在生成回答，请稍后再试。")
         if row["state"] == "running":
-            with connect(self._database_url) as conn:
+            with borrow_connection(self._database_url, self._pool) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
                     cur.execute(
                         sql.SQL(
@@ -338,7 +341,7 @@ class ChatSessionService:
     def _visible_row(
         self, owner_id: UUID, session_id: str, *, include_expired: bool = False
     ) -> dict[str, Any]:
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     sql.SQL(
@@ -362,7 +365,7 @@ class ChatSessionService:
         hide_unstarted_create = chat.created and not started
         if self._lease_keeper is not None:
             self._lease_keeper.unregister(chat.session_id, chat.request_id)
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             if hide_unstarted_create:
                 conn.execute(
                     self._sql(
@@ -393,7 +396,7 @@ class ChatSessionService:
             conn.commit()
 
     def begin_delete(self, owner_id: UUID, session_id: str) -> AuthorizedChat:
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     sql.SQL(
@@ -443,7 +446,7 @@ class ChatSessionService:
     ) -> None:
         checkpointer.delete_thread(chat.thread_id)
         traces.delete_owned_session(chat.session_id, chat.user_id)
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             conn.execute(
                 self._sql(
                     """
@@ -457,7 +460,7 @@ class ChatSessionService:
             conn.commit()
 
     def list_visible(self, owner_id: UUID, limit: int) -> list[dict[str, Any]]:
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     self._sql(
@@ -475,7 +478,7 @@ class ChatSessionService:
 
     def recover_running(self, session_id: str, request_id: str) -> None:
         """停写并确认无存活执行后，按请求标识把占用恢复为 ready。"""
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             conn.execute(
                 self._sql(
                     """
@@ -490,7 +493,7 @@ class ChatSessionService:
             conn.commit()
 
     def recover_stale(self) -> int:
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             cur = conn.execute(
                 sql.SQL(
                     "UPDATE {}.chat_sessions SET state = 'ready', active_request_id = NULL, "

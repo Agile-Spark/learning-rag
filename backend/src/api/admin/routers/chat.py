@@ -56,12 +56,15 @@ def _sessions(request: Request) -> ChatSessionService:
         settings.schema,
         lease_ttl_seconds=settings.chat_session_lease_ttl_seconds,
         lease_keeper=getattr(request.app.state, "lease_keeper", None),
+        pool=getattr(request.app.state, "db_pool", None),
     )
 
 
 def _traces(request: Request) -> TraceStore:
     settings = get_settings(request)
-    return TraceStore(settings.database_url, settings.schema)
+    return TraceStore(
+        settings.database_url, settings.schema, pool=getattr(request.app.state, "db_pool", None)
+    )
 
 
 def _owner(request: Request) -> UUID:
