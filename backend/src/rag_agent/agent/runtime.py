@@ -131,6 +131,14 @@ class AgentRuntime:
         ledger = RunLedger()
         ledger_scope = bind_run_ledger(ledger)
         ledger_scope.__enter__()
+        close_task: asyncio.Task[None] | None = None
+
+        def start_close() -> asyncio.Task[None]:
+            nonlocal close_task
+            if close_task is None:
+                close_task = asyncio.create_task(graph_stream.aclose())
+            return close_task
+
         committed = False
 
         def emit_update(node: str, update: dict[str, Any]) -> list[dict[str, Any]]:
@@ -236,8 +244,9 @@ class AgentRuntime:
                     raise
             committed = True
         except (asyncio.CancelledError, GeneratorExit):
-            try:
-                await graph_stream.aclose()
+
+            async def cleanup_cancelled() -> None:
+                await start_close()
                 flush_all_pending()
                 merged_steps = _merge_cancelled_steps(steps, ledger)
                 if not committed and merged_steps and self._deps.traces is not None:
@@ -253,15 +262,22 @@ class AgentRuntime:
                         "steps": merged_steps,
                         "latency_ms": int((time.monotonic() - started) * 1000),
                     }
-                    try:
-                        await asyncio.wait_for(
-                            run_in_search_executor(self._deps, self._deps.traces.save, trace),
-                            timeout=CANCELLED_TRACE_TIMEOUT_SECONDS,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "取消轨迹补记失败或超时 request_id=%s", request_id, exc_info=True
-                        )
+                    if isinstance(self._deps.traces, TraceStore):
+                        await self._deps.traces.asave_cancelled(trace)
+                    else:
+                        await run_in_search_executor(self._deps, self._deps.traces.save, trace)
+
+            cleanup = asyncio.create_task(cleanup_cancelled())
+            try:
+                done, _ = await asyncio.wait({cleanup}, timeout=CANCELLED_TRACE_TIMEOUT_SECONDS)
+                if not done:
+                    cleanup.cancel()
+                elif cleanup.exception() is not None:
+                    logger.warning(
+                        "取消轨迹补记失败或超时 request_id=%s",
+                        request_id,
+                        exc_info=cleanup.exception(),
+                    )
             finally:
                 raise
         except Exception as exc:
@@ -283,7 +299,8 @@ class AgentRuntime:
             return
         finally:
             try:
-                await graph_stream.aclose()
+                if close_task is None:
+                    await start_close()
             finally:
                 ledger_scope.__exit__(None, None, None)
         yield {

@@ -246,6 +246,11 @@ def _v5_chat_session_lease(cur: Cursor, schema: str) -> None:
             ident
         )
     )
+    cur.execute(
+        sql.SQL(
+            "CREATE INDEX {} ON {}.chat_sessions (lease_expires_at) WHERE state = 'running'"
+        ).format(sql.Identifier(f"{schema}_chat_sessions_running_lease_idx"), ident)
+    )
 
 
 def _v6_agent_traces_cancelled_status(cur: Cursor, schema: str) -> None:
@@ -273,11 +278,6 @@ def _v6_agent_traces_cancelled_status(cur: Cursor, schema: str) -> None:
             "ALTER TABLE {}.agent_traces ADD CONSTRAINT {} "
             "CHECK (status IN ('ok', 'error', 'cancelled'))"
         ).format(ident, sql.Identifier(f"{schema}_agent_traces_status_check"))
-    )
-    cur.execute(
-        sql.SQL(
-            "CREATE INDEX {} ON {}.chat_sessions (lease_expires_at) WHERE state = 'running'"
-        ).format(sql.Identifier(f"{schema}_chat_sessions_running_lease_idx"), ident)
     )
 
 

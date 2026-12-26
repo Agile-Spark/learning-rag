@@ -8,7 +8,7 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-from psycopg import sql
+from psycopg import AsyncConnection, sql
 from psycopg.errors import DeadlockDetected, SerializationFailure
 
 from rag_agent.agent.checkpoints import aopen_checkpointer
@@ -24,52 +24,63 @@ async def collect_prune_candidates(
     database_url: str, schema: str, thread_ids: Sequence[str] = ()
 ) -> dict[str, Any]:
     validate_schema_name(schema)
-    pool, _ = await aopen_checkpointer(database_url, schema, max_size=1)
-    try:
-        async with pool.connection() as conn:
-            running_rows = await conn.execute(
-                sql.SQL("SELECT session_id FROM {}.chat_sessions WHERE state = 'running'").format(
-                    sql.Identifier(schema)
-                )
-            )
-            running = {personal_thread_id(row[0]) for row in await running_rows.fetchall()}
-            if thread_ids:
-                requested = list(dict.fromkeys(thread_ids))
-                candidates = [thread for thread in requested if thread not in running]
-                skipped = [thread for thread in requested if thread in running]
-            else:
-                result = await conn.execute(
-                    sql.SQL(
-                        """SELECT 'chat:v1:' || s.session_id, COUNT(*)
-                        FROM {}.chat_sessions s
-                        JOIN {}.checkpoints c ON c.thread_id = 'chat:v1:' || s.session_id
-                        WHERE s.state <> 'running'
-                        GROUP BY s.session_id HAVING COUNT(*) > 1"""
-                    ).format(sql.Identifier(schema), sql.Identifier(schema))
-                )
-                candidates = [row[0] for row in await result.fetchall()]
-                skipped = []
-            counts: dict[str, int] = {}
-            if candidates:
-                result = await conn.execute(
-                    sql.SQL(
-                        "SELECT thread_id, COUNT(*) FROM {}.checkpoints "
-                        "WHERE thread_id = ANY(%s) GROUP BY thread_id"
-                    ).format(sql.Identifier(schema)),
-                    (candidates,),
-                )
-                counts = {row[0]: int(row[1]) for row in await result.fetchall()}
+    async with await AsyncConnection.connect(database_url) as conn:
+        tables = await conn.execute(
+            "SELECT to_regclass(%s), to_regclass(%s)",
+            (f"{schema}.chat_sessions", f"{schema}.checkpoints"),
+        )
+        chat_sessions, checkpoints = await tables.fetchone()
+        if chat_sessions is None or checkpoints is None:
             return {
                 "schema": schema,
-                "threads": candidates,
-                "skipped": skipped,
-                "counts": counts,
-                "total_checkpoints": sum(counts.values()),
-                "delete_checkpoints": sum(max(count - 1, 0) for count in counts.values()),
-                "keep_checkpoints": len(counts),
+                "threads": [],
+                "skipped": list(dict.fromkeys(thread_ids)),
+                "counts": {},
+                "total_checkpoints": 0,
+                "delete_checkpoints": 0,
+                "keep_checkpoints": 0,
             }
-    finally:
-        await pool.close()
+        running_rows = await conn.execute(
+            sql.SQL("SELECT session_id FROM {}.chat_sessions WHERE state = 'running'").format(
+                sql.Identifier(schema)
+            )
+        )
+        running = {personal_thread_id(row[0]) for row in await running_rows.fetchall()}
+        if thread_ids:
+            requested = list(dict.fromkeys(thread_ids))
+            candidates = [thread for thread in requested if thread not in running]
+            skipped = [thread for thread in requested if thread in running]
+        else:
+            result = await conn.execute(
+                sql.SQL(
+                    """SELECT 'chat:v1:' || s.session_id, COUNT(*)
+                    FROM {}.chat_sessions s
+                    JOIN {}.checkpoints c ON c.thread_id = 'chat:v1:' || s.session_id
+                    WHERE s.state <> 'running'
+                    GROUP BY s.session_id HAVING COUNT(*) > 1"""
+                ).format(sql.Identifier(schema), sql.Identifier(schema))
+            )
+            candidates = [row[0] for row in await result.fetchall()]
+            skipped = []
+        counts: dict[str, int] = {}
+        if candidates:
+            result = await conn.execute(
+                sql.SQL(
+                    "SELECT thread_id, COUNT(*) FROM {}.checkpoints "
+                    "WHERE thread_id = ANY(%s) GROUP BY thread_id"
+                ).format(sql.Identifier(schema)),
+                (candidates,),
+            )
+            counts = {row[0]: int(row[1]) for row in await result.fetchall()}
+        return {
+            "schema": schema,
+            "threads": candidates,
+            "skipped": skipped,
+            "counts": counts,
+            "total_checkpoints": sum(counts.values()),
+            "delete_checkpoints": sum(max(count - 1, 0) for count in counts.values()),
+            "keep_checkpoints": len(counts),
+        }
 
 
 async def aprune_batches(

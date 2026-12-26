@@ -29,6 +29,7 @@ from tests.support.pdfs import make_pdf
 
 from api.admin.app import create_app
 from rag_agent.agent.authorized import AuthorizedChat, personal_thread_id
+from rag_agent.agent.chat_sessions import ChatSessionService
 from rag_agent.agent.checkpoints import aopen_checkpointer
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import Settings
@@ -243,12 +244,61 @@ async def test_legacy_postgres_checkpoint_reads_and_continues(
         assert await runtime.ahistory_via_graph(thread_id) == history
         state = (await runtime._graph.aget_state({"configurable": {"thread_id": thread_id}})).values
         assert not ({"lanes", "retry_lane_ids", "adaptive_retry", "react_steps"} & set(state))
-        assert state["chitchat_attempt"] == 0
+        assert "chitchat_attempt" not in state
     finally:
         await runtime.aclose()
 
 
 # ---- 写放大计数 ----
+
+
+async def test_late_cancelled_trace_write_cannot_outlive_session_release(
+    bootstrapped: Settings,
+) -> None:
+    with connect(bootstrapped.database_url) as conn:
+        owner_id = conn.execute(
+            f'SELECT id FROM "{bootstrapped.schema}".users WHERE username = %s',
+            (ADMIN_USER,),
+        ).fetchone()[0]
+    sessions = ChatSessionService(bootstrapped.database_url, bootstrapped.schema)
+    chat = sessions.begin(owner_id, "取消竞态", None)
+    trace = {
+        "trace_id": "late-cancelled-" + chat.request_id,
+        "request_id": chat.request_id,
+        "session_id": chat.session_id,
+        "user_id": chat.user_id,
+        "question": "取消竞态",
+        "status": "cancelled",
+        "error": None,
+        "steps": [],
+        "latency_ms": 1,
+    }
+    conn = connect(bootstrapped.database_url)
+    try:
+        conn.execute(
+            f'SELECT session_id FROM "{bootstrapped.schema}".chat_sessions '
+            "WHERE session_id = %s FOR UPDATE",
+            (chat.session_id,),
+        )
+        conn.execute(
+            f'UPDATE "{bootstrapped.schema}".chat_sessions '
+            "SET state = 'ready', active_request_id = NULL WHERE session_id = %s",
+            (chat.session_id,),
+        )
+        late_save = asyncio.create_task(
+            TraceStore(bootstrapped.database_url, bootstrapped.schema).asave_cancelled(trace)
+        )
+        await asyncio.sleep(0.1)
+        conn.commit()
+        await late_save
+    finally:
+        conn.close()
+
+    with connect(bootstrapped.database_url) as check:
+        assert check.execute(
+            f'SELECT count(*) FROM "{bootstrapped.schema}".agent_traces WHERE request_id = %s',
+            (chat.request_id,),
+        ).fetchone() == (0,)
 
 
 async def test_postgres_put_count_with_exit_durability(
@@ -345,7 +395,8 @@ async def test_postgres_standard_parallel_retrieval_trace_order_is_consistent(
         assert row is not None
         assert search.completed == ["sparse", "dense"]
         assert [step["node"] for step in steps][3:5] == ["dense_retrieval", "sparse_retrieval"]
-        assert steps == trace == row[0]
+        assert steps == row[0]
+        assert not trace
     finally:
         await runtime.aclose()
 

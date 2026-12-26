@@ -45,8 +45,8 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
     conn = connect(database_url)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:4])
-            assert migrate(conn, schema) == [1, 2, 3, 4]
+            patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:5])
+            assert migrate(conn, schema) == [1, 2, 3, 4, 5]
         owner_id = bootstrap_admin(database_url, schema, username="admin", password="password12")
         before = conn.execute(
             f"INSERT INTO {table} (session_id, owner_id, title, state, active_request_id) "
@@ -56,7 +56,14 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
         constraint_before = conn.execute(constraint_sql, (table, constraint_name)).fetchone()
         conn.commit()
 
-        assert migrate(conn, schema) == [5, 6]
+        assert (
+            conn.execute(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = %s AND indexname = %s",
+                (schema, f"{schema}_chat_sessions_running_lease_idx"),
+            ).fetchone()
+            is not None
+        )
+        assert migrate(conn, schema) == [6]
         assert migrate(conn, schema) == []
         assert conn.execute(
             f'SELECT version FROM "{schema}".schema_migrations ORDER BY version'
@@ -77,7 +84,7 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
         assert (
             conn.execute(constraint_sql, (table, constraint_name)).fetchone() == constraint_before
         )
-        assert conn.execute(f"SELECT * FROM {table}").fetchone() == (*before, None)
+        assert conn.execute(f"SELECT * FROM {table}").fetchone() == before
         with pytest.raises(errors.CheckViolation) as exc:
             conn.execute(f"UPDATE {table} SET active_request_id = NULL")
         assert exc.value.diag.constraint_name == constraint_name

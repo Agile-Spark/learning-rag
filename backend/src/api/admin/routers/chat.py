@@ -148,8 +148,17 @@ class _ChatResponse(Response):
                             authorized.session_id,
                             authorized.request_id,
                         )
+                except Exception:
+                    logger.exception("注销对话租约失败 request_id=%s", authorized.request_id)
+                try:
                     return await loop.run_in_executor(
-                        executor, partial(sessions.release, authorized, started=started)
+                        executor,
+                        partial(
+                            sessions.release,
+                            authorized,
+                            started=started,
+                            unregister_lease=False,
+                        ),
                     )
                 except Exception:
                     logger.exception("释放对话租约失败 request_id=%s", authorized.request_id)

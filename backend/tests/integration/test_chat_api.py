@@ -523,11 +523,11 @@ async def test_chat_disconnect_cancels_graph_and_releases_admission(
 
     original_release = ChatSessionService.release
 
-    def hold_release(service, chat, *, started):
+    def hold_release(service, chat, *, started, unregister_lease=True):
         if is_held and phase == "model-wait":
             loop.call_soon_threadsafe(releasing.set)
             assert allow_release.wait(timeout=5)
-        return original_release(service, chat, started=started)
+        return original_release(service, chat, started=started, unregister_lease=unregister_lease)
 
     monkeypatch.setattr(ChatSessionService, "release", hold_release)
     app = create_app(settings, chat_factory=lambda _: HeldChat(intent="chitchat"))
@@ -591,12 +591,13 @@ async def test_chat_disconnect_cancels_graph_and_releases_admission(
                 "WHERE session_id = %s",
                 (held_session_id,),
             ).fetchone()
-            assert conn.execute(
-                f'SELECT count(*) FROM "{settings.schema}".agent_traces WHERE request_id = %s',
+            trace = conn.execute(
+                f'SELECT status, error FROM "{settings.schema}".agent_traces WHERE request_id = %s',
                 (request_id,),
-            ).fetchone() == (0,)
+            ).fetchone()
         assert chunks[0].startswith("event: meta")
         assert state == ("ready", None)
+        assert trace == ("cancelled", None)
         assert all(not chunk.startswith(("event: error", "event: done")) for chunk in chunks)
 
         is_held = False
@@ -877,11 +878,11 @@ async def test_chat_releases_before_client_sees_eof(
     loop = asyncio.get_running_loop()
     original_release = ChatSessionService.release
 
-    def hold_release(service, chat, *, started):
+    def hold_release(service, chat, *, started, unregister_lease=True):
         if not releasing.is_set():
             loop.call_soon_threadsafe(releasing.set)
             assert allow_release.wait(timeout=5)
-        return original_release(service, chat, started=started)
+        return original_release(service, chat, started=started, unregister_lease=unregister_lease)
 
     monkeypatch.setattr(ChatSessionService, "release", hold_release)
     app = create_app(settings, chat_factory=lambda _: FakeChat(intent="chitchat"))
@@ -1017,10 +1018,10 @@ async def test_uvicorn_shutdown_waits_for_cancelled_chat_release(
             cancelled.set()
             raise
 
-    def hold_release(service, chat, *, started):
+    def hold_release(service, chat, *, started, unregister_lease=True):
         loop.call_soon_threadsafe(releasing.set)
         assert allow_release.wait(timeout=5)
-        return original_release(service, chat, started=started)
+        return original_release(service, chat, started=started, unregister_lease=unregister_lease)
 
     monkeypatch.setattr(ChatSessionService, "release", hold_release)
     app = create_app(
