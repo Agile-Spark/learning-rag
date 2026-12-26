@@ -5,7 +5,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.infrastructure.db import connect as db_connect
+from rag_agent.observability.traces import TraceStore
 
 
 def test_open_db_pool_uses_bounded_lazy_pool(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -50,3 +52,15 @@ def test_borrow_connection_without_pool_falls_back_to_direct_connection(
     with db_connect.borrow_connection("postgresql://db") as borrowed:
         assert borrowed is connection
     connect.assert_called_once_with("postgresql://db")
+
+
+def test_business_stores_receive_the_same_pool_and_lease_keeper_does_not() -> None:
+    pool = MagicMock()
+
+    sessions = ChatSessionService("postgresql://db", "ingest_test", pool=pool)
+    traces = TraceStore("postgresql://db", "ingest_test", pool=pool)
+    keeper = LeaseKeeper("postgresql://db", "ingest_test")
+
+    assert sessions._pool is pool
+    assert traces._pool is pool
+    assert not hasattr(keeper, "_pool")
