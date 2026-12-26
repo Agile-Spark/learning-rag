@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -11,6 +13,7 @@ from rag_agent.models.schemas import ChatMessage, ChatResult
 from rag_agent.rag.generation.semantic_judge import (
     JUDGE_MARKER,
     JudgeOutcome,
+    arun_semantic_judge,
     build_judge_messages,
     cited_passages,
     is_judge_prompt,
@@ -138,3 +141,57 @@ def test_run_semantic_judge_maps_unavailable_cases() -> None:
     assert _run_judge(RecordingJudge(error=ModelUnavailableError("down"))).status == "unavailable"
     assert _run_judge(RecordingJudge(text="not json")).status == "unavailable"
     assert _run_judge(RecordingJudge(text=json.dumps({"score": 1}))).status == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (ChatResult('{"verdict":"supported","reason":"一致"}', "judge"), "supported"),
+        (ChatResult('{"verdict":"contradicted"}', "judge"), "contradicted"),
+        (ChatResult('{"verdict":"insufficient"}', "judge"), "insufficient"),
+        (ChatResult("not json", "judge"), "unavailable"),
+        (TimeoutError("slow"), "unavailable"),
+        (ModelUnavailableError("down"), "unavailable"),
+        (None, "unavailable"),
+    ],
+)
+async def test_arun_semantic_judge(output, expected) -> None:
+    from types import SimpleNamespace
+
+    acomplete = (
+        AsyncMock(side_effect=output)
+        if isinstance(output, Exception)
+        else AsyncMock(return_value=output)
+    )
+    client = None if output is None else SimpleNamespace(acomplete=acomplete)
+    outcome = await arun_semantic_judge(
+        client,
+        question="何时申请？",
+        answer="提前一周。[1]",
+        citations=[{"index": 1, "text": "提前一周申请。"}, {"index": 2, "text": "无关原文"}],
+        cited=[1],
+        timeout=2.5,
+    )
+    assert outcome.status == expected
+    if client is None:
+        acomplete.assert_not_awaited()
+        return
+    assert acomplete.await_count == 1
+    args, kwargs = acomplete.await_args
+    assert kwargs == {"temperature": 0, "timeout": 2.5}
+    messages = args[0]
+    assert is_judge_prompt(messages)
+    assert "[1] 提前一周申请。" in messages[-1].content
+    assert "无关原文" not in messages[-1].content
+    if expected == "supported":
+        assert outcome.reason == "一致"
+
+
+async def test_arun_semantic_judge_propagates_cancellation() -> None:
+    from types import SimpleNamespace
+
+    client = SimpleNamespace(acomplete=AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        await arun_semantic_judge(
+            client, question="q", answer="a", citations=[], cited=[], timeout=1
+        )

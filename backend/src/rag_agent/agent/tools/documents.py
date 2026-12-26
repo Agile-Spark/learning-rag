@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from rag_agent.agent.deps import AgentDeps
+from rag_agent.agent.deps import AgentDeps, run_in_search_executor
 from rag_agent.agent.tools.filters import indexed_documents
 
 
@@ -65,3 +65,15 @@ def documents_as_hits(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return hits
+
+
+async def alist_documents(
+    deps: AgentDeps, *, category: str = "", title_keywords: list[str] | None = None
+) -> list[dict[str, Any]]:
+    return await run_in_search_executor(
+        deps, list_documents, deps, category=category, title_keywords=title_keywords
+    )
+
+
+async def aresolve_titles(deps: AgentDeps, titles: list[str], *, category: str = "") -> list[str]:
+    return await run_in_search_executor(deps, resolve_titles, deps, titles, category=category)

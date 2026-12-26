@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any, Protocol
 
 from rag_agent.model_gateway.exceptions import ModelResponseError, translate_litellm_error
@@ -18,6 +18,21 @@ class ChatStream(Protocol):
     estimated: bool
 
     def __iter__(self) -> Iterator[str]: ...
+
+
+class AsyncChatStream(Protocol):
+    """异步产出文本增量，完整消费后可读取最终用量。"""
+
+    @property
+    def usage(self) -> Usage: ...
+
+    @property
+    def model(self) -> str: ...
+
+    @property
+    def estimated(self) -> bool: ...
+
+    def __aiter__(self) -> AsyncIterator[str]: ...
 
 
 class ChatClient(Protocol):
@@ -39,6 +54,23 @@ class ChatClient(Protocol):
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> ChatStream: ...
+
+    async def acomplete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> ChatResult: ...
+
+    def astream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncChatStream: ...
 
 
 class LiteLLMChatStream:
@@ -97,6 +129,49 @@ class LiteLLMChatStream:
         )
 
 
+class AsyncLiteLLMChatStream:
+    """异步消费 Router 的流式响应，并在结束时汇总用量。"""
+
+    def __init__(self, router: Any, request: dict[str, Any], messages: list[ChatMessage]) -> None:
+        self._router = router
+        self._request = request
+        self._messages = messages
+        self.usage = Usage()
+        self.model = request["model"]
+        self.estimated = False
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        parts: list[str] = []
+        reported = Usage()
+        try:
+            stream = await self._router.acompletion(**self._request)
+            try:
+                async for chunk in stream:
+                    chunk_usage = usage_from(getattr(chunk, "usage", None))
+                    if chunk_usage.total_tokens or chunk_usage.prompt_tokens:
+                        reported = chunk_usage
+                    model = getattr(chunk, "model", None)
+                    if model:
+                        self.model = str(model)
+                    choices = getattr(chunk, "choices", None)
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    text = getattr(delta, "content", None)
+                    if text:
+                        parts.append(str(text))
+                        yield parts[-1]
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+        except Exception as exc:
+            raise translate_litellm_error(exc) from exc
+        self.usage, self.estimated = finalize_usage(
+            self.model, self._messages, "".join(parts), reported
+        )
+
+
 class ChatModel:
     def __init__(self, router: Any, logical_model: str) -> None:
         self._router = router
@@ -107,11 +182,17 @@ class ChatModel:
         messages: list[ChatMessage],
         temperature: float | None,
         max_tokens: int | None,
+        *,
+        timeout: float | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
         if not messages:
             raise ValueError("messages 不能为空")
         options: dict[str, Any] = dict(extra)
+        if timeout is not None:
+            if timeout <= 0:
+                raise ValueError("timeout 必须是正数")
+            options["timeout"] = timeout
         if temperature is not None:
             options["temperature"] = temperature
         if max_tokens is not None:
@@ -144,16 +225,41 @@ class ChatModel:
         max_tokens: int | None = None,
         timeout: float | None = None,
     ) -> ChatResult:
-        request = self._request(messages, temperature, max_tokens)
-        if timeout is not None and timeout <= 0:
-            raise ValueError("timeout 必须是正数")
+        request = self._request(messages, temperature, max_tokens, timeout=timeout)
         try:
-            if timeout is None:
-                response = self._router.completion(**request)
-            else:
-                response = self._router.completion(**request, timeout=timeout)
+            response = self._router.completion(**request)
         except Exception as exc:
             raise translate_litellm_error(exc) from exc
+        return self._parse_completion_response(response, messages)
+
+    async def acomplete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> ChatResult:
+        request = self._request(messages, temperature, max_tokens, timeout=timeout)
+        try:
+            response = await self._router.acompletion(**request)
+        except Exception as exc:
+            raise translate_litellm_error(exc) from exc
+        return self._parse_completion_response(response, messages)
+
+    def astream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncLiteLLMChatStream:
+        request = self._request(
+            messages, temperature, max_tokens, stream=True, stream_options={"include_usage": True}
+        )
+        return AsyncLiteLLMChatStream(self._router, request, messages)
+
+    def _parse_completion_response(self, response: Any, messages: list[ChatMessage]) -> ChatResult:
         try:
             choice = response.choices[0]
             text = choice.message.content or ""
