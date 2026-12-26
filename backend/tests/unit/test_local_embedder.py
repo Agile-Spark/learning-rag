@@ -1,3 +1,6 @@
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -82,3 +85,90 @@ def test_wrong_output_shape_rejected() -> None:
     embedder.device = "cpu"
     with pytest.raises(ValueError, match="形状"):
         embedder.embed(["a"])
+
+
+def test_concurrent_embed_and_token_counts_are_serialized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ConcurrentModel(_FakeModel):
+        def __init__(self) -> None:
+            super().__init__(fail=False)
+            self.active = 0
+            self.max_active = 0
+            self.calls = 0
+            self.guard = threading.Lock()
+
+        def encode(self, texts, **kwargs):
+            with self.guard:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                self.calls += 1
+            try:
+                time.sleep(0.01)
+                return super().encode(texts, **kwargs)
+            finally:
+                with self.guard:
+                    self.active -= 1
+
+        def tokenizer(self, texts, **kwargs):
+            with self.guard:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            try:
+                time.sleep(0.01)
+                return {"input_ids": [[1, 2] for _ in texts]}
+            finally:
+                with self.guard:
+                    self.active -= 1
+
+    embedder = BgeM3Embedder(Path("/nonexistent"), device="cpu")
+    model = ConcurrentModel()
+    loaded: list[str] = []
+
+    def load(device: str):
+        loaded.append(device)
+        return model
+
+    monkeypatch.setattr(embedder, "_load_on", load)
+    monkeypatch.setattr(embedder, "check_available", lambda: None)
+    monkeypatch.setattr(embedder, "_candidate_devices", lambda: ["cpu"])
+    barrier = threading.Barrier(8)
+
+    def run(index: int):
+        barrier.wait()
+        return embedder.embed([str(index)]) if index % 2 else embedder.token_counts([str(index)])
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(run, range(8)))
+    assert len(results) == 8
+    assert loaded == ["cpu"]
+    assert model.calls == 4
+    assert model.max_active == 1
+
+
+def test_concurrent_mps_failure_falls_back_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FailingMps(_FakeModel):
+        def encode(self, texts, **kwargs):
+            raise RuntimeError("mps boom")
+
+    embedder = BgeM3Embedder(Path("/nonexistent"), device="auto")
+    embedder._model = FailingMps(fail=True)
+    embedder.device = "mps"
+    loaded: list[str] = []
+
+    def load(device: str):
+        loaded.append(device)
+        return _FakeModel(fail=False)
+
+    monkeypatch.setattr(embedder, "_load_on", load)
+    barrier = threading.Barrier(6)
+
+    def run(index: int):
+        barrier.wait()
+        return embedder.embed([str(index)])
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        results = list(executor.map(run, range(6)))
+    assert len(results) == 6
+    assert loaded == ["cpu"]
+    assert embedder.device == "cpu"

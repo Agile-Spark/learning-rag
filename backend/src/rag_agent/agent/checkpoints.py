@@ -7,14 +7,16 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres import PostgresSaver
-from psycopg import Connection
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection, Connection
 from psycopg.rows import DictRow, dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from rag_agent.infrastructure.schema_bind import validate_schema_name
 
 POOL_MAX_SIZE = 10
 CheckpointPool = ConnectionPool[Connection[DictRow]]
+AsyncCheckpointPool = AsyncConnectionPool[AsyncConnection[DictRow]]
 
 
 def open_checkpointer(database_url: str, schema: str) -> tuple[CheckpointPool, PostgresSaver]:
@@ -82,3 +84,58 @@ def history_from_checkpointer(
                 }
             )
     return items
+
+
+async def aopen_checkpointer(
+    database_url: str, schema: str, *, max_size: int = 10, timeout: float = 10.0
+) -> tuple[AsyncCheckpointPool, AsyncPostgresSaver]:
+    validate_schema_name(schema)
+    pool = AsyncConnectionPool(
+        conninfo=database_url,
+        min_size=0,
+        max_size=max_size,
+        timeout=timeout,
+        open=False,
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,
+            "row_factory": dict_row,
+            "options": f"-c search_path={schema}",
+        },
+    )
+    try:
+        await pool.open()
+        saver = AsyncPostgresSaver(pool)
+        await saver.setup()
+        return pool, saver
+    except BaseException:
+        await pool.close()
+        raise
+
+
+async def ahistory_from_checkpointer(
+    checkpointer: BaseCheckpointSaver, thread_id: str
+) -> list[dict[str, Any]]:
+    packed = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id}})
+    if packed is None:
+        return []
+    values = packed.checkpoint.get("channel_values") or {}
+    items = []
+    for message in values.get("messages") or []:
+        role, content, extra = _message_role_and_content(message)
+        if role == "assistant":
+            items.append(
+                {
+                    "role": role,
+                    "content": content,
+                    "citations": extra.get("citations", []),
+                    "trace_id": extra.get("trace_id", ""),
+                }
+            )
+        else:
+            items.append({"role": role, "content": content})
+    return items
+
+
+async def adelete_thread(checkpointer: BaseCheckpointSaver, thread_id: str) -> None:
+    await checkpointer.adelete_thread(thread_id)

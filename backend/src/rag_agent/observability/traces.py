@@ -8,8 +8,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from psycopg import sql
+from psycopg_pool import ConnectionPool
 
-from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.connect import borrow_connection
 from rag_agent.infrastructure.schema_bind import validate_schema_name
 
 # 看板按中国时区切日，和后台界面的「今天」一致
@@ -50,15 +51,18 @@ def _usage_fields(
 
 
 class TraceStore:
-    def __init__(self, database_url: str, schema: str) -> None:
+    def __init__(
+        self, database_url: str, schema: str, *, pool: ConnectionPool | None = None
+    ) -> None:
         validate_schema_name(schema)
         self._database_url = database_url
         self._schema_name = schema
         self._schema = sql.Identifier(schema)
+        self._pool = pool
 
     def save(self, trace: dict[str, Any]) -> None:
         """写入一条轨迹。同一主体/会话/请求的重复写入是幂等的，不能覆盖他人记录。"""
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             conn.execute(
                 sql.SQL(
                     """
@@ -91,7 +95,7 @@ class TraceStore:
             )
 
     def owned_totals(self, session_id: str, user_id: str) -> dict[str, Any]:
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             row = conn.execute(
                 sql.SQL(
                     """
@@ -116,7 +120,7 @@ class TraceStore:
 
     def session_usage(self, session_id: str, user_id: str) -> dict[str, Any]:
         """一个本人会话的用量：合计，以及按时间顺序的每一轮。"""
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             rows = conn.execute(
                 sql.SQL(
                     """
@@ -172,7 +176,7 @@ class TraceStore:
         today = datetime.now(_TZ).date()
         start = today - timedelta(days=days - 1)
         join = _OWNED_JOIN
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             totals = conn.execute(
                 sql.SQL(
                     """
@@ -261,7 +265,7 @@ class TraceStore:
         }
 
     def delete_owned_session(self, session_id: str, user_id: str) -> int:
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             cur = conn.execute(
                 sql.SQL(
                     "DELETE FROM {}.agent_traces WHERE session_id = %s AND user_id = %s"
@@ -272,7 +276,7 @@ class TraceStore:
 
     def delete_session(self, session_id: str) -> int:
         """仅评测清理使用：按评测会话标识删除轨迹。"""
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             cur = conn.execute(
                 sql.SQL("DELETE FROM {}.agent_traces WHERE session_id = %s").format(self._schema),
                 (session_id,),
@@ -280,7 +284,7 @@ class TraceStore:
             return cur.rowcount
 
     def get(self, trace_id: str) -> dict[str, Any] | None:
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             row = conn.execute(
                 sql.SQL(
                     "SELECT trace_id, request_id, session_id, user_id, question, intent, status, "
@@ -303,7 +307,7 @@ class TraceStore:
         trace = self.get(trace_id)
         if trace is None or trace["user_id"] != user_id:
             return None
-        with connect(self._database_url) as conn:
+        with borrow_connection(self._database_url, self._pool) as conn:
             row = conn.execute(
                 sql.SQL(
                     """

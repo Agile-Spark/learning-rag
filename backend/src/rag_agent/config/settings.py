@@ -36,6 +36,12 @@ DEFAULT_JUDGE_TIMEOUT_SECONDS = 20.0
 DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS = 60
 DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS = 15
 DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS = 900
+DEFAULT_DB_POOL_MAX_SIZE = 10
+DEFAULT_DB_POOL_TIMEOUT_SECONDS = 10.0
+DEFAULT_CHECKPOINT_POOL_MAX_SIZE = 10
+DEFAULT_CHECKPOINT_POOL_TIMEOUT_SECONDS = 10.0
+DEFAULT_CHAT_MAX_ACTIVE_GRAPHS = 20
+DEFAULT_SEARCH_EXECUTOR_MAX_WORKERS = 8
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +90,12 @@ class Settings:
     chat_session_lease_ttl_seconds: int = DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS
     chat_session_heartbeat_interval_seconds: int = DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS
     chat_session_lease_max_seconds: int = DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS
+    db_pool_max_size: int = DEFAULT_DB_POOL_MAX_SIZE
+    db_pool_timeout_seconds: float = DEFAULT_DB_POOL_TIMEOUT_SECONDS
+    checkpoint_pool_max_size: int = DEFAULT_CHECKPOINT_POOL_MAX_SIZE
+    checkpoint_pool_timeout_seconds: float = DEFAULT_CHECKPOINT_POOL_TIMEOUT_SECONDS
+    chat_max_active_graphs: int = DEFAULT_CHAT_MAX_ACTIVE_GRAPHS
+    search_executor_max_workers: int = DEFAULT_SEARCH_EXECUTOR_MAX_WORKERS
 
     @property
     def upload_dir(self) -> Path:
@@ -134,6 +146,12 @@ class _EnvValues(BaseSettings):
     rag_chat_session_lease_ttl_seconds: str | None = None
     rag_chat_session_heartbeat_interval_seconds: str | None = None
     rag_chat_session_lease_max_seconds: str | None = None
+    rag_db_pool_max_size: str | None = None
+    rag_db_pool_timeout_seconds: str | None = None
+    rag_checkpoint_pool_max_size: str | None = None
+    rag_checkpoint_pool_timeout_seconds: str | None = None
+    rag_chat_max_active_graphs: str | None = None
+    rag_search_executor_max_workers: str | None = None
     # 已移除的选项：仍被设置时只警告，不生效。
     rag_embed_backend: str | None = None
     rag_schema: str | None = None
@@ -199,6 +217,17 @@ def _positive_int(name: str, text: str, default: int) -> int:
     return number
 
 
+def _positive_float(name: str, text: str, default: float) -> float:
+    text = text.strip()
+    try:
+        number = float(text) if text else default
+    except ValueError:
+        raise ConfigError(f"{name} 必须是有限正数，收到 {text}。") from None
+    if not math.isfinite(number) or number <= 0:
+        raise ConfigError(f"{name} 必须是有限正数，收到 {number}。")
+    return number
+
+
 def _bool(name: str, text: str, default: bool) -> bool:
     text = text.strip().lower()
     if not text:
@@ -235,16 +264,9 @@ def parse_judge_model(value: str | None) -> str:
 
 
 def parse_judge_timeout_seconds(value: str | None) -> float:
-    text = (value or "").strip()
-    if not text:
-        return DEFAULT_JUDGE_TIMEOUT_SECONDS
-    try:
-        number = float(text)
-    except ValueError:
-        raise ConfigError(f"RAG_JUDGE_TIMEOUT_SECONDS 必须是正数，收到 {text}。") from None
-    if not math.isfinite(number) or number <= 0:
-        raise ConfigError(f"RAG_JUDGE_TIMEOUT_SECONDS 必须是正数，收到 {number}。")
-    return number
+    return _positive_float(
+        "RAG_JUDGE_TIMEOUT_SECONDS", (value or ""), DEFAULT_JUDGE_TIMEOUT_SECONDS
+    )
 
 
 def _optional_file(name: str, value: str | None) -> Path | None:
@@ -310,6 +332,34 @@ def load_settings() -> Settings:
         values.rag_chat_session_lease_max_seconds or "",
         DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS,
     )
+    db_pool_max_size = _positive_int(
+        "RAG_DB_POOL_MAX_SIZE", values.rag_db_pool_max_size or "", DEFAULT_DB_POOL_MAX_SIZE
+    )
+    db_pool_timeout_seconds = _positive_float(
+        "RAG_DB_POOL_TIMEOUT_SECONDS",
+        values.rag_db_pool_timeout_seconds or "",
+        DEFAULT_DB_POOL_TIMEOUT_SECONDS,
+    )
+    checkpoint_pool_max_size = _positive_int(
+        "RAG_CHECKPOINT_POOL_MAX_SIZE",
+        values.rag_checkpoint_pool_max_size or "",
+        DEFAULT_CHECKPOINT_POOL_MAX_SIZE,
+    )
+    checkpoint_pool_timeout_seconds = _positive_float(
+        "RAG_CHECKPOINT_POOL_TIMEOUT_SECONDS",
+        values.rag_checkpoint_pool_timeout_seconds or "",
+        DEFAULT_CHECKPOINT_POOL_TIMEOUT_SECONDS,
+    )
+    chat_max_active_graphs = _positive_int(
+        "RAG_CHAT_MAX_ACTIVE_GRAPHS",
+        values.rag_chat_max_active_graphs or "",
+        DEFAULT_CHAT_MAX_ACTIVE_GRAPHS,
+    )
+    search_executor_max_workers = _positive_int(
+        "RAG_SEARCH_EXECUTOR_MAX_WORKERS",
+        values.rag_search_executor_max_workers or "",
+        DEFAULT_SEARCH_EXECUTOR_MAX_WORKERS,
+    )
     if not heartbeat < lease_ttl <= lease_max:
         raise ConfigError(
             "必须满足 RAG_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS < "
@@ -372,4 +422,10 @@ def load_settings() -> Settings:
         chat_session_lease_ttl_seconds=lease_ttl,
         chat_session_heartbeat_interval_seconds=heartbeat,
         chat_session_lease_max_seconds=lease_max,
+        db_pool_max_size=db_pool_max_size,
+        db_pool_timeout_seconds=db_pool_timeout_seconds,
+        checkpoint_pool_max_size=checkpoint_pool_max_size,
+        checkpoint_pool_timeout_seconds=checkpoint_pool_timeout_seconds,
+        chat_max_active_graphs=chat_max_active_graphs,
+        search_executor_max_workers=search_executor_max_workers,
     )

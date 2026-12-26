@@ -49,6 +49,12 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "RAG_JUDGE_TIMEOUT_SECONDS",
         "RAG_HIGH_RISK_KEYWORDS",
         "RAG_RERANK_MODEL",
+        "RAG_DB_POOL_MAX_SIZE",
+        "RAG_DB_POOL_TIMEOUT_SECONDS",
+        "RAG_CHECKPOINT_POOL_MAX_SIZE",
+        "RAG_CHECKPOINT_POOL_TIMEOUT_SECONDS",
+        "RAG_CHAT_MAX_ACTIVE_GRAPHS",
+        "RAG_SEARCH_EXECUTOR_MAX_WORKERS",
         *_LEASE_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
@@ -119,7 +125,61 @@ def test_load_settings_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     assert settings.kb_description == ""
     assert settings.company_id == ""
     assert settings.max_upload_mb == 50
+    assert settings.db_pool_max_size == 10
+    assert settings.db_pool_timeout_seconds == 10.0
+    assert settings.checkpoint_pool_max_size == 10
+    assert settings.checkpoint_pool_timeout_seconds == 10.0
+    assert settings.chat_max_active_graphs == 20
+    assert settings.search_executor_max_workers == 8
     assert "example.invalid" in settings.database_url
+
+
+@pytest.mark.parametrize(
+    ("env_name", "value", "attribute", "expected"),
+    [
+        ("RAG_DB_POOL_MAX_SIZE", "3", "db_pool_max_size", 3),
+        ("RAG_DB_POOL_TIMEOUT_SECONDS", "2.5", "db_pool_timeout_seconds", 2.5),
+        ("RAG_CHECKPOINT_POOL_MAX_SIZE", "4", "checkpoint_pool_max_size", 4),
+        ("RAG_CHECKPOINT_POOL_TIMEOUT_SECONDS", "1.25", "checkpoint_pool_timeout_seconds", 1.25),
+        ("RAG_CHAT_MAX_ACTIVE_GRAPHS", "6", "chat_max_active_graphs", 6),
+        ("RAG_SEARCH_EXECUTOR_MAX_WORKERS", "7", "search_executor_max_workers", 7),
+    ],
+)
+def test_new_pool_and_concurrency_settings_override_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env_name: str,
+    value: str,
+    attribute: str,
+    expected: int | float,
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    monkeypatch.setenv(env_name, value)
+    assert getattr(load_settings(), attribute) == expected
+
+
+@pytest.mark.parametrize(
+    ("env_name", "bad_values"),
+    [
+        ("RAG_DB_POOL_MAX_SIZE", ["0", "-1", "1.5", "nan", "inf", "abc"]),
+        ("RAG_DB_POOL_TIMEOUT_SECONDS", ["0", "-1", "nan", "inf", "abc"]),
+        ("RAG_CHECKPOINT_POOL_MAX_SIZE", ["0", "-1", "1.5", "nan", "inf", "abc"]),
+        ("RAG_CHECKPOINT_POOL_TIMEOUT_SECONDS", ["0", "-1", "nan", "inf", "abc"]),
+        ("RAG_CHAT_MAX_ACTIVE_GRAPHS", ["0", "-1", "1.5", "nan", "inf", "abc"]),
+        ("RAG_SEARCH_EXECUTOR_MAX_WORKERS", ["0", "-1", "1.5", "nan", "inf", "abc"]),
+    ],
+)
+def test_new_pool_and_concurrency_settings_reject_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env_name: str,
+    bad_values: list[str],
+) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    for value in bad_values:
+        monkeypatch.setenv(env_name, value)
+        with pytest.raises(ConfigError, match=env_name):
+            load_settings()
 
 
 def test_env_overrides_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

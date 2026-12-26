@@ -31,7 +31,7 @@ from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, Settings, load_settings
 from rag_agent.identity.clock import SystemClock
-from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.connect import connect, open_db_pool
 from rag_agent.infrastructure.db.migrate import migrate
 from rag_agent.infrastructure.storage import Storage
 from rag_agent.knowledge import jobs
@@ -104,22 +104,31 @@ def create_app(
             jobs.recover_stale(store)
         finally:
             conn.close()
-        recovered = ChatSessionService(
-            loaded.database_url,
-            loaded.schema,
-            lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
-        ).recover_stale()
-        logger.info("启动时回收过期会话租约 %d 条", recovered)
-        lease_keeper = LeaseKeeper(
-            loaded.database_url,
-            loaded.schema,
-            lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
-            heartbeat_interval_seconds=loaded.chat_session_heartbeat_interval_seconds,
-            lease_max_seconds=loaded.chat_session_lease_max_seconds,
-        )
-        app.state.lease_keeper = lease_keeper
+        db_pool = None
+        lease_keeper: LeaseKeeper | None = None
         vector_store = None
         try:
+            db_pool = open_db_pool(
+                loaded.database_url,
+                max_size=loaded.db_pool_max_size,
+                timeout=loaded.db_pool_timeout_seconds,
+            )
+            app.state.db_pool = db_pool
+            recovered = ChatSessionService(
+                loaded.database_url,
+                loaded.schema,
+                lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
+                pool=db_pool,
+            ).recover_stale()
+            logger.info("启动时回收过期会话租约 %d 条", recovered)
+            lease_keeper = LeaseKeeper(
+                loaded.database_url,
+                loaded.schema,
+                lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
+                heartbeat_interval_seconds=loaded.chat_session_heartbeat_interval_seconds,
+                lease_max_seconds=loaded.chat_session_lease_max_seconds,
+            )
+            app.state.lease_keeper = lease_keeper
             lease_keeper.start()
             vector_store = build_vector_store(
                 loaded.database_url, loaded.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
@@ -127,14 +136,19 @@ def create_app(
             app.state.vector_store = vector_store
             yield
         finally:
-            lease_keeper.stop()
-            if app.state.agent is not None:
-                app.state.agent.close()
-            pool = getattr(app.state, "checkpoint_pool", None)
-            if pool is not None:
-                pool.close()
-            if vector_store is not None:
-                await vector_store.close()
+            try:
+                if lease_keeper is not None:
+                    lease_keeper.stop()
+                if app.state.agent is not None:
+                    app.state.agent.close()
+                pool = getattr(app.state, "checkpoint_pool", None)
+                if pool is not None:
+                    pool.close()
+                if vector_store is not None:
+                    await vector_store.close()
+            finally:
+                if db_pool is not None:
+                    db_pool.close()
 
     docs = _docs_enabled(settings)
     app = FastAPI(
@@ -164,6 +178,7 @@ def create_app(
     app.state.checkpointer = None
     app.state.checkpoint_pool = None
     app.state.lease_keeper = None
+    app.state.db_pool = None
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:

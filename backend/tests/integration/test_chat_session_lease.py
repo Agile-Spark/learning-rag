@@ -27,7 +27,8 @@ from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.config import Settings
 from rag_agent.identity.bootstrap import bootstrap_admin
 from rag_agent.identity.errors import ConflictError, NotFoundError
-from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.connect import connect, open_db_pool
+from rag_agent.observability.traces import TraceStore
 
 pytestmark = pytest.mark.integration
 
@@ -69,6 +70,35 @@ def _set_lease(settings: Settings, session_id: str, sample: tuple[int, int | Non
             "lease_expires_at = NOW() + make_interval(secs => %s) WHERE session_id = %s",
             (*sample, session_id),
         )
+
+
+def test_shared_pool_supports_sessions_and_traces_without_pooling_lease_keeper(
+    kb_settings, owner
+) -> None:
+    pool = open_db_pool(kb_settings.database_url, max_size=2, timeout=5)
+    try:
+        sessions = _service(kb_settings, pool=pool)
+        traces = TraceStore(kb_settings.database_url, kb_settings.schema, pool=pool)
+        keeper = LeaseKeeper(kb_settings.database_url, kb_settings.schema)
+
+        chat = sessions.begin(owner, "共享连接池", None)
+        traces.save(
+            {
+                "trace_id": str(UUID(int=1)),
+                "request_id": chat.request_id,
+                "session_id": chat.session_id,
+                "user_id": str(owner),
+                "question": "共享连接池",
+                "status": "ok",
+                "steps": [],
+                "latency_ms": 1,
+            }
+        )
+        assert traces.owned_totals(chat.session_id, str(owner))["turns"] == 1
+        assert sessions._pool is pool and traces._pool is pool
+        assert not hasattr(keeper, "_pool")
+    finally:
+        pool.close()
 
 
 @pytest.mark.parametrize("operation", ["resume", "read", "delete"])
@@ -367,6 +397,8 @@ def test_lifespan_recovers_once_and_stops_keeper(
     before = _row(kb_settings, live.session_id)
 
     app = create_app(kb_settings)
+    db_pool = open_db_pool(kb_settings.database_url, max_size=2, timeout=5)
+    monkeypatch.setattr("api.admin.app.open_db_pool", lambda *args, **kwargs: db_pool)
     started = []
     start = LeaseKeeper.start
 
@@ -402,6 +434,7 @@ def test_lifespan_recovers_once_and_stops_keeper(
     assert recovered["state"] == "ready"
     assert recovered["active_request_id"] is recovered["lease_expires_at"] is None
     assert _row(kb_settings, live.session_id) == before
+    assert db_pool.closed
 
 
 def test_stop_retains_live_thread_and_registrations_after_join_timeout(

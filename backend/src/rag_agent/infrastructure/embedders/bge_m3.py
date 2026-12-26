@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ class BgeM3Embedder:
         self.batch_size = batch_size
         self.device: str | None = None  # 实际使用的设备，加载后才有
         self._model: Any = None
+        self._lock = threading.Lock()
 
     def check_available(self) -> None:
         """不加载权重，只检查依赖与权重文件，缺失时给出清晰报错。"""
@@ -99,25 +101,26 @@ class BgeM3Embedder:
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        self._ensure_model()
-        try:
-            vectors = self._encode(texts)
-        except Exception as exc:  # noqa: BLE001
-            if self.device != "mps":
-                raise
-            logger.warning("MPS 推理失败，回退 CPU：%s", exc)
-            self._model = self._load_on("cpu")
-            self.device = "cpu"
-            vectors = self._encode(texts)
-        if vectors.ndim != 2 or vectors.shape != (len(texts), self.dim):
-            raise ValueError(
-                f"embedder 输出形状异常：{vectors.shape}，期望 ({len(texts)}, {self.dim})"
-            )
-        return vectors.astype("float32").tolist()
+        with self._lock:
+            self._ensure_model()
+            try:
+                vectors = self._encode(texts)
+            except Exception as exc:  # noqa: BLE001
+                if self.device != "mps":
+                    raise
+                logger.warning("MPS 推理失败，回退 CPU：%s", exc)
+                self._model = self._load_on("cpu")
+                self.device = "cpu"
+                vectors = self._encode(texts)
+            if vectors.ndim != 2 or vectors.shape != (len(texts), self.dim):
+                raise ValueError(
+                    f"embedder 输出形状异常：{vectors.shape}，期望 ({len(texts)}, {self.dim})"
+                )
+            return vectors.astype("float32").tolist()
 
     def token_counts(self, texts: list[str]) -> list[int]:
         """BGE-M3 分词器下每段文本的真实 token 数（含模型加的特殊符号），不截断。"""
-        self._ensure_model()
-        tokenizer = self._model.tokenizer
-        encoded = tokenizer(texts, add_special_tokens=True, truncation=False)
-        return [len(ids) for ids in encoded["input_ids"]]
+        with self._lock:
+            self._ensure_model()
+            encoded = self._model.tokenizer(texts, add_special_tokens=True, truncation=False)
+            return [len(ids) for ids in encoded["input_ids"]]
