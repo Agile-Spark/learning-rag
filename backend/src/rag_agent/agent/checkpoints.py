@@ -108,7 +108,7 @@ async def aopen_checkpointer(
         saver = AsyncPostgresSaver(pool)
         await saver.setup()
         return pool, saver
-    except Exception:
+    except BaseException:
         await pool.close()
         raise
 
