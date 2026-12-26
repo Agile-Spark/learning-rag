@@ -14,7 +14,7 @@ from tests.support.fake_agent import FakeDocs, FakeSearch, make_deps
 from rag_agent.agent.deps import AgentDeps, run_in_search_executor
 from rag_agent.agent.tools import actions, passages
 from rag_agent.agent.tools.filters import aindexed_documents
-from rag_agent.agent.tools.passages import asearch_passages, search_passages
+from rag_agent.agent.tools.passages import asearch_passages
 from rag_agent.model_gateway.exceptions import (
     ModelGatewayError,
     ModelNotRegisteredError,
@@ -30,17 +30,21 @@ _DEPS = cast(AgentDeps, object())
 
 @pytest.mark.parametrize("action_type", actions.ACTION_TYPES)
 @pytest.mark.parametrize("matched", [True, False])
-def test_execute_action_normal_and_zero_hits(
+async def test_execute_action_normal_and_zero_hits(
     monkeypatch: pytest.MonkeyPatch, action_type: str, matched: bool
 ) -> None:
     hits = [{"chunk_id": "doc:0"}] if matched else []
     documents = [{"doc_id": "doc"}] if matched and action_type == "list_documents" else []
-    monkeypatch.setattr(actions, "search_passages", Mock(return_value=hits))
-    monkeypatch.setattr(actions, "list_documents", Mock(return_value=documents))
+    monkeypatch.setattr(actions, "asearch_passages", AsyncMock(return_value=hits))
+    monkeypatch.setattr(actions, "alist_documents", AsyncMock(return_value=documents))
     monkeypatch.setattr(actions, "documents_as_hits", Mock(return_value=hits))
-    monkeypatch.setattr(actions, "resolve_titles", Mock(return_value=["doc"] if matched else []))
-    monkeypatch.setattr(actions, "allowed_doc_ids", Mock(return_value=["doc"] if matched else []))
-    result = actions.execute_action(
+    monkeypatch.setattr(
+        actions, "aresolve_titles", AsyncMock(return_value=["doc"] if matched else [])
+    )
+    monkeypatch.setattr(
+        actions, "aallowed_doc_ids", AsyncMock(return_value=["doc"] if matched else [])
+    )
+    result = await actions.aexecute_action(
         _DEPS, {**_SEARCH, "type": action_type, "titles": ["考勤制度"]}, category=""
     )
     assert result == {
@@ -64,16 +68,6 @@ def test_execute_action_normal_and_zero_hits(
     ],
 )
 async def test_execute_action_rejects_invalid_params(monkeypatch, action) -> None:
-    run = Mock()
-    monkeypatch.setattr(actions, "run_action", run)
-    assert actions.execute_action(_DEPS, action, category="") == {
-        "ok": False,
-        "hits": [],
-        "documents": [],
-        "error_code": "invalid_action_params",
-        "retryable": False,
-    }
-    run.assert_not_called()
     arun = AsyncMock()
     monkeypatch.setattr(actions, "arun_action", arun)
     assert await actions.aexecute_action(_DEPS, action, category="") == {
@@ -113,7 +107,6 @@ async def test_execute_action_classifies_without_leaking(
     retryable: bool,
 ) -> None:
     sensitive = "postgresql://owner:password@internal/tenant SELECT * FROM private"
-    monkeypatch.setattr(actions, "search_passages", Mock(side_effect=error(sensitive)))
     expected = {
         "ok": False,
         "hits": [],
@@ -122,7 +115,6 @@ async def test_execute_action_classifies_without_leaking(
         "retryable": retryable,
     }
 
-    assert actions.execute_action(_DEPS, _SEARCH, category="") == expected
     search = FakeSearch()
     monkeypatch.setattr(search, "dense", Mock(side_effect=error(sensitive)))
     deps = make_deps(tmp_path, search=search)
@@ -152,17 +144,19 @@ async def test_aexecute_action_classifies_sparse_first_failure(
         return search(*args)
 
     monkeypatch.setattr(passages, "run_in_search_executor", run_in_order)
-    expected = actions.execute_action(deps, _SEARCH, category="")
-    assert await actions.aexecute_action(deps, _SEARCH, category="") == expected
+    result = await actions.aexecute_action(deps, _SEARCH, category="")
+    assert result["error_code"] == (
+        "model_request_error" if dense_fails else "tool_connection_error"
+    )
+    assert result["retryable"] is not dense_fails
     assert completion_order == ["sparse", "dense"]
 
 
 @pytest.mark.parametrize("action", [None, {}, {"type": "unknown"}, {"type": ["search_passages"]}])
 async def test_execute_action_rejects_unknown_action(action) -> None:
-    result = actions.execute_action(_DEPS, action, category="")
+    result = await actions.aexecute_action(_DEPS, action, category="")
     assert result["error_code"] == "invalid_action_type"
     assert result["retryable"] is False
-    assert await actions.aexecute_action(_DEPS, action, category="") == result
 
 
 async def test_async_search_and_actions_use_dedicated_executor(tmp_path: Path) -> None:
@@ -237,7 +231,7 @@ async def test_search_fallback_executor_and_rerank_degradation(tmp_path: Path) -
         "nexa-search-fallback_"
     )
     assert deps.reranker is None
-    unranked = search_passages(deps, "考勤", top_k=1)
+    unranked = await asearch_passages(deps, "考勤", top_k=1)
     deps.reranker = Mock(arerank=AsyncMock(side_effect=ModelUnavailableError("sensitive")))
     assert await asearch_passages(deps, "考勤", top_k=1) == unranked
     deps.reranker.rerank.assert_not_called()

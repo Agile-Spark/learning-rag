@@ -7,7 +7,7 @@ from typing import Any
 
 from langgraph.runtime import Runtime
 
-from rag_agent.agent.deps import AgentDeps
+from rag_agent.agent.deps import AgentDeps, run_in_search_executor
 from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.types import FILTER_OVERSAMPLE, MAX_CANDIDATES, MAX_STANDARD_RETRIES
 from rag_agent.agent.state import AgentState
@@ -60,9 +60,11 @@ def _retrieval_input(order: int) -> Callable[[AgentState], dict[str, Any]]:
     },
     inputs=_retrieval_input(_DENSE_ORDER),
 )
-def dense_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def dense_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
-    hits = deps.search.dense(_retrieval_config(state).get("query", ""), _candidate_k(state))
+    hits = await run_in_search_executor(
+        deps, deps.search.dense, _retrieval_config(state).get("query", ""), _candidate_k(state)
+    )
     return {"vector_results": _filter_hits(hits, state.get("filters", {}))}
 
 
@@ -74,9 +76,11 @@ def dense_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str,
     },
     inputs=_retrieval_input(_SPARSE_ORDER),
 )
-def sparse_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def sparse_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
-    hits = deps.search.sparse(_retrieval_config(state).get("query", ""), _candidate_k(state))
+    hits = await run_in_search_executor(
+        deps, deps.search.sparse, _retrieval_config(state).get("query", ""), _candidate_k(state)
+    )
     return {"keyword_results": _filter_hits(hits, state.get("filters", {}))}
 
 
@@ -89,7 +93,7 @@ def sparse_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str
         "fusion_k": _retrieval_config(s).get("fusion_k", 0),
     },
 )
-def fusion(state: AgentState) -> dict[str, Any]:
+async def fusion(state: AgentState) -> dict[str, Any]:
     fused = fuse_hits(
         state.get("vector_results", []),
         state.get("keyword_results", []),
@@ -111,7 +115,7 @@ def fusion(state: AgentState) -> dict[str, Any]:
         "rerank": _retrieval_config(s).get("rerank", False),
     },
 )
-def rerank(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def rerank(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     config = _retrieval_config(state)
     fused = state.get("fused_results", [])
@@ -120,7 +124,7 @@ def rerank(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     if not fused or not config.get("rerank") or deps.reranker is None:
         return passthrough
     try:
-        hits = deps.reranker.rerank(
+        hits = await deps.reranker.arerank(
             str(config.get("query", "")),
             [f"{h['title']}\n{h['text']}" for h in fused],
             top_n=top_k,
@@ -158,7 +162,7 @@ def _evaluate_input(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str,
     _evaluate_summary,
     inputs=_evaluate_input,
 )
-def evaluate_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def evaluate_retrieval(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     hits = state.get("reranked_results", [])
     query = str(_retrieval_config(state).get("query", "") or state.get("question", ""))

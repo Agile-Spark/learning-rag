@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import gc
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from fastapi.responses import Response
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from tests.integration.conftest import (
     ADMIN_PASSWORD,
@@ -188,29 +187,24 @@ def test_unstarted_chat_response_releases_occupancy(
             state == "deleted" for _sid, state in _session_states(kb_settings)
         )
 
-        held: dict[str, object] = {}
-
-        class HoldResponse(Response):
-            def __init__(self, content, status_code=200, headers=None, media_type=None, **_kw):
-                held["stream"] = content
-                super().__init__(
-                    content=b"",
-                    status_code=200,
-                    headers=headers,
-                    media_type=media_type,
+        class EmptyStream(StreamingResponse):
+            async def stream_response(self, send):
+                states = [state for _, state in _session_states(kb_settings)]
+                running = [state for state in states if state == "running"]
+                assert running == ["running"]
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": self.raw_headers,
+                    }
                 )
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-        monkeypatch.setattr(chat_router, "StreamingResponse", HoldResponse)
+        monkeypatch.setattr(chat_router, "StreamingResponse", EmptyStream)
         held_resp = client.post("/chat", json={"question": "第二问"})
         assert held_resp.status_code == 200
-        running = [state for _sid, state in _session_states(kb_settings) if state == "running"]
-        assert running == ["running"]
-        stream = held.pop("stream")
-        close = getattr(stream, "close", None)
-        if close is not None:
-            close()
-        del stream
-        gc.collect()
+        assert held_resp.content == b""
         visible = client.get("/chat/sessions").json()["sessions"]
         assert visible == []
         assert all(state != "running" for _sid, state in _session_states(kb_settings))
@@ -291,22 +285,15 @@ def test_running_session_usage_is_readable(kb_settings: Settings, worker: Inline
             == 409
         )
         assert admin.delete(f"/chat/sessions/{session_id}").status_code == 409
-        with TestClient(app) as other_inner:
-            employee = BrowserClient(other_inner)
-            employee.login("jia", EMP_PASSWORD)
-            assert employee.get(f"/chat/sessions/{session_id}/usage").status_code == 404
+        employee = BrowserClient(TestClient(app))
+        employee.login("jia", EMP_PASSWORD)
+        assert employee.get(f"/chat/sessions/{session_id}/usage").status_code == 404
 
 
-def _reset_agent(app) -> None:
-    agent = getattr(app.state, "agent", None)
-    if agent is not None:
-        agent.close()
+async def _reset_agent(app) -> None:
+    if app.state.agent is not None:
+        await app.state.agent.aclose()
         app.state.agent = None
-    pool = getattr(app.state, "checkpoint_pool", None)
-    if pool is not None:
-        pool.close()
-        app.state.checkpoint_pool = None
-    app.state.checkpointer = None
 
 
 def _assert_preflight(response, status: int, detail: str) -> str:
@@ -332,7 +319,7 @@ def test_agent_init_failure_releases_occupancy(
     with TestClient(app) as inner:
         client = BrowserClient(inner)
         client.login(ADMIN_USER, ADMIN_PASSWORD)
-        monkeypatch.setattr("api.admin.deps.open_checkpointer", boom_checkpointer)
+        monkeypatch.setattr("api.admin.deps.get_checkpointer", boom_checkpointer)
         created = client.post("/chat", json={"question": "新建失败"})
         _assert_preflight(created, 503, "对话服务暂不可用，请稍后重试。")
         assert client.get("/chat/sessions").json()["sessions"] == []
@@ -342,8 +329,8 @@ def test_agent_init_failure_releases_occupancy(
         asked = client.post("/chat", json={"question": "先成功一轮"})
         assert asked.status_code == 200
         session_id = asked.text.split('"session_id": "')[1].split('"')[0]
-        _reset_agent(app)
-        monkeypatch.setattr("api.admin.deps.open_checkpointer", boom_checkpointer)
+        inner.portal.call(_reset_agent, app)
+        monkeypatch.setattr("api.admin.deps.get_checkpointer", boom_checkpointer)
         continued = client.post(
             "/api/chat", json={"question": "续问失败", "session_id": session_id}
         )
@@ -355,7 +342,7 @@ def test_agent_init_failure_releases_occupancy(
         )
         assert all(state != "running" for _sid, state in _session_states(kb_settings))
         monkeypatch.undo()
-        _reset_agent(app)
+        inner.portal.call(_reset_agent, app)
         assert client.get(f"/chat/sessions/{session_id}/messages").status_code == 200
         again = client.post("/chat", json={"question": "续问恢复", "session_id": session_id})
         assert again.status_code == 200
@@ -386,7 +373,7 @@ def test_agent_init_failure_releases_occupancy(
         client.login(ADMIN_USER, ADMIN_PASSWORD)
         asked = client.post("/chat", json={"question": "再成功一轮"})
         session_id = asked.text.split('"session_id": "')[1].split('"')[0]
-        _reset_agent(app)
+        inner.portal.call(_reset_agent, app)
         app.state.agent_factory = boom_agent
         continued = client.post(
             "/chat", json={"question": "续问工厂失败", "session_id": session_id}

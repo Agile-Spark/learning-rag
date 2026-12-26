@@ -1,6 +1,6 @@
 """Agent 运行时：持有 Postgres checkpointer 与编译好的图，对外提供流式对话与会话历史。
 
-stream_chat 产出的内部事件（HTTP 层再投影为公开 SSE）：
+astream_chat 产出的内部事件（HTTP 层再投影为公开 SSE）：
   meta   {request_id, session_id}
   node   {node, status, duration_ms, input, summary[, reason][, usage]}  每个节点完成时
   token  {text}                                           答案的增量文本
@@ -11,20 +11,32 @@ stream_chat 产出的内部事件（HTTP 层再投影为公开 SSE）：
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import replace
 from typing import Any, cast
 
+from anyio import CancelScope
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.graph.state import CompiledStateGraph
 
 from rag_agent.agent.authorized import AuthorizedChat, evaluation_context
-from rag_agent.agent.checkpoints import CheckpointPool, history_from_checkpointer, open_checkpointer
-from rag_agent.agent.deps import AgentDeps
+from rag_agent.agent.checkpoints import (
+    AsyncCheckpointPool,
+    CompletedTurnSaver,
+    acheckpoint_transaction,
+    adelete_thread,
+    ahistory_from_checkpointer,
+    aopen_checkpointer,
+)
+from rag_agent.agent.deps import AgentDeps, run_in_search_executor
 from rag_agent.agent.graphs.rag_qa import build_rag_graph
 from rag_agent.agent.tracing import NODE_ATTR
 from rag_agent.model_gateway.exceptions import ModelGatewayError, ModelUnavailableError
@@ -34,6 +46,7 @@ from rag_agent.observability.langsmith import (
     configure_langsmith,
     flush_langsmith,
 )
+from rag_agent.observability.traces import TraceStore
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +63,7 @@ class AgentRuntime:
         deps: AgentDeps,
         checkpointer: BaseCheckpointSaver,
         *,
-        pool: CheckpointPool | None = None,
+        pool: AsyncCheckpointPool | None = None,
     ) -> None:
         self._deps = deps
         self._pool = pool
@@ -59,27 +72,33 @@ class AgentRuntime:
         self._graph: CompiledStateGraph = build_rag_graph(checkpointer)
 
     @classmethod
-    def create(
+    async def acreate(
         cls,
         deps: AgentDeps,
         *,
         checkpointer: BaseCheckpointSaver | None = None,
-        pool: CheckpointPool | None = None,
+        pool: AsyncCheckpointPool | None = None,
     ) -> AgentRuntime:
         tracing = configure_langsmith()
         if tracing:
             deps = _with_traced_models(deps)
         if checkpointer is None:
-            pool, checkpointer = open_checkpointer(deps.settings.database_url, deps.settings.schema)
+            settings = deps.settings
+            pool, checkpointer = await aopen_checkpointer(
+                settings.database_url,
+                settings.schema,
+                max_size=settings.checkpoint_pool_max_size,
+                timeout=settings.checkpoint_pool_timeout_seconds,
+            )
         runtime = cls(deps, checkpointer, pool=pool)
         runtime._tracing = tracing
         return runtime
 
-    def close(self) -> None:
+    async def aclose(self) -> None:
         if self._pool is not None:
-            self._pool.close()
+            await self._pool.close()
         if self._tracing:
-            flush_langsmith()
+            await run_in_search_executor(self._deps, flush_langsmith)
 
     @property
     def checkpointer(self) -> BaseCheckpointSaver:
@@ -87,13 +106,13 @@ class AgentRuntime:
 
     # ---- 对话 ----
 
-    def stream_chat(
+    async def astream_chat(
         self,
         question: str,
         chat: AuthorizedChat,
         *,
         category: str = "",
-    ) -> Iterator[dict[str, Any]]:
+    ) -> AsyncIterator[dict[str, Any]]:
         request_id = chat.request_id
         session_id = chat.session_id
         user_id = chat.user_id
@@ -136,33 +155,38 @@ class AgentRuntime:
                 events.extend(flush_pending(namespace))
             return events
 
-        try:
-            for namespace, mode, chunk in self._graph.stream(
-                {
-                    "question": question,
-                    "request_id": request_id,
+        saver = CompletedTurnSaver(self._checkpointer)
+        graph_stream = self._graph.astream(
+            {
+                "question": question,
+                "request_id": request_id,
+                "session_id": session_id,
+                "user_id": user_id,
+                "category": category,
+            },
+            {
+                "configurable": {
+                    "thread_id": chat.thread_id,
+                    CONFIG_KEY_CHECKPOINTER: saver,
+                },
+                "run_name": "rag_qa",
+                "tags": ["rag-agent"],
+                "metadata": {
                     "session_id": session_id,
+                    "request_id": request_id,
                     "user_id": user_id,
                     "category": category,
                 },
-                {
-                    "configurable": {"thread_id": chat.thread_id},
-                    "run_name": "rag_qa",
-                    "tags": ["rag-agent"],
-                    "metadata": {
-                        "session_id": session_id,
-                        "request_id": request_id,
-                        "user_id": user_id,
-                        "category": category,
-                    },
-                    "recursion_limit": GRAPH_RECURSION_LIMIT,
-                    "max_concurrency": GRAPH_MAX_CONCURRENCY,
-                },
-                context=self._deps,
-                stream_mode=["updates", "custom"],
-                subgraphs=True,
-                durability="exit",
-            ):
+                "recursion_limit": GRAPH_RECURSION_LIMIT,
+                "max_concurrency": GRAPH_MAX_CONCURRENCY,
+            },
+            context=self._deps,
+            stream_mode=["updates", "custom"],
+            subgraphs=True,
+            durability="exit",
+        )
+        try:
+            async for namespace, mode, chunk in graph_stream:
                 if mode == "custom":
                     payload = cast("dict[str, Any]", chunk)
                     yield {
@@ -195,15 +219,34 @@ class AgentRuntime:
                         trace_record = update.get("trace_record")
             for event in flush_all_pending():
                 yield event
+
+            # 进入提交后，断连不能在 checkpoint 与成功轨迹之间截断本轮。
+            commit = asyncio.create_task(self._commit_turn(saver, trace_record))
+            with CancelScope(shield=True):
+                try:
+                    await asyncio.shield(commit)
+                except asyncio.CancelledError:
+                    await asyncio.shield(commit)
+                    raise
         except Exception as exc:
             for event in flush_all_pending():
                 yield event
             code, message = _describe_error(exc)
             logger.exception("对话失败 request_id=%s", request_id)
-            self._save_failed_trace(chat, question, steps, exc, started, trace_id=trace_id)
+            await run_in_search_executor(
+                self._deps,
+                self._save_failed_trace,
+                chat,
+                question,
+                steps,
+                exc,
+                started,
+                trace_id=trace_id,
+            )
             yield {"event": "error", "data": {"code": code, "message": message}}
             return
-        self._save_ok_trace(trace_record)
+        finally:
+            await graph_stream.aclose()
         yield {
             "event": "done",
             "data": {
@@ -214,16 +257,29 @@ class AgentRuntime:
             },
         }
 
-    def stream_evaluation(self, question: str, *, category: str = "") -> Iterator[dict[str, Any]]:
-        return self.stream_chat(question, evaluation_context(), category=category)
+    async def astream_evaluation(
+        self, question: str, *, category: str = ""
+    ) -> AsyncIterator[dict[str, Any]]:
+        async with aclosing(
+            self.astream_chat(question, evaluation_context(), category=category)
+        ) as stream:
+            async for event in stream:
+                yield event
 
-    def _save_ok_trace(self, record: dict[str, Any] | None) -> None:
-        if record is None or self._deps.traces is None:
-            return
-        try:
-            self._deps.traces.save(record)
-        except Exception:
-            logger.exception("轨迹落库失败 trace_id=%s", record.get("trace_id"))
+    async def _commit_turn(
+        self, saver: CompletedTurnSaver, trace_record: dict[str, Any] | None
+    ) -> None:
+        traces = self._deps.traces
+        if trace_record is not None and traces is not None:
+            if isinstance(self._checkpointer, AsyncPostgresSaver) and isinstance(
+                traces, TraceStore
+            ):
+                async with acheckpoint_transaction(self._checkpointer) as (conn, target):
+                    await saver.commit(target)
+                    await traces.asave_in_transaction(conn, trace_record)
+                return
+            await run_in_search_executor(self._deps, traces.save, trace_record)
+        await saver.commit()
 
     def _save_failed_trace(
         self,
@@ -257,23 +313,25 @@ class AgentRuntime:
 
     # ---- 会话历史 ----
 
-    def delete_thread(self, thread_id: str) -> None:
-        self._checkpointer.delete_thread(thread_id)
+    async def adelete_thread(self, thread_id: str) -> None:
+        await adelete_thread(self._checkpointer, thread_id)
 
-    def delete_evaluation_session(self, chat: AuthorizedChat) -> None:
+    async def adelete_evaluation_session(self, chat: AuthorizedChat) -> None:
         if not chat.is_evaluation or not chat.thread_id.startswith("eval:v1:"):
             raise ValueError("只能清理评测命名空间。")
-        self._checkpointer.delete_thread(chat.thread_id)
+        await self.adelete_thread(chat.thread_id)
         if self._deps.traces is not None:
-            self._deps.traces.delete_session(chat.session_id)
+            await run_in_search_executor(
+                self._deps, self._deps.traces.delete_session, chat.session_id
+            )
 
-    def history(self, thread_id: str) -> list[dict[str, Any]]:
+    async def ahistory(self, thread_id: str) -> list[dict[str, Any]]:
         """某个内部线程已完成的消息（用户与助手），按时间顺序。"""
-        return history_from_checkpointer(self._checkpointer, thread_id)
+        return await ahistory_from_checkpointer(self._checkpointer, thread_id)
 
-    def history_via_graph(self, thread_id: str) -> list[dict[str, Any]]:
+    async def ahistory_via_graph(self, thread_id: str) -> list[dict[str, Any]]:
         """对照用：走编译图 get_state，语义应与 history 一致。"""
-        snapshot = self._graph.get_state({"configurable": {"thread_id": thread_id}})
+        snapshot = await self._graph.aget_state({"configurable": {"thread_id": thread_id}})
         messages = (snapshot.values or {}).get("messages", [])
         items: list[dict[str, Any]] = []
         for message in messages:

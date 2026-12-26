@@ -2,22 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable, Iterator
+import logging
+from collections.abc import AsyncGenerator, Coroutine
+from contextlib import aclosing
+from functools import partial
 from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from starlette.types import Message, Receive, Scope, Send
 
-from api.admin.deps import get_agent, get_checkpointer, get_settings
+from api.admin.deps import (
+    get_agent,
+    get_chat_semaphore,
+    get_checkpointer,
+    get_search_executor,
+    get_settings,
+)
 from api.admin.public import project_event, project_history_message, project_trace
+from rag_agent.agent.authorized import AuthorizedChat
 from rag_agent.agent.chat_sessions import ChatSessionService
-from rag_agent.agent.checkpoints import history_from_checkpointer
+from rag_agent.agent.checkpoints import ahistory_from_checkpointer
 from rag_agent.identity.errors import ConflictError, NotFoundError
 from rag_agent.observability.traces import TraceStore
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
 
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
@@ -71,56 +84,176 @@ def _owner(request: Request) -> UUID:
     return request.state.principal.user_id
 
 
-class _ChatEventStream:
-    """即使生成器从未迭代，关闭或释放对象时也要收尾占用。"""
+def _track_chat_task(request: Request, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+    tasks: set[asyncio.Task[None]] = request.app.state.chat_tasks
+    task = asyncio.create_task(work)
+    tasks.add(task)
 
-    def __init__(
-        self,
-        events: Iterator[dict[str, Any]],
-        release: Callable[[bool], None],
-    ) -> None:
-        self._events = events
-        self._release = release
-        self._started = False
-        self._closed = False
+    def finished(task: asyncio.Task[None]) -> None:
+        tasks.discard(task)
+        # 请求取消后，仍需取出后台删除可能产生的异常。
+        if not task.cancelled():
+            task.exception()
 
-    def __iter__(self) -> _ChatEventStream:
-        return self
+    task.add_done_callback(finished)
+    return task
 
-    def __next__(self) -> str:
-        self._started = True
-        try:
-            event = next(self._events)
-        except StopIteration:
-            self.close()
-            raise
-        projected = project_event(event)
-        while projected is None:
+
+class _ChatResponse(Response):
+    """在同一个 ASGI 生命周期内预检、监听断连、发送与释放会话。"""
+
+    def __init__(self, body: ChatRequest, request: Request) -> None:
+        super().__init__()
+        self.body_params = body
+        self.request = request
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request = self.request
+        if request.app.state.chat_stopping:
+            await _stopping_response()(scope, receive, send)
+            return
+        sem = get_chat_semaphore(request)
+        if sem.locked():
+            response = JSONResponse(
+                status_code=429,
+                content={"detail": "当前并发对话已达上限，请稍后再试。"},
+                headers={"Retry-After": "1", "Cache-Control": "no-store"},
+            )
+            await response(scope, receive, send)
+            return
+
+        sessions = _sessions(request)
+        owner = _owner(request)
+        executor = get_search_executor(request)
+        loop = asyncio.get_running_loop()
+        await sem.acquire()
+        begin = loop.run_in_executor(
+            executor, sessions.begin, owner, self.body_params.question, self.body_params.session_id
+        )
+        started = False
+        release_task: asyncio.Task[bool] | None = None
+
+        async def do_release() -> bool:
             try:
-                event = next(self._events)
-            except StopIteration:
-                self.close()
-                raise
-            projected = project_event(event)
-        data = json.dumps(projected["data"], ensure_ascii=False, default=str)
-        return f"event: {projected['event']}\ndata: {data}\n\n"
+                authorized = await begin
+            except Exception:
+                return False
+            else:
+                try:
+                    return await loop.run_in_executor(
+                        executor, partial(sessions.release, authorized, started=started)
+                    )
+                except Exception:
+                    logger.exception("释放对话租约失败 request_id=%s", authorized.request_id)
+                    return False
+            finally:
+                sem.release()
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        closer = getattr(self._events, "close", None)
-        try:
-            if closer is not None:
-                closer()
-        finally:
-            self._release(self._started)
+        async def release() -> bool:
+            nonlocal release_task
+            if release_task is None:
+                release_task = asyncio.create_task(do_release())
+            return await asyncio.shield(release_task)
 
-    def __del__(self) -> None:
+        terminal_frame = b""
+
+        async def send_frame(message: Message) -> None:
+            nonlocal started, terminal_frame
+            is_body = message["type"] == "http.response.body"
+            if is_body:
+                payload = message.get("body", b"")
+                if started and payload.startswith((b"event: done\n", b"event: error\n")):
+                    # 客户端可在终止事件后立即续问。等迭代器退出和 CAS 释放后再发送。
+                    terminal_frame = payload
+                    return
+                if not message.get("more_body"):
+                    released = await release()
+                    if terminal_frame.startswith(b"event: done\n") and not released:
+                        frame = _sse(
+                            {
+                                "event": "error",
+                                "data": {
+                                    "code": "internal",
+                                    "message": "服务内部错误，请稍后重试。",
+                                    "request_id": begin.result().request_id,
+                                },
+                            }
+                        )
+                        terminal_frame = (frame or "").encode()
+                    if terminal_frame:
+                        message = {**message, "body": terminal_frame}
+            if disconnect.done():
+                raise OSError("client disconnected")
+            await send(message)
+            if is_body and message.get("body") and not started:
+                # Uvicorn 可能丢弃断连期间的 send 并正常返回。
+                if disconnect.done():
+                    raise OSError("client disconnected")
+                started = True
+
+        async def serve() -> None:
+            try:
+                authorized = await asyncio.shield(begin)
+            except NotFoundError:
+                await release()
+                raise HTTPException(status_code=404, detail="会话不存在。") from None
+            except ConflictError:
+                await release()
+                raise HTTPException(
+                    status_code=409, detail="该会话正在生成回答，请稍后再试。"
+                ) from None
+
+            response = await _prepare_chat(request, self.body_params, authorized)
+            if isinstance(response, JSONResponse):
+                await release()
+                await response(scope, receive, send)
+                return
+            async with aclosing(response.body_iterator):
+                try:
+                    await response.stream_response(send_frame)
+                except OSError:
+                    pass
+
+        async def listen() -> None:
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        disconnect = asyncio.create_task(listen())
+        stream = asyncio.create_task(serve())
+
+        async def finish() -> None:
+            try:
+                await asyncio.wait((stream, disconnect), return_when=asyncio.FIRST_COMPLETED)
+                if stream.done():
+                    stream.result()
+                if not disconnect.cancelled() and disconnect.done():
+                    disconnect.result()
+            finally:
+                stream.cancel()
+                disconnect.cancel()
+                await asyncio.gather(stream, disconnect, return_exceptions=True)
+                await release()
+
+        # 在事件循环让出执行权前登记整个生命周期，停机时也能等到尚未开始的释放。
+        task = _track_chat_task(request, finish())
         try:
-            self.close()
-        except Exception:  # noqa: BLE001
-            return
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            disconnect.cancel()
+            await asyncio.shield(task)
+            raise
+
+
+def _stopping_response() -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": "服务正在关闭，请稍后重试。"})
+
+
+def _sse(event: dict[str, Any]) -> str | None:
+    projected = project_event(event)
+    if projected is None:
+        return None
+    data = json.dumps(projected["data"], ensure_ascii=False, default=str)
+    return f"event: {projected['event']}\ndata: {data}\n\n"
 
 
 def _preflight_error(status_code: int, detail: str, request_id: str) -> JSONResponse:
@@ -132,74 +265,55 @@ def _preflight_error(status_code: int, detail: str, request_id: str) -> JSONResp
 
 
 @router.post("/chat", response_model=None)
-def chat(body: ChatRequest, request: Request) -> Response:
-    sessions = _sessions(request)
+async def chat(body: ChatRequest, request: Request) -> Response:
+    return _ChatResponse(body, request)
+
+
+async def _prepare_chat(
+    request: Request, body: ChatRequest, authorized: AuthorizedChat
+) -> StreamingResponse | JSONResponse:
     try:
-        authorized = sessions.begin(_owner(request), body.question, body.session_id)
-    except NotFoundError:
-        raise HTTPException(status_code=404, detail="会话不存在。") from None
-    except ConflictError:
-        raise HTTPException(status_code=409, detail="该会话正在生成回答，请稍后再试。") from None
-
-    started = False
-    released = False
-
-    def release(was_started: bool) -> None:
-        nonlocal released
-        if released:
-            return
-        released = True
-        sessions.release(authorized, started=was_started)
-
-    try:
-        agent = get_agent(request)
+        agent = await get_agent(request)
     except HTTPException as exc:
-        release(False)
         detail = exc.detail if isinstance(exc.detail, str) else "对话模型暂不可用，请稍后重试。"
         return _preflight_error(exc.status_code, detail, authorized.request_id)
     except Exception:
-        release(False)
         return _preflight_error(503, "对话服务暂不可用，请稍后重试。", authorized.request_id)
 
-    def events() -> Iterator[dict[str, Any]]:
-        nonlocal started
+    async def events() -> AsyncGenerator[str, None]:
         try:
-            stream = agent.stream_chat(body.question, authorized, category=body.category)
-            for event in stream:
-                started = True
-                if event["event"] == "error":
-                    event = {
-                        **event,
-                        "data": {**event["data"], "request_id": authorized.request_id},
-                    }
-                yield event
-        except GeneratorExit:
-            raise
+            async with aclosing(
+                agent.astream_chat(body.question, authorized, category=body.category)
+            ) as stream:
+                async for event in stream:
+                    if event["event"] == "error":
+                        event = {
+                            **event,
+                            "data": {**event["data"], "request_id": authorized.request_id},
+                        }
+                    if frame := _sse(event):
+                        yield frame
         except Exception:
-            started = True
-            yield {
-                "event": "error",
-                "data": {
-                    "code": "internal",
-                    "message": "服务内部错误，请稍后重试。",
-                    "request_id": authorized.request_id,
-                },
-            }
-        finally:
-            release(started)
+            frame = _sse(
+                {
+                    "event": "error",
+                    "data": {
+                        "code": "internal",
+                        "message": "服务内部错误，请稍后重试。",
+                        "request_id": authorized.request_id,
+                    },
+                }
+            )
+            if frame is not None:
+                yield frame
 
-    stream = _ChatEventStream(events(), release)
     try:
         return StreamingResponse(
-            stream,
+            events(),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-            },
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
     except Exception:
-        stream.close()
         return _preflight_error(500, "服务内部错误，请稍后重试。", authorized.request_id)
 
 
@@ -226,18 +340,22 @@ def list_sessions(
 
 
 @router.get("/chat/sessions/{session_id}/messages")
-def session_messages(session_id: SessionIdPath, request: Request) -> dict[str, Any]:
+async def session_messages(session_id: SessionIdPath, request: Request) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    executor = get_search_executor(request)
     sessions = _sessions(request)
     try:
-        authorized = sessions.authorize_read(_owner(request), session_id)
+        authorized = await loop.run_in_executor(
+            executor, sessions.authorize_read, _owner(request), session_id
+        )
     except NotFoundError:
         raise HTTPException(status_code=404, detail="会话不存在。") from None
     except ConflictError:
         raise HTTPException(status_code=409, detail="该会话正在生成回答，请稍后再试。") from None
     checkpointer = get_checkpointer(request)
-    messages = history_from_checkpointer(checkpointer, authorized.thread_id)
+    messages = await ahistory_from_checkpointer(checkpointer, authorized.thread_id)
     try:
-        sessions.require_visible(_owner(request), session_id)
+        await loop.run_in_executor(executor, sessions.require_visible, _owner(request), session_id)
     except NotFoundError:
         raise HTTPException(status_code=404, detail="会话不存在。") from None
     return {
@@ -265,18 +383,34 @@ def usage_stats(request: Request, days: Annotated[int, Query(ge=1, le=90)] = 30)
 
 
 @router.delete("/chat/sessions/{session_id}", status_code=204)
-def delete_session(session_id: SessionIdPath, request: Request) -> Response:
+async def delete_session(session_id: SessionIdPath, request: Request) -> Response:
+    if request.app.state.chat_stopping:
+        return _stopping_response()
+    loop = asyncio.get_running_loop()
+    executor = get_search_executor(request)
     sessions = _sessions(request)
-    try:
-        authorized = sessions.begin_delete(_owner(request), session_id)
-    except NotFoundError:
-        raise HTTPException(status_code=404, detail="会话不存在。") from None
-    except ConflictError:
-        raise HTTPException(status_code=409, detail="该会话正在生成回答，请稍后再试。") from None
-    try:
-        sessions.finish_delete(authorized, get_checkpointer(request), _traces(request))
-    except Exception:
-        raise HTTPException(status_code=503, detail="删除未完成，请稍后重试。") from None
+    checkpointer = get_checkpointer(request)
+    traces = _traces(request)
+    owner = _owner(request)
+
+    async def delete() -> None:
+        try:
+            authorized = await loop.run_in_executor(
+                executor, sessions.begin_delete, owner, session_id
+            )
+        except NotFoundError:
+            raise HTTPException(status_code=404, detail="会话不存在。") from None
+        except ConflictError:
+            raise HTTPException(
+                status_code=409, detail="该会话正在生成回答，请稍后再试。"
+            ) from None
+        try:
+            await sessions.afinish_delete(authorized, checkpointer, traces, executor=executor)
+        except Exception:
+            raise HTTPException(status_code=503, detail="删除未完成，请稍后重试。") from None
+
+    task = _track_chat_task(request, delete())
+    await asyncio.shield(task)
     return Response(status_code=204)
 
 

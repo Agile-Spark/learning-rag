@@ -299,17 +299,6 @@ class TracedReranker:
     """RerankClient 的包装：每次调用在 LangSmith 里是一个 tool 子运行。"""
 
     def __init__(self, inner: Any, model: str) -> None:
-        self._inner = inner
-
-        @traceable(
-            run_type="tool",
-            name="rerank",
-            metadata={"ls_provider": "litellm", "ls_model_name": model},
-            process_outputs=_rerank_outputs,
-        )
-        def rerank(query: str, documents: list[str], top_n: int | None = None) -> list[RerankHit]:
-            return inner.rerank(query, documents, top_n=top_n)
-
         @traceable(
             run_type="tool",
             name="rerank",
@@ -322,10 +311,6 @@ class TracedReranker:
             return await inner.arerank(query, documents, top_n=top_n)
 
         self._arerank = arerank
-        self._rerank = rerank
-
-    def rerank(self, query: str, documents: list[str], top_n: int | None = None) -> list[RerankHit]:
-        return self._rerank(query, documents, top_n)
 
     async def arerank(
         self, query: str, documents: list[str], top_n: int | None = None

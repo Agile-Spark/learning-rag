@@ -12,19 +12,19 @@ from rag_agent.agent.planning.prompts import build_plan_messages
 from rag_agent.agent.planning.types import AUX_MAX_TOKENS
 from rag_agent.agent.planning.validate import default_standard_plan, validate_plan
 from rag_agent.agent.state import AgentState, history_of
-from rag_agent.agent.tools.filters import allowed_doc_ids
+from rag_agent.agent.tools.filters import aallowed_doc_ids
 from rag_agent.agent.tracing import degraded, traced, with_usage
 from rag_agent.model_gateway.exceptions import ModelGatewayError
 
 
-def _filters(deps: AgentDeps, category: str) -> dict[str, Any]:
+async def _filters(deps: AgentDeps, category: str) -> dict[str, Any]:
     if not category:
         return {}
-    doc_ids = allowed_doc_ids(deps, category=category)
+    doc_ids = await aallowed_doc_ids(deps, category=category)
     return {"category": category, "doc_ids": doc_ids or []}
 
 
-def _plan_update(deps: AgentDeps, plan: dict[str, Any], category: str) -> dict[str, Any]:
+async def _plan_update(deps: AgentDeps, plan: dict[str, Any], category: str) -> dict[str, Any]:
     config = dict(plan["retrieval_config"])
     config["rerank"] = bool(deps.settings.agent_rerank and deps.reranker is not None)
     return {
@@ -34,7 +34,7 @@ def _plan_update(deps: AgentDeps, plan: dict[str, Any], category: str) -> dict[s
         "rewritten_query": plan["rewritten_query"],
         "knowledge_ids": [deps.settings.kb_name],
         "retrieval_config": config,
-        "filters": _filters(deps, category),
+        "filters": await _filters(deps, category),
         "actions": plan["actions"],
     }
 
@@ -51,7 +51,7 @@ def _plan_update(deps: AgentDeps, plan: dict[str, Any], category: str) -> dict[s
         "retry": s.get("retrieval_retry", 0),
     },
 )
-def prepare_standard(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def prepare_standard(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     retry = state.get("retrieval_retry", 0)
     question = state.get("question", "")
@@ -59,7 +59,7 @@ def prepare_standard(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str
     query = question if retry else rewritten
     plan = default_standard_plan(query, retry=retry)
     plan["need"] = state.get("need") or plan["need"]
-    return _plan_update(deps, plan, state.get("category", ""))
+    return await _plan_update(deps, plan, state.get("category", ""))
 
 
 @traced(
@@ -76,14 +76,14 @@ def prepare_standard(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str
         "category": s.get("category", ""),
     },
 )
-def plan_request(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def plan_request(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     question = state.get("question", "")
     history = history_of(state)
     category = state.get("category", "")
     retry = state.get("retrieval_retry", 0)
     try:
-        result = (deps.rewrite_chat or deps.chat).complete(
+        result = await (deps.rewrite_chat or deps.chat).acomplete(
             build_plan_messages(question, history),
             temperature=0,
             max_tokens=AUX_MAX_TOKENS,
@@ -93,7 +93,7 @@ def plan_request(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, An
             None, question=question, rewritten=question, category=category, retry=retry
         )
         return degraded(
-            _plan_update(deps, plan, category),
+            await _plan_update(deps, plan, category),
             f"规划失败，回退 Standard：{exc}",
         )
     draft = parse_plan_draft(result.text)
@@ -109,7 +109,7 @@ def plan_request(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, An
         category=category,
         retry=retry,
     )
-    update = _plan_update(deps, plan, category)
+    update = await _plan_update(deps, plan, category)
     if draft is None:
         return with_usage(
             degraded(update, f"无法解析规划结果，回退 Standard：{result.text[:60]!r}"),

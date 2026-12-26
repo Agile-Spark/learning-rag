@@ -68,12 +68,15 @@ def _chat(session_id: str = "s-default") -> AuthorizedChat:
     )
 
 
-def _run(runtime: AgentRuntime, question: str, **kwargs: Any) -> list[dict[str, Any]]:
+async def _run(runtime: AgentRuntime, question: str, **kwargs: Any) -> list[dict[str, Any]]:
     session_id = kwargs.pop("session_id", None) or "s-default"
     category = kwargs.pop("category", "")
     if kwargs:
         raise AssertionError(f"未知参数：{kwargs}")
-    return list(runtime.stream_chat(question, _chat(session_id), category=category))
+    return [
+        event
+        async for event in runtime.astream_chat(question, _chat(session_id), category=category)
+    ]
 
 
 def _nodes(events: list[dict[str, Any]]) -> list[str]:
@@ -96,11 +99,11 @@ def _node(events: list[dict[str, Any]], name: str) -> dict[str, Any]:
 # ---- 主流程 ----
 
 
-def test_full_path_for_knowledge_question(tmp_path: Path) -> None:
+async def test_full_path_for_knowledge_question(tmp_path: Path) -> None:
     traces = FakeTraces()
     chat = FakeChat()
     runtime = _runtime(tmp_path, chat=chat, traces=traces)
-    events = _run(runtime, "迟到怎么处理？", session_id="s-full")
+    events = await _run(runtime, "迟到怎么处理？", session_id="s-full")
 
     assert events[0]["event"] == "meta" and events[0]["data"]["session_id"] == "s-full"
     assert sorted(_nodes(events)) == sorted(STANDARD_PATH)
@@ -127,9 +130,9 @@ def test_full_path_for_knowledge_question(tmp_path: Path) -> None:
     )
 
 
-def test_hybrid_fuses_both_routes(tmp_path: Path) -> None:
+async def test_hybrid_fuses_both_routes(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path)
-    events = _run(runtime, "迟到怎么处理？")
+    events = await _run(runtime, "迟到怎么处理？")
     fusion = next(
         e["data"] for e in events if e["event"] == "node" and e["data"]["node"] == "fusion"
     )
@@ -138,9 +141,9 @@ def test_hybrid_fuses_both_routes(tmp_path: Path) -> None:
     assert fusion["input"]["keyword_hits"] == 2
 
 
-def test_every_node_records_its_input(tmp_path: Path) -> None:
+async def test_every_node_records_its_input(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path)
-    events = _run(runtime, "迟到怎么处理？")
+    events = await _run(runtime, "迟到怎么处理？")
     nodes = [e["data"] for e in events if e["event"] == "node"]
     assert nodes and all(isinstance(n["input"], dict) for n in nodes)
     initialize = next(n for n in nodes if n["node"] == "initialize")
@@ -154,9 +157,9 @@ def test_every_node_records_its_input(tmp_path: Path) -> None:
 # ---- 旁路 ----
 
 
-def test_chitchat_skips_retrieval_and_classification_model(tmp_path: Path) -> None:
+async def test_chitchat_skips_retrieval_and_classification_model(tmp_path: Path) -> None:
     chat = FakeChat(chitchat_answers=["你好，我是制度助手。"])
-    events = _run(_runtime(tmp_path, chat=chat), "你好")
+    events = await _run(_runtime(tmp_path, chat=chat), "你好")
     assert _nodes(events) == [
         "initialize",
         "fast_route",
@@ -169,17 +172,17 @@ def test_chitchat_skips_retrieval_and_classification_model(tmp_path: Path) -> No
     assert "validate_answer" not in _nodes(events)
 
 
-def test_chitchat_empty_reply_retries_once_then_falls_back(tmp_path: Path) -> None:
+async def test_chitchat_empty_reply_retries_once_then_falls_back(tmp_path: Path) -> None:
     chat = FakeChat(chitchat_answers=["", ""])
-    events = _run(_runtime(tmp_path, chat=chat), "你好")
+    events = await _run(_runtime(tmp_path, chat=chat), "你好")
     assert _done(events)["response"]["answer"] == CHITCHAT_FALLBACK
     assert len(chat.stream_calls) == 2
     assert any(e["event"] == "reset" for e in events)
 
 
-def test_out_of_scope_gets_fixed_reply_without_model_call(tmp_path: Path) -> None:
+async def test_out_of_scope_gets_fixed_reply_without_model_call(tmp_path: Path) -> None:
     chat = FakeChat(intent="out_of_scope")
-    events = _run(_runtime(tmp_path, chat=chat), "红烧肉怎么做")
+    events = await _run(_runtime(tmp_path, chat=chat), "红烧肉怎么做")
     assert _done(events)["response"]["answer"] == OUT_OF_SCOPE_REPLY
     assert chat.stream_calls == [] and "dense_retrieval" not in _nodes(events)
     assert _nodes(events) == [
@@ -191,10 +194,10 @@ def test_out_of_scope_gets_fixed_reply_without_model_call(tmp_path: Path) -> Non
     ]
 
 
-def test_insufficient_evidence_refuses_without_generation(tmp_path: Path) -> None:
+async def test_insufficient_evidence_refuses_without_generation(tmp_path: Path) -> None:
     weak = FakeSearch(dense=[make_hit(1, vector=0.4)], sparse=[])
     chat = FakeChat()
-    events = _run(_runtime(tmp_path, chat=chat, search=weak), "今天天气怎么样")
+    events = await _run(_runtime(tmp_path, chat=chat, search=weak), "今天天气怎么样")
     response = _done(events)["response"]
     assert response["answer"] == NO_EVIDENCE_REPLY
     assert response["evidence_sufficient"] is False and response["citations"] == []
@@ -205,22 +208,22 @@ def test_insufficient_evidence_refuses_without_generation(tmp_path: Path) -> Non
     assert "reply_fixed" in _nodes(events)
 
 
-def test_threshold_is_configurable(tmp_path: Path) -> None:
+async def test_threshold_is_configurable(tmp_path: Path) -> None:
     mid = FakeSearch(dense=[make_hit(1, vector=0.5)], sparse=[])
-    strict = _done(_run(_runtime(tmp_path, search=mid), "迟到怎么处理？"))["response"]
+    strict = _done(await _run(_runtime(tmp_path, search=mid), "迟到怎么处理？"))["response"]
     lenient = _done(
-        _run(_runtime(tmp_path, search=mid, agent_evidence_threshold=0.4), "迟到怎么处理？")
+        await _run(_runtime(tmp_path, search=mid, agent_evidence_threshold=0.4), "迟到怎么处理？")
     )["response"]
     assert strict["evidence_sufficient"] is False and lenient["evidence_sufficient"] is True
 
 
-def test_insufficient_evidence_retries_once_with_original_question(tmp_path: Path) -> None:
+async def test_insufficient_evidence_retries_once_with_original_question(tmp_path: Path) -> None:
     weak = FakeSearch(dense=[make_hit(1, vector=0.3)], sparse=[])
     chat = FakeChat(rewrite="迟到的处理规定")
     runtime = _runtime(tmp_path, chat=chat, search=weak)
-    _run(runtime, "迟到怎么处理？", session_id="s-retry")
+    await _run(runtime, "迟到怎么处理？", session_id="s-retry")
     weak.queries.clear()
-    events = _run(runtime, "那早退呢", session_id="s-retry")
+    events = await _run(runtime, "那早退呢", session_id="s-retry")
     nodes = _nodes(events)
     assert nodes.count("plan_request") == 1 and nodes.count("prepare_standard") == 1
     assert nodes.count("evaluate_retrieval") == 2
@@ -230,9 +233,9 @@ def test_insufficient_evidence_retries_once_with_original_question(tmp_path: Pat
     assert top_ks[1] > top_ks[0]
 
 
-def test_category_filter_restricts_results(tmp_path: Path) -> None:
+async def test_category_filter_restricts_results(tmp_path: Path) -> None:
     docs = FakeDocs({"人事": ["doc2"]})
-    events = _run(_runtime(tmp_path, docs=docs), "迟到怎么处理？", category="人事")
+    events = await _run(_runtime(tmp_path, docs=docs), "迟到怎么处理？", category="人事")
     response = _done(events)["response"]
     assert response["evidence_sufficient"]
     assert [c["title"] for c in response["citations"]] == ["制度2"]
@@ -247,7 +250,7 @@ def test_category_filter_restricts_results(tmp_path: Path) -> None:
 # ---- Adaptive / Agentic ----
 
 
-def test_enumerate_lists_indexed_documents(tmp_path: Path) -> None:
+async def test_enumerate_lists_indexed_documents(tmp_path: Path) -> None:
     docs = FakeDocs(
         documents=[
             {
@@ -278,7 +281,7 @@ def test_enumerate_lists_indexed_documents(tmp_path: Path) -> None:
             "signals": {"needs_iteration": False},
         },
     )
-    events = _run(_runtime(tmp_path, chat=chat, docs=docs), "库里都有什么文件")
+    events = await _run(_runtime(tmp_path, chat=chat, docs=docs), "库里都有什么文件")
     nodes = _nodes(events)
     assert {"adaptive_prepare", "adaptive_run_action", "adaptive_merge"} <= set(nodes)
     assert "adaptive_evaluate" in nodes and "dense_retrieval" not in nodes
@@ -287,7 +290,7 @@ def test_enumerate_lists_indexed_documents(tmp_path: Path) -> None:
     assert {c["title"] for c in response["citations"]} == {"考勤管理制度", "印章管理制度"}
 
 
-def test_agentic_downgrades_without_needs_iteration(tmp_path: Path) -> None:
+async def test_agentic_downgrades_without_needs_iteration(tmp_path: Path) -> None:
     chat = FakeChat(
         needs_plan=True,
         plan={
@@ -299,13 +302,13 @@ def test_agentic_downgrades_without_needs_iteration(tmp_path: Path) -> None:
             "signals": {"needs_iteration": False},
         },
     )
-    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
     assert "adaptive_prepare" in _nodes(events)
     assert "execute_agentic" not in _nodes(events) and "agentic_decide" not in _nodes(events)
     assert _done(events)["response"]["mode"] == "adaptive"
 
 
-def test_agentic_calls_passage_search(tmp_path: Path) -> None:
+async def test_agentic_calls_passage_search(tmp_path: Path) -> None:
     search = FakeSearch()
     chat = FakeChat(
         needs_plan=True,
@@ -322,14 +325,14 @@ def test_agentic_calls_passage_search(tmp_path: Path) -> None:
             {"action": "finish"},
         ],
     )
-    events = _run(_runtime(tmp_path, chat=chat, search=search), "这两份制度审批有何不同")
+    events = await _run(_runtime(tmp_path, chat=chat, search=search), "这两份制度审批有何不同")
     assert "agentic_decide" in _nodes(events) and "agentic_audit" in _nodes(events)
     assert "execute_agentic" not in _nodes(events)
     assert any(kind == "dense" and query == "考勤审批" for kind, query, _ in search.queries)
     assert _done(events)["response"]["mode"] == "agentic"
 
 
-def test_agentic_all_tools_unavailable_returns_fixed_done(tmp_path: Path) -> None:
+async def test_agentic_all_tools_unavailable_returns_fixed_done(tmp_path: Path) -> None:
     chat = FakeChat(
         needs_plan=True,
         plan={
@@ -351,7 +354,7 @@ def test_agentic_all_tools_unavailable_returns_fixed_done(tmp_path: Path) -> Non
             raise unavailable()
 
     runtime = _runtime(tmp_path, chat=chat, search=UnavailableSearch())
-    events = _run(runtime, "这两份制度审批有何不同")
+    events = await _run(runtime, "这两份制度审批有何不同")
     response = _done(events)["response"]
     assert response["answer"] == TOOL_UNAVAILABLE_REPLY
     assert response["citations"] == []
@@ -368,39 +371,39 @@ def test_agentic_all_tools_unavailable_returns_fixed_done(tmp_path: Path) -> Non
 # ---- 辅助调用 ----
 
 
-def test_rewrite_runs_with_history_and_uses_the_rewritten_query(tmp_path: Path) -> None:
+async def test_rewrite_runs_with_history_and_uses_the_rewritten_query(tmp_path: Path) -> None:
     search = FakeSearch()
     runtime = _runtime(tmp_path, chat=FakeChat(rewrite="早退的处理规定"), search=search)
-    _run(runtime, "迟到怎么处理？", session_id="s-rw")
-    events = _run(runtime, "那早退呢", session_id="s-rw")
+    await _run(runtime, "迟到怎么处理？", session_id="s-rw")
+    events = await _run(runtime, "那早退呢", session_id="s-rw")
     plan = _node(events, "plan_request")
     assert plan["status"] == "ok" and plan["summary"]["query"] == "早退的处理规定"
     assert [q for kind, q, _ in search.queries if kind == "dense"][-1] == "早退的处理规定"
 
 
-def test_empty_rewrite_is_reported_as_degraded_not_ok(tmp_path: Path) -> None:
+async def test_empty_rewrite_is_reported_as_degraded_not_ok(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path, chat=FakeChat(rewrite=""))
-    _run(runtime, "迟到怎么处理？", session_id="s-empty")
-    events = _run(runtime, "那早退呢", session_id="s-empty")
+    await _run(runtime, "迟到怎么处理？", session_id="s-empty")
+    events = await _run(runtime, "那早退呢", session_id="s-empty")
     step = _node(events, "plan_request")
     assert step["summary"]["query"] == "那早退呢"
 
 
-def test_aux_calls_leave_room_for_thinking_models(tmp_path: Path) -> None:
+async def test_aux_calls_leave_room_for_thinking_models(tmp_path: Path) -> None:
     chat = FakeChat(rewrite="迟到的规定")
     runtime = _runtime(tmp_path, chat=chat)
-    _run(runtime, "迟到怎么处理？", session_id="s-budget")
-    _run(runtime, "那早退呢", session_id="s-budget")
+    await _run(runtime, "迟到怎么处理？", session_id="s-budget")
+    await _run(runtime, "那早退呢", session_id="s-budget")
     assert len(chat.complete_max_tokens) >= 3
     assert all(n is not None and n >= 512 for n in chat.complete_max_tokens)
 
 
-def test_rewrite_can_use_a_dedicated_model(tmp_path: Path) -> None:
+async def test_rewrite_can_use_a_dedicated_model(tmp_path: Path) -> None:
     main = FakeChat(rewrite="不该用到的改写")
     rewriter = FakeChat(rewrite="早退的处理规定")
     runtime = _runtime(tmp_path, chat=main, rewrite_chat=rewriter)
-    _run(runtime, "迟到怎么处理？", session_id="s-dedicated")
-    step = _node(_run(runtime, "那早退呢", session_id="s-dedicated"), "plan_request")
+    await _run(runtime, "迟到怎么处理？", session_id="s-dedicated")
+    step = _node(await _run(runtime, "那早退呢", session_id="s-dedicated"), "plan_request")
     assert step["summary"]["query"] == "早退的处理规定"
     assert len(rewriter.complete_calls) == 1
     assert all(call[0].content != PLAN_SYSTEM for call in main.complete_calls)
@@ -410,11 +413,11 @@ def test_rewrite_can_use_a_dedicated_model(tmp_path: Path) -> None:
 # ---- 重排 ----
 
 
-def test_rerank_reorders_when_enabled(tmp_path: Path) -> None:
+async def test_rerank_reorders_when_enabled(tmp_path: Path) -> None:
     reranker = FakeReranker(order=[2, 0, 1])
     chat = FakeChat(answers=["见 [1]。"])
     runtime = _runtime(tmp_path, chat=chat, reranker=reranker, agent_rerank=True)
-    events = _run(runtime, "迟到怎么处理？")
+    events = await _run(runtime, "迟到怎么处理？")
     rerank = next(
         e["data"] for e in events if e["event"] == "node" and e["data"]["node"] == "rerank"
     )
@@ -424,10 +427,10 @@ def test_rerank_reorders_when_enabled(tmp_path: Path) -> None:
     assert _done(events)["response"]["citations"][0]["index"] == 1
 
 
-def test_rerank_failure_degrades_to_fusion_order(tmp_path: Path) -> None:
+async def test_rerank_failure_degrades_to_fusion_order(tmp_path: Path) -> None:
     reranker = FakeReranker(error=unavailable())
     runtime = _runtime(tmp_path, reranker=reranker, agent_rerank=True)
-    events = _run(runtime, "迟到怎么处理？")
+    events = await _run(runtime, "迟到怎么处理？")
     rerank = next(
         e["data"] for e in events if e["event"] == "node" and e["data"]["node"] == "rerank"
     )
@@ -435,18 +438,18 @@ def test_rerank_failure_degrades_to_fusion_order(tmp_path: Path) -> None:
     assert _done(events)["response"]["degraded"] == ["rerank"]
 
 
-def test_rerank_is_off_by_default(tmp_path: Path) -> None:
+async def test_rerank_is_off_by_default(tmp_path: Path) -> None:
     reranker = FakeReranker()
-    _run(_runtime(tmp_path, reranker=reranker), "迟到怎么处理？")
+    await _run(_runtime(tmp_path, reranker=reranker), "迟到怎么处理？")
     assert reranker.calls == []
 
 
 # ---- 质量门 ----
 
 
-def test_validation_failure_regenerates_once_with_feedback(tmp_path: Path) -> None:
+async def test_validation_failure_regenerates_once_with_feedback(tmp_path: Path) -> None:
     chat = FakeChat(answers=["按旷工处理。", "迟到超过30分钟按旷工半天处理 [1]。"])
-    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
     nodes = _nodes(events)
     assert nodes.count("generate_answer") == 2 and nodes.count("quality_gate") == 2
     assert any(e["event"] == "reset" for e in events)
@@ -456,9 +459,9 @@ def test_validation_failure_regenerates_once_with_feedback(tmp_path: Path) -> No
     assert "标注出处" in chat.stream_calls[1][0].content
 
 
-def test_ungrounded_fact_failing_twice_falls_back_to_source_text(tmp_path: Path) -> None:
+async def test_ungrounded_fact_failing_twice_falls_back_to_source_text(tmp_path: Path) -> None:
     chat = FakeChat(answers=["迟到超过30分钟按旷工处理，罚款 500 元 [1]。"])
-    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
     nodes = _nodes(events)
     assert nodes.count("generate_answer") == 2
     response = _done(events)["response"]
@@ -467,9 +470,9 @@ def test_ungrounded_fact_failing_twice_falls_back_to_source_text(tmp_path: Path)
     assert "迟到超过30分钟按旷工半天处理" in response["answer"]
 
 
-def test_validation_failing_twice_falls_back_to_source_text(tmp_path: Path) -> None:
+async def test_validation_failing_twice_falls_back_to_source_text(tmp_path: Path) -> None:
     chat = FakeChat(answers=["没有引用的回答。"])
-    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
     response = _done(events)["response"]
     assert response["validation"]["fallback"] is True
     assert response["answer"].startswith("未能生成通过校验的回答")
@@ -485,19 +488,19 @@ def test_validation_failing_twice_falls_back_to_source_text(tmp_path: Path) -> N
 # ---- 降级与错误 ----
 
 
-def test_classification_failure_degrades_to_knowledge_qa(tmp_path: Path) -> None:
+async def test_classification_failure_degrades_to_knowledge_qa(tmp_path: Path) -> None:
     chat = FakeChat(classify_error=unavailable())
-    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
     route = _node(events, "fast_route")
     assert route["status"] == "degraded"
     response = _done(events)["response"]
     assert response["intent"] == "knowledge_qa" and response["degraded"] == ["fast_route"]
 
 
-def test_generation_failure_emits_error_and_saves_failed_trace(tmp_path: Path) -> None:
+async def test_generation_failure_emits_error_and_saves_failed_trace(tmp_path: Path) -> None:
     traces = FakeTraces()
     chat = FakeChat(stream_error=unavailable())
-    events = _run(_runtime(tmp_path, chat=chat, traces=traces), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat, traces=traces), "迟到怎么处理？")
     assert events[-1] == {
         "event": "error",
         "data": {"code": "model_unavailable", "message": "模型暂不可用"},
@@ -507,32 +510,30 @@ def test_generation_failure_emits_error_and_saves_failed_trace(tmp_path: Path) -
     assert [s["node"] for s in saved["steps"]][-1] == "assemble_context"
 
 
-def test_unexpected_errors_do_not_leak_details(tmp_path: Path) -> None:
+async def test_unexpected_errors_do_not_leak_details(tmp_path: Path) -> None:
     class Boom(FakeSearch):
         def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
             raise RuntimeError("password=secret")
 
-    events = _run(_runtime(tmp_path, search=Boom()), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, search=Boom()), "迟到怎么处理？")
     assert events[-1]["data"] == {"code": "internal", "message": "服务内部错误，请稍后重试。"}
 
 
-def test_trace_persistence_failure_does_not_break_the_answer(tmp_path: Path) -> None:
-    events = _run(_runtime(tmp_path, traces=FakeTraces(fail=True)), "迟到怎么处理？")
-    persist = next(
-        e["data"] for e in events if e["event"] == "node" and e["data"]["node"] == "persist_trace"
-    )
-    assert persist["node"] == "persist_trace" and persist["status"] == "ok"
-    assert _done(events)["response"]["answer"]
+async def test_trace_persistence_failure_keeps_history_unchanged(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path, traces=FakeTraces(fail=True))
+    events = await _run(runtime, "迟到怎么处理？", session_id="trace-error")
+    assert events[-1]["event"] == "error"
+    assert await runtime.ahistory(personal_thread_id("trace-error")) == []
 
 
 # ---- 多轮对话 ----
 
 
-def test_history_is_kept_per_session_and_used_for_rewriting(tmp_path: Path) -> None:
+async def test_history_is_kept_per_session_and_used_for_rewriting(tmp_path: Path) -> None:
     chat = FakeChat(rewrite="加班的规定")
     runtime = _runtime(tmp_path, chat=chat)
-    _run(runtime, "迟到怎么处理？", session_id="s-a")
-    events = _run(runtime, "那加班呢", session_id="s-a")
+    await _run(runtime, "迟到怎么处理？", session_id="s-a")
+    events = await _run(runtime, "那加班呢", session_id="s-a")
 
     plan_call = next(call for call in chat.complete_calls if call[0].content == PLAN_SYSTEM)
     roles = [m.role for m in plan_call]
@@ -541,23 +542,23 @@ def test_history_is_kept_per_session_and_used_for_rewriting(tmp_path: Path) -> N
     plan = _node(events, "plan_request")
     assert plan["summary"]["query"] == "加班的规定"
 
-    history = runtime.history(personal_thread_id("s-a"))
+    history = await runtime.ahistory(personal_thread_id("s-a"))
     assert [m["role"] for m in history] == ["user", "assistant", "user", "assistant"]
     assert history[1]["citations"][0]["title"] == "制度1" and history[1]["trace_id"]
-    assert runtime.history(personal_thread_id("s-b")) == []
-    _run(runtime, "迟到怎么处理？", session_id="s-b")
-    assert len(runtime.history(personal_thread_id("s-b"))) == 2
-    assert runtime.history_via_graph(personal_thread_id("s-a")) == history
+    assert await runtime.ahistory(personal_thread_id("s-b")) == []
+    await _run(runtime, "迟到怎么处理？", session_id="s-b")
+    assert len(await runtime.ahistory(personal_thread_id("s-b"))) == 2
+    assert await runtime.ahistory_via_graph(personal_thread_id("s-a")) == history
 
 
-def test_per_request_state_is_reset_between_turns(tmp_path: Path) -> None:
+async def test_per_request_state_is_reset_between_turns(tmp_path: Path) -> None:
     chat = FakeChat(
         answers=["迟到超过30分钟按旷工半天处理 [1]。"],
         chitchat_answers=["你好。"],
     )
     runtime = _runtime(tmp_path, chat=chat)
-    _run(runtime, "迟到怎么处理？", session_id="s-r")
-    events = _run(runtime, "谢谢", session_id="s-r")
+    await _run(runtime, "迟到怎么处理？", session_id="s-r")
+    events = await _run(runtime, "谢谢", session_id="s-r")
     response = _done(events)["response"]
     assert response["intent"] == "chitchat" and response["citations"] == []
     assert _tokens(events) == response["answer"] == "你好。"
@@ -565,15 +566,16 @@ def test_per_request_state_is_reset_between_turns(tmp_path: Path) -> None:
     assert steps[0] == "initialize" and "dense_retrieval" not in steps
 
 
-def test_empty_question_is_rejected(tmp_path: Path) -> None:
-    events = _run(_runtime(tmp_path), "   ")
+async def test_empty_question_is_rejected(tmp_path: Path) -> None:
+    events = await _run(_runtime(tmp_path), "   ")
     assert events[-1]["event"] == "error" and events[-1]["data"]["code"] == "internal"
 
 
-def test_runtime_requires_authorized_context(tmp_path: Path) -> None:
+async def test_runtime_requires_authorized_context(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path)
-    events = list(
-        runtime.stream_chat(
+    events = [
+        event
+        async for event in runtime.astream_chat(
             "你好",
             AuthorizedChat(
                 user_id="",
@@ -583,17 +585,17 @@ def test_runtime_requires_authorized_context(tmp_path: Path) -> None:
                 kind="personal",
             ),
         )
-    )
+    ]
     assert events[-1]["event"] == "error"
 
 
 # ---- 高风险缓冲与语义裁判 ----
 
 
-def test_low_risk_question_streams_tokens_without_calling_judge(tmp_path: Path) -> None:
+async def test_low_risk_question_streams_tokens_without_calling_judge(tmp_path: Path) -> None:
     chat = FakeChat(answers=["迟到超过30分钟按旷工半天处理 [1]。"])
     runtime = _runtime(tmp_path, chat=chat)
-    events = _run(runtime, "员工迟到超过30分钟怎么处理？")
+    events = await _run(runtime, "员工迟到超过30分钟怎么处理？")
 
     response = _done(events)["response"]
     assert chat.judge_calls == 0
@@ -606,10 +608,10 @@ def test_low_risk_question_streams_tokens_without_calling_judge(tmp_path: Path) 
     assert _tokens(events) == response["answer"]
 
 
-def test_high_risk_pass_buffers_tokens_until_quality_gate(tmp_path: Path) -> None:
+async def test_high_risk_pass_buffers_tokens_until_quality_gate(tmp_path: Path) -> None:
     chat = FakeChat(answers=["迟到超过30分钟按旷工半天处理 [1]。"])
     runtime = _runtime(tmp_path, chat=chat)
-    events = _run(runtime, "加班怎么处理？")
+    events = await _run(runtime, "加班怎么处理？")
 
     response = _done(events)["response"]
     assert chat.judge_calls == 1
@@ -638,13 +640,13 @@ def test_high_risk_pass_buffers_tokens_until_quality_gate(tmp_path: Path) -> Non
         ("insufficient", "semantic_insufficient", "semantic_contradiction"),
     ],
 )
-def test_semantic_failure_retries_once_then_falls_back(
+async def test_semantic_failure_retries_once_then_falls_back(
     tmp_path: Path, verdict: str, issue: str, other: str
 ) -> None:
     candidate = "迟到超过30分钟按旷工半天处理 [1]。"
     chat = FakeChat(answers=[candidate], judge_verdict=verdict)
     runtime = _runtime(tmp_path, chat=chat)
-    events = _run(runtime, "加班怎么处理？")
+    events = await _run(runtime, "加班怎么处理？")
 
     nodes = _nodes(events)
     assert nodes.count("generate_answer") == 2
@@ -675,13 +677,13 @@ def test_semantic_failure_retries_once_then_falls_back(
         {"judge_text": '{"score": 1.0}'},
     ],
 )
-def test_judge_unavailable_falls_back_without_retry(
+async def test_judge_unavailable_falls_back_without_retry(
     tmp_path: Path, judge_kwargs: dict[str, Any]
 ) -> None:
     candidate = "迟到超过30分钟按旷工半天处理 [1]。"
     chat = FakeChat(answers=[candidate], **judge_kwargs)
     runtime = _runtime(tmp_path, chat=chat)
-    events = _run(runtime, "加班怎么处理？")
+    events = await _run(runtime, "加班怎么处理？")
 
     assert _nodes(events).count("generate_answer") == 1
     validate = _node(events, "validate_answer")
@@ -699,8 +701,8 @@ def test_judge_unavailable_falls_back_without_retry(
     assert events[-1]["event"] == "done"
 
 
-def test_judge_unavailable_without_citations_uses_empty_fallback() -> None:
-    update = quality_gate(
+async def test_judge_unavailable_without_citations_uses_empty_fallback() -> None:
+    update = await quality_gate(
         {
             "validation_result": {"passed": False, "judge_unavailable": True},
             "retry_count": 0,
@@ -728,7 +730,7 @@ def test_judge_unavailable_without_citations_uses_empty_fallback() -> None:
         ("市内交通补贴每日上限为 999 元。[2]", {}),
     ],
 )
-def test_high_risk_fallback_keeps_citation_numbering(
+async def test_high_risk_fallback_keeps_citation_numbering(
     tmp_path: Path, candidate: str, judge_kwargs: dict[str, Any]
 ) -> None:
     hits = [
@@ -737,7 +739,7 @@ def test_high_risk_fallback_keeps_citation_numbering(
     ]
     chat = FakeChat(answers=[candidate], **judge_kwargs)
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, "住宿费和市内交通补贴每日上限是多少？")
+    events = await _run(runtime, "住宿费和市内交通补贴每日上限是多少？")
 
     response = _done(events)["response"]
     assert response["validation"]["fallback"] is True
@@ -750,18 +752,20 @@ def test_high_risk_fallback_keeps_citation_numbering(
     assert _tokens(events) == response["answer"]
 
 
-def test_high_risk_failed_turn_history_and_trace_keep_only_final_answer(tmp_path: Path) -> None:
+async def test_high_risk_failed_turn_history_and_trace_keep_only_final_answer(
+    tmp_path: Path,
+) -> None:
     candidate = "迟到超过30分钟按旷工半天处理 [1]。"
     traces = FakeTraces()
     chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
     runtime = _runtime(tmp_path, chat=chat, traces=traces)
-    events = _run(runtime, "加班怎么处理？", session_id="s-hr-fail")
+    events = await _run(runtime, "加班怎么处理？", session_id="s-hr-fail")
 
     response = _done(events)["response"]
     final = response["answer"]
     assert final.startswith(FALLBACK_HEADER) and final != candidate
 
-    history = runtime.history(personal_thread_id("s-hr-fail"))
+    history = await runtime.ahistory(personal_thread_id("s-hr-fail"))
     assistant = [m for m in history if m["role"] == "assistant"]
     assert len(assistant) == 1
     assert assistant[0]["content"] == final
@@ -787,13 +791,13 @@ def test_high_risk_failed_turn_history_and_trace_keep_only_final_answer(tmp_path
         ("员工能享受年假吗？", ["员工不得享受年假。"], "能享受年假。[1]"),
     ],
 )
-def test_pr2_leftovers_blocked_by_semantic_judge(
+async def test_pr2_leftovers_blocked_by_semantic_judge(
     tmp_path: Path, question: str, evidence: list[str], candidate: str
 ) -> None:
     hits = [make_hit(index + 1, text=text) for index, text in enumerate(evidence)]
     chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, question)
+    events = await _run(runtime, question)
 
     assert chat.judge_calls >= 1  # 当前规则仍放行，进入裁判
     response = _done(events)["response"]
@@ -806,12 +810,12 @@ def test_pr2_leftovers_blocked_by_semantic_judge(
 LODGING_TEXT = "员工出差住宿费每日上限为 500 元，未经批准不得报销。"
 
 
-def test_rule_failure_is_not_overturned_by_supported_judge(tmp_path: Path) -> None:
+async def test_rule_failure_is_not_overturned_by_supported_judge(tmp_path: Path) -> None:
     hits = [make_hit(1, text=LODGING_TEXT)]
     candidate = "员工出差住宿费每日上限为 500 元，未经批准可以报销。[1]"
     chat = FakeChat(answers=[candidate], judge_verdict="supported")
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+    events = await _run(runtime, "员工出差住宿费每日上限是多少？")
 
     assert chat.judge_calls == 0
     response = _done(events)["response"]
@@ -819,14 +823,14 @@ def test_rule_failure_is_not_overturned_by_supported_judge(tmp_path: Path) -> No
     assert candidate not in _tokens(events)
 
 
-def test_pure_refusal_skips_judge_but_mixed_refusal_runs_judge(tmp_path: Path) -> None:
+async def test_pure_refusal_skips_judge_but_mixed_refusal_runs_judge(tmp_path: Path) -> None:
     hits = [make_hit(1, text=LODGING_TEXT)]
     question = "员工出差住宿费每日上限是多少？"
 
     pure = "资料中没有找到相关规定。"
     pure_chat = FakeChat(answers=[pure], judge_verdict="contradicted")
     pure_runtime = _runtime(tmp_path, chat=pure_chat, search=FakeSearch(dense=hits, sparse=[]))
-    pure_events = _run(pure_runtime, question, session_id="s-pure-refusal")
+    pure_events = await _run(pure_runtime, question, session_id="s-pure-refusal")
     assert pure_chat.judge_calls == 0
     pure_response = _done(pure_events)["response"]
     assert pure_response["validation"]["passed"] and not pure_response["validation"]["fallback"]
@@ -835,7 +839,7 @@ def test_pure_refusal_skips_judge_but_mixed_refusal_runs_judge(tmp_path: Path) -
     mixed = "资料中没有找到相关规定，但经批准可以报销住宿费。[1]"
     mixed_chat = FakeChat(answers=[mixed], judge_verdict="contradicted")
     mixed_runtime = _runtime(tmp_path, chat=mixed_chat, search=FakeSearch(dense=hits, sparse=[]))
-    mixed_events = _run(mixed_runtime, question, session_id="s-mixed-refusal")
+    mixed_events = await _run(mixed_runtime, question, session_id="s-mixed-refusal")
     assert mixed_chat.judge_calls >= 1
     mixed_response = _done(mixed_events)["response"]
     assert mixed_response["validation"]["fallback"] is True
@@ -887,13 +891,13 @@ def test_pure_refusal_skips_judge_but_mixed_refusal_runs_judge(tmp_path: Path) -
         ),
     ],
 )
-def test_rule_failures_are_not_overturned_by_supported_judge(
+async def test_rule_failures_are_not_overturned_by_supported_judge(
     tmp_path: Path, question: str, evidence: list[str], candidate: str
 ) -> None:
     hits = [make_hit(index + 1, text=text) for index, text in enumerate(evidence)]
     chat = FakeChat(answers=[candidate], judge_verdict="supported")
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, question)
+    events = await _run(runtime, question)
 
     assert chat.judge_calls == 0
     response = _done(events)["response"]
@@ -910,13 +914,13 @@ def test_rule_failures_are_not_overturned_by_supported_judge(
         ("没有找到相关规定但按旷工处理。", False),
     ],
 )
-def test_mixed_refusal_with_assertion_is_not_treated_as_pure(
+async def test_mixed_refusal_with_assertion_is_not_treated_as_pure(
     tmp_path: Path, candidate: str, expect_judge: bool
 ) -> None:
     hits = [make_hit(1, text=LODGING_TEXT)]
     chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+    events = await _run(runtime, "员工出差住宿费每日上限是多少？")
 
     assert (chat.judge_calls > 0) is expect_judge
     response = _done(events)["response"]
@@ -933,11 +937,13 @@ def test_mixed_refusal_with_assertion_is_not_treated_as_pure(
         "无法从资料判断是否可以请假。",
     ],
 )
-def test_pure_refusal_mentioning_rule_topic_skips_judge(tmp_path: Path, candidate: str) -> None:
+async def test_pure_refusal_mentioning_rule_topic_skips_judge(
+    tmp_path: Path, candidate: str
+) -> None:
     hits = [make_hit(1, text=LODGING_TEXT)]
     chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+    events = await _run(runtime, "员工出差住宿费每日上限是多少？")
 
     assert chat.judge_calls == 0
     response = _done(events)["response"]
@@ -1010,13 +1016,13 @@ def test_pure_refusal_mentioning_rule_topic_skips_judge(tmp_path: Path, candidat
         ),
     ],
 )
-def test_fix_round2_rule_failures_blocked_before_judge(
+async def test_fix_round2_rule_failures_blocked_before_judge(
     tmp_path: Path, question: str, evidence: str, candidate: str
 ) -> None:
     hits = [make_hit(1, text=evidence)]
     chat = FakeChat(answers=[candidate], judge_verdict="supported")
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, question)
+    events = await _run(runtime, question)
 
     assert chat.judge_calls == 0
     response = _done(events)["response"]
@@ -1055,13 +1061,13 @@ def test_fix_round2_rule_failures_blocked_before_judge(
         ),
     ],
 )
-def test_fix_round2_valid_approval_answers_reach_judge_and_publish(
+async def test_fix_round2_valid_approval_answers_reach_judge_and_publish(
     tmp_path: Path, question: str, evidence: str, candidate: str
 ) -> None:
     hits = [make_hit(1, text=evidence)]
     chat = FakeChat(answers=[candidate], judge_verdict="supported")
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, question)
+    events = await _run(runtime, question)
 
     assert chat.judge_calls >= 1
     response = _done(events)["response"]
@@ -1082,11 +1088,13 @@ def test_fix_round2_valid_approval_answers_reach_judge_and_publish(
         ("资料中没有找到相关规定。无法确定员工出差住宿费每日上限。[1]", True),
     ],
 )
-def test_fix_round2_refusal_boundary_chain(tmp_path: Path, candidate: str, is_pure: bool) -> None:
+async def test_fix_round2_refusal_boundary_chain(
+    tmp_path: Path, candidate: str, is_pure: bool
+) -> None:
     hits = [make_hit(1, text=LODGING_TEXT)]
     chat = FakeChat(answers=[candidate], judge_verdict="contradicted")
     runtime = _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[]))
-    events = _run(runtime, "员工出差住宿费每日上限是多少？")
+    events = await _run(runtime, "员工出差住宿费每日上限是多少？")
 
     assert chat.judge_calls == 0
     response = _done(events)["response"]
@@ -1123,10 +1131,10 @@ def _plan(**overrides: Any) -> dict[str, Any]:
     return plan
 
 
-def test_topical_only_evidence_produces_no_definite_answer(tmp_path: Path) -> None:
+async def test_topical_only_evidence_produces_no_definite_answer(tmp_path: Path) -> None:
     search = FakeSearch(dense=[make_hit(1, vector=0.86, text=TOPICAL_ONLY_EVIDENCE)], sparse=[])
     chat = FakeChat()
-    events = _run(_runtime(tmp_path, chat=chat, search=search), "迟到超过30分钟怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat, search=search), "迟到超过30分钟怎么处理？")
 
     response = _done(events)["response"]
     assert response["answer"] == NO_EVIDENCE_REPLY
@@ -1139,7 +1147,7 @@ def test_topical_only_evidence_produces_no_definite_answer(tmp_path: Path) -> No
     assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
 
 
-def test_fixed_evidence_sample_answers_and_records_covered_evidence(tmp_path: Path) -> None:
+async def test_fixed_evidence_sample_answers_and_records_covered_evidence(tmp_path: Path) -> None:
     hits = [
         make_hit(1, vector=0.9, text=LODGING_EVIDENCE),
         make_hit(2, vector=0.82, text="市内交通补贴每日上限为 800 元，凭票据报销。"),
@@ -1154,7 +1162,9 @@ def test_fixed_evidence_sample_answers_and_records_covered_evidence(tmp_path: Pa
         answers=["员工出差住宿费每日上限为 500 元，未经批准不得报销 [1]。"],
     )
     search = FakeSearch(dense=hits, sparse=[])
-    events = _run(_runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？")
+    events = await _run(
+        _runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？"
+    )
 
     response = _done(events)["response"]
     audit = response["evidence_audit"]
@@ -1167,7 +1177,7 @@ def test_fixed_evidence_sample_answers_and_records_covered_evidence(tmp_path: Pa
     assert len(_dense_calls(search)) == 1
 
 
-def test_missing_condition_answers_partially_and_points_out_the_gap(tmp_path: Path) -> None:
+async def test_missing_condition_answers_partially_and_points_out_the_gap(tmp_path: Path) -> None:
     plan = _plan(
         rewritten_query=LODGING_QUESTION,
         constraints=["住宿费", "北京"],
@@ -1179,7 +1189,7 @@ def test_missing_condition_answers_partially_and_points_out_the_gap(tmp_path: Pa
         answers=["员工出差住宿费每日上限为 500 元 [1]，北京地区的规定资料中没有提到。"],
     )
     search = FakeSearch(dense=[make_hit(1, vector=0.9, text=LODGING_EVIDENCE)], sparse=[])
-    events = _run(_runtime(tmp_path, chat=chat, search=search), "住宿费怎么算？")
+    events = await _run(_runtime(tmp_path, chat=chat, search=search), "住宿费怎么算？")
 
     response = _done(events)["response"]
     audit = response["evidence_audit"]
@@ -1195,14 +1205,16 @@ def test_missing_condition_answers_partially_and_points_out_the_gap(tmp_path: Pa
     assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
 
 
-def test_conflicting_evidence_clarifies_instead_of_answering(tmp_path: Path) -> None:
+async def test_conflicting_evidence_clarifies_instead_of_answering(tmp_path: Path) -> None:
     hits = [
         make_hit(1, text="员工出差住宿费每日上限为 500 元。"),
         make_hit(2, text="员工出差住宿费每日上限为 800 元。"),
     ]
     chat = FakeChat()
     search = FakeSearch(dense=hits, sparse=[])
-    events = _run(_runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？")
+    events = await _run(
+        _runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？"
+    )
 
     response = _done(events)["response"]
     audit = response["evidence_audit"]
@@ -1214,7 +1226,7 @@ def test_conflicting_evidence_clarifies_instead_of_answering(tmp_path: Path) -> 
     assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
 
 
-def test_adaptive_path_records_evidence_audit(tmp_path: Path) -> None:
+async def test_adaptive_path_records_evidence_audit(tmp_path: Path) -> None:
     plan = _plan(
         mode="adaptive",
         constraints=["住宿费"],
@@ -1226,7 +1238,9 @@ def test_adaptive_path_records_evidence_audit(tmp_path: Path) -> None:
         answers=["员工出差住宿费每日上限为 500 元 [1]。"],
     )
     search = FakeSearch(dense=[make_hit(1, vector=0.9, text=LODGING_EVIDENCE)], sparse=[])
-    events = _run(_runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？")
+    events = await _run(
+        _runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？"
+    )
 
     response = _done(events)["response"]
     assert response["mode"] == "adaptive"
@@ -1235,7 +1249,7 @@ def test_adaptive_path_records_evidence_audit(tmp_path: Path) -> None:
     assert response["evidence_sufficient"] is True
 
 
-def test_adaptive_missing_lane_is_recorded_as_partial_gap(tmp_path: Path) -> None:
+async def test_adaptive_missing_lane_is_recorded_as_partial_gap(tmp_path: Path) -> None:
     docs = FakeDocs(
         documents=[
             {
@@ -1260,7 +1274,7 @@ def test_adaptive_missing_lane_is_recorded_as_partial_gap(tmp_path: Path) -> Non
         answers=["员工出差住宿费每日上限为 500 元 [1]。"],
     )
     search = FakeSearch(dense=[make_hit(1, vector=0.9, text=LODGING_EVIDENCE)], sparse=[])
-    events = _run(
+    events = await _run(
         _runtime(tmp_path, chat=chat, search=search, docs=docs),
         "员工出差住宿费每日上限是多少？",
     )
@@ -1281,12 +1295,12 @@ BACKGROUND_RULES = (
 
 
 @pytest.mark.parametrize("evidence", BACKGROUND_RULES)
-def test_background_only_evidence_produces_no_definite_answer(
+async def test_background_only_evidence_produces_no_definite_answer(
     tmp_path: Path, evidence: str
 ) -> None:
     search = FakeSearch(dense=[make_hit(1, vector=0.86, text=evidence)], sparse=[])
     chat = FakeChat()
-    events = _run(_runtime(tmp_path, chat=chat, search=search), "迟到超过30分钟怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat, search=search), "迟到超过30分钟怎么处理？")
 
     response = _done(events)["response"]
     assert response["answer"] == NO_EVIDENCE_REPLY
@@ -1298,10 +1312,10 @@ def test_background_only_evidence_produces_no_definite_answer(
 
 
 @pytest.mark.parametrize("question", ["员工出差住宿费每天多少？", "What is the daily lodging cap?"])
-def test_hits_without_answer_evidence_do_not_generate(tmp_path: Path, question: str) -> None:
+async def test_hits_without_answer_evidence_do_not_generate(tmp_path: Path, question: str) -> None:
     search = FakeSearch(dense=[make_hit(1, vector=0.86, text="本制度适用于全体员工。")], sparse=[])
     chat = FakeChat()
-    events = _run(_runtime(tmp_path, chat=chat, search=search), question)
+    events = await _run(_runtime(tmp_path, chat=chat, search=search), question)
 
     response = _done(events)["response"]
     assert response["answer"] == NO_EVIDENCE_REPLY
@@ -1311,7 +1325,7 @@ def test_hits_without_answer_evidence_do_not_generate(tmp_path: Path, question: 
     assert len(_dense_calls(search)) == MAX_STANDARD_RETRIES + 1
 
 
-def test_different_objects_or_periods_do_not_raise_conflicts(tmp_path: Path) -> None:
+async def test_different_objects_or_periods_do_not_raise_conflicts(tmp_path: Path) -> None:
     hits = [
         make_hit(1, text="员工出差住宿费每日上限为 500 元。"),
         make_hit(2, text="员工出差伙食费每日上限为 300 元。"),
@@ -1319,7 +1333,9 @@ def test_different_objects_or_periods_do_not_raise_conflicts(tmp_path: Path) -> 
     ]
     chat = FakeChat(answers=["员工出差住宿费每日上限为 500 元 [1]。"])
     search = FakeSearch(dense=hits, sparse=[])
-    events = _run(_runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？")
+    events = await _run(
+        _runtime(tmp_path, chat=chat, search=search), "员工出差住宿费每日上限是多少？"
+    )
 
     response = _done(events)["response"]
     assert response["evidence_audit"]["conflicts"] == []
@@ -1337,12 +1353,12 @@ VAGUE_EVIDENCE = (
 
 
 @pytest.mark.parametrize(("question", "evidence"), VAGUE_EVIDENCE)
-def test_vague_evidence_does_not_generate_answer(
+async def test_vague_evidence_does_not_generate_answer(
     tmp_path: Path, question: str, evidence: str
 ) -> None:
     search = FakeSearch(dense=[make_hit(1, vector=0.86, text=evidence)], sparse=[])
     chat = FakeChat()
-    events = _run(_runtime(tmp_path, chat=chat, search=search), question)
+    events = await _run(_runtime(tmp_path, chat=chat, search=search), question)
 
     response = _done(events)["response"]
     assert response["answer"] == NO_EVIDENCE_REPLY
@@ -1353,13 +1369,13 @@ def test_vague_evidence_does_not_generate_answer(
 # ---- review 第 2 轮回归：support 必须与问题主题相关、:meta 只在文档任务算证据 ----
 
 
-def test_mixed_background_and_off_topic_evidence_does_not_answer(tmp_path: Path) -> None:
+async def test_mixed_background_and_off_topic_evidence_does_not_answer(tmp_path: Path) -> None:
     hits = [
         make_hit(1, text="员工迟到记录不得作为处罚依据。"),
         make_hit(2, text="员工请假须经主管签字。"),
     ]
     chat = FakeChat()
-    events = _run(
+    events = await _run(
         _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[])),
         "迟到超过30分钟怎么处理？",
     )
@@ -1371,7 +1387,7 @@ def test_mixed_background_and_off_topic_evidence_does_not_answer(tmp_path: Path)
     assert chat.stream_calls == []
 
 
-def test_document_meta_alone_does_not_answer_passage_question(tmp_path: Path) -> None:
+async def test_document_meta_alone_does_not_answer_passage_question(tmp_path: Path) -> None:
     meta = {
         "chunk_id": "d1:meta",
         "doc_id": "d1",
@@ -1387,7 +1403,7 @@ def test_document_meta_alone_does_not_answer_passage_question(tmp_path: Path) ->
         "bm25_score": None,
     }
     chat = FakeChat()
-    events = _run(
+    events = await _run(
         _runtime(tmp_path, chat=chat, search=FakeSearch(dense=[meta], sparse=[])),
         "员工出差住宿费每日上限是多少？",
     )
@@ -1402,13 +1418,13 @@ def test_document_meta_alone_does_not_answer_passage_question(tmp_path: Path) ->
 # ---- review 第 2 轮回归：等价写法/中文数字冲突要澄清 ----
 
 
-def test_equivalent_conflicting_wording_clarifies(tmp_path: Path) -> None:
+async def test_equivalent_conflicting_wording_clarifies(tmp_path: Path) -> None:
     hits = [
         make_hit(1, text="员工出差住宿费每日上限为五百元。"),
         make_hit(2, text="员工出差住宿费用每日最高限额为八百元。"),
     ]
     chat = FakeChat()
-    events = _run(
+    events = await _run(
         _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[])),
         "员工出差住宿费每日上限是多少？",
     )
@@ -1448,11 +1464,11 @@ def test_equivalent_conflicting_wording_clarifies(tmp_path: Path) -> None:
         ),
     ],
 )
-def test_conclusive_evidence_answers_multi_kind_questions(
+async def test_conclusive_evidence_answers_multi_kind_questions(
     tmp_path: Path, question: str, evidence: str, answer: str
 ) -> None:
     chat = FakeChat(answers=[answer])
-    events = _run(
+    events = await _run(
         _runtime(
             tmp_path, chat=chat, search=FakeSearch(dense=[make_hit(1, text=evidence)], sparse=[])
         ),
@@ -1465,7 +1481,7 @@ def test_conclusive_evidence_answers_multi_kind_questions(
     assert response["validation"]["passed"] and response["citations"]
 
 
-def test_agentic_path_audits_evidence_and_refuses_background_only(tmp_path: Path) -> None:
+async def test_agentic_path_audits_evidence_and_refuses_background_only(tmp_path: Path) -> None:
     plan = _plan(
         mode="agentic",
         actions=[{"type": "search_passages", "query": "迟到"}],
@@ -1480,7 +1496,7 @@ def test_agentic_path_audits_evidence_and_refuses_background_only(tmp_path: Path
         ],
     )
     hits = [make_hit(1, vector=0.86, text="考勤管理制度：员工迟到由考勤系统自动记录。")]
-    events = _run(
+    events = await _run(
         _runtime(tmp_path, chat=chat, search=FakeSearch(dense=hits, sparse=[])),
         "迟到超过30分钟怎么处理？",
     )
@@ -1496,11 +1512,13 @@ def test_agentic_path_audits_evidence_and_refuses_background_only(tmp_path: Path
 # ---- 寒暄条件回边与用量修复（AC-5） ----
 
 
-def test_chitchat_retry_emits_reset_before_retry_and_records_both_usages(tmp_path: Path) -> None:
+async def test_chitchat_retry_emits_reset_before_retry_and_records_both_usages(
+    tmp_path: Path,
+) -> None:
     traces = FakeTraces()
     chat = FakeChat(chitchat_answers=["", "你好，我是制度助手。"])
     runtime = _runtime(tmp_path, chat=chat, traces=traces)
-    events = _run(runtime, "你好")
+    events = await _run(runtime, "你好")
 
     nodes = _nodes(events)
     assert nodes == [
@@ -1523,11 +1541,11 @@ def test_chitchat_retry_emits_reset_before_retry_and_records_both_usages(tmp_pat
     assert _tokens(events) == _done(events)["response"]["answer"] == "你好，我是制度助手。"
 
 
-def test_chitchat_empty_reply_falls_back_after_retries(tmp_path: Path) -> None:
+async def test_chitchat_empty_reply_falls_back_after_retries(tmp_path: Path) -> None:
     traces = FakeTraces()
     chat = FakeChat(chitchat_answers=["", ""])
     runtime = _runtime(tmp_path, chat=chat, traces=traces)
-    events = _run(runtime, "你好")
+    events = await _run(runtime, "你好")
 
     assert _nodes(events) == [
         "initialize",
@@ -1549,11 +1567,11 @@ def test_chitchat_empty_reply_falls_back_after_retries(tmp_path: Path) -> None:
     assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 56
 
 
-def test_chitchat_whitespace_reply_clears_draft_before_fallback(tmp_path: Path) -> None:
+async def test_chitchat_whitespace_reply_clears_draft_before_fallback(tmp_path: Path) -> None:
     traces = FakeTraces()
     chat = FakeChat(chitchat_answers=[" ", " \n "])
     runtime = _runtime(tmp_path, chat=chat, traces=traces)
-    events = _run(runtime, "你好")
+    events = await _run(runtime, "你好")
 
     response = _done(events)["response"]
     assert response["answer"] == CHITCHAT_FALLBACK
@@ -1612,7 +1630,7 @@ class RaisingSearch(FakeSearch):
         return super().dense(query, top_k)
 
 
-def test_runtime_forwards_subgraph_custom_events_and_only_leaf_nodes(
+async def test_runtime_forwards_subgraph_custom_events_and_only_leaf_nodes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from rag_agent.agent.graphs import agentic as agentic_graph_module
@@ -1620,9 +1638,9 @@ def test_runtime_forwards_subgraph_custom_events_and_only_leaf_nodes(
 
     original = agentic_graph_module.agentic_tool
 
-    def emitting_tool(state: Any, runtime: Any) -> dict[str, Any]:
+    async def emitting_tool(state: Any, runtime: Any) -> dict[str, Any]:
         emit_event({"type": "token", "text": "子图事件"})
-        return original(state, runtime)
+        return await original(state, runtime)
 
     monkeypatch.setattr(agentic_graph_module, "agentic_tool", emitting_tool)
     chat = FakeChat(
@@ -1633,7 +1651,7 @@ def test_runtime_forwards_subgraph_custom_events_and_only_leaf_nodes(
             {"action": "finish"},
         ],
     )
-    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
 
     assert "子图事件" in _tokens(events)
     nodes = _nodes(events)
@@ -1643,7 +1661,7 @@ def test_runtime_forwards_subgraph_custom_events_and_only_leaf_nodes(
     assert nodes.count("agentic_audit") == 1
 
 
-def test_subgraph_success_trace_and_usage_are_consistent(tmp_path: Path) -> None:
+async def test_subgraph_success_trace_and_usage_are_consistent(tmp_path: Path) -> None:
     traces = FakeTraces()
     chat = FakeChat(
         needs_plan=True,
@@ -1654,10 +1672,10 @@ def test_subgraph_success_trace_and_usage_are_consistent(tmp_path: Path) -> None
         ],
     )
     runtime = _runtime(tmp_path, chat=chat, traces=traces)
-    events = _run(runtime, "迟到怎么处理？", session_id="s-consistency")
+    events = await _run(runtime, "迟到怎么处理？", session_id="s-consistency")
     steps = [e["data"] for e in events if e["event"] == "node"]
     thread_id = personal_thread_id("s-consistency")
-    state = runtime._graph.get_state({"configurable": {"thread_id": thread_id}}).values
+    state = (await runtime._graph.aget_state({"configurable": {"thread_id": thread_id}})).values
     trace = state["trace"]
     saved = traces.saved[0]["steps"]
 
@@ -1682,15 +1700,17 @@ def test_subgraph_success_trace_and_usage_are_consistent(tmp_path: Path) -> None
     assert sum(s.get("usage", {}).get("total_tokens", 0) for s in saved) == 92
 
 
-def test_subgraph_degraded_trace_and_usage_are_consistent(tmp_path: Path) -> None:
+async def test_subgraph_degraded_trace_and_usage_are_consistent(tmp_path: Path) -> None:
     traces = FakeTraces()
     plan = _adaptive_plan(actions=[{"id": "a1", "type": "search_passages", "query": "坏查询"}])
     chat = FakeChat(needs_plan=True, plan=plan)
     runtime = _runtime(tmp_path, chat=chat, search=RaisingSearch({"坏查询"}), traces=traces)
-    events = _run(runtime, "迟到怎么处理？", session_id="s-degraded")
+    events = await _run(runtime, "迟到怎么处理？", session_id="s-degraded")
     steps = [e["data"] for e in events if e["event"] == "node"]
     thread_id = personal_thread_id("s-degraded")
-    trace = runtime._graph.get_state({"configurable": {"thread_id": thread_id}}).values["trace"]
+    trace = (await runtime._graph.aget_state({"configurable": {"thread_id": thread_id}})).values[
+        "trace"
+    ]
     saved = traces.saved[0]["steps"]
 
     assert steps == trace == saved
@@ -1744,19 +1764,21 @@ class DelayedRouteSearch(FakeSearch):
         return self._delayed("sparse", query, top_k)
 
 
-def test_standard_parallel_retrieval_order_matches_when_dense_finishes_last(
+async def test_standard_parallel_retrieval_order_matches_when_dense_finishes_last(
     tmp_path: Path,
 ) -> None:
     traces = FakeTraces()
     search = DelayedRouteSearch(dense_delay=0.15)
     runtime = _runtime(tmp_path, search=search, traces=traces)
     session_id = "s-standard-parallel-order"
-    events = _run(runtime, "迟到怎么处理？", session_id=session_id)
+    events = await _run(runtime, "迟到怎么处理？", session_id=session_id)
 
     assert search.completed == ["sparse", "dense"]
     steps = [e["data"] for e in events if e["event"] == "node"]
-    trace = runtime._graph.get_state(
-        {"configurable": {"thread_id": personal_thread_id(session_id)}}
+    trace = (
+        await runtime._graph.aget_state(
+            {"configurable": {"thread_id": personal_thread_id(session_id)}}
+        )
     ).values["trace"]
     saved = traces.saved[0]["steps"]
     assert [step["node"] for step in steps] == STANDARD_PATH
@@ -1770,13 +1792,13 @@ class FailingDenseSearch(DelayedRouteSearch):
         raise RuntimeError("boom")
 
 
-def test_standard_parallel_retrieval_failure_keeps_completed_branch_before_error(
+async def test_standard_parallel_retrieval_failure_keeps_completed_branch_before_error(
     tmp_path: Path,
 ) -> None:
     traces = FakeTraces()
     search = FailingDenseSearch(dense_delay=0.15)
     runtime = _runtime(tmp_path, search=search, traces=traces)
-    events = _run(runtime, "迟到怎么处理？", session_id="s-standard-parallel-error")
+    events = await _run(runtime, "迟到怎么处理？", session_id="s-standard-parallel-error")
 
     assert search.completed == ["sparse", "dense-error"]
     assert events[-1] == {
@@ -1794,7 +1816,7 @@ def test_standard_parallel_retrieval_failure_keeps_completed_branch_before_error
     assert saved["status"] == "error" and saved["steps"] == steps
 
 
-def test_parallel_adaptive_steps_stream_and_saved_order_match_parent_state(
+async def test_parallel_adaptive_steps_stream_and_saved_order_match_parent_state(
     tmp_path: Path,
 ) -> None:
     traces = FakeTraces()
@@ -1813,13 +1835,15 @@ def test_parallel_adaptive_steps_stream_and_saved_order_match_parent_state(
     )
     chat = FakeChat(needs_plan=True, plan=plan)
     runtime = _runtime(tmp_path, chat=chat, search=search, traces=traces)
-    events = _run(runtime, "迟到怎么处理？", session_id="s-parallel-order")
+    events = await _run(runtime, "迟到怎么处理？", session_id="s-parallel-order")
 
     steps = [e["data"] for e in events if e["event"] == "node"]
     run_steps = [step for step in steps if step["node"] == "adaptive_run_action"]
     assert [step["input"]["order"] for step in run_steps] == [0, 1]
-    trace = runtime._graph.get_state(
-        {"configurable": {"thread_id": personal_thread_id("s-parallel-order")}}
+    trace = (
+        await runtime._graph.aget_state(
+            {"configurable": {"thread_id": personal_thread_id("s-parallel-order")}}
+        )
     ).values["trace"]
     saved = traces.saved[0]["steps"]
     assert steps == trace == saved
@@ -1828,7 +1852,7 @@ def test_parallel_adaptive_steps_stream_and_saved_order_match_parent_state(
     )
 
 
-def test_adaptive_duplicate_action_ids_keep_citation_order(tmp_path: Path) -> None:
+async def test_adaptive_duplicate_action_ids_keep_citation_order(tmp_path: Path) -> None:
     question = "迟到怎么处理？"
     plan = _adaptive_plan(
         rewritten_query=question,
@@ -1852,14 +1876,14 @@ def test_adaptive_duplicate_action_ids_keep_citation_order(tmp_path: Path) -> No
         answers=["迟到超过30分钟按旷工半天处理 [1][2]。"],
     )
     runtime = _runtime(tmp_path, chat=chat, search=search)
-    events = _run(runtime, question, session_id="s-duplicate-ids")
+    events = await _run(runtime, question, session_id="s-duplicate-ids")
 
     response = _done(events)["response"]
     assert [citation["title"] for citation in response["citations"]] == ["制度3", "制度2"]
     assert [citation["index"] for citation in response["citations"]] == [1, 2]
 
 
-def test_subgraph_exception_saves_steps_consistent_with_runtime(tmp_path: Path) -> None:
+async def test_subgraph_exception_saves_steps_consistent_with_runtime(tmp_path: Path) -> None:
     traces = FakeTraces()
     chat = FakeChat(
         needs_plan=True,
@@ -1867,7 +1891,7 @@ def test_subgraph_exception_saves_steps_consistent_with_runtime(tmp_path: Path) 
         agentic=[{"action": "tool", "name": "search_passages", "query": "坏查询"}],
     )
     runtime = _runtime(tmp_path, chat=chat, search=RaisingSearch({"坏查询"}), traces=traces)
-    events = _run(runtime, "迟到怎么处理？", session_id="s-exception")
+    events = await _run(runtime, "迟到怎么处理？", session_id="s-exception")
 
     assert events[-1]["event"] == "done"
     steps = [e["data"] for e in events if e["event"] == "node"]
@@ -1887,7 +1911,7 @@ def test_graph_recursion_limit_is_64() -> None:
     assert GRAPH_RECURSION_LIMIT == 64
 
 
-def test_deepest_legal_path_does_not_hit_recursion_limit(tmp_path: Path) -> None:
+async def test_deepest_legal_path_does_not_hit_recursion_limit(tmp_path: Path) -> None:
     decisions = [
         {"action": "tool", "name": "search_passages", "query": f"查询{i}"} for i in range(5)
     ]
@@ -1897,7 +1921,7 @@ def test_deepest_legal_path_does_not_hit_recursion_limit(tmp_path: Path) -> None
         agentic=decisions,
         answers=["按旷工处理。", "迟到超过30分钟按旷工半天处理 [1]。"],
     )
-    events = _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, chat=chat), "迟到怎么处理？")
 
     assert events[-1]["event"] == "done"
     nodes = _nodes(events)
@@ -1908,12 +1932,12 @@ def test_deepest_legal_path_does_not_hit_recursion_limit(tmp_path: Path) -> None
     assert nodes.count("quality_gate") == 2
 
 
-def test_recursion_limit_exceeded_becomes_error_event(
+async def test_recursion_limit_exceeded_becomes_error_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     traces = FakeTraces()
     monkeypatch.setattr("rag_agent.agent.runtime.GRAPH_RECURSION_LIMIT", 6)
-    events = _run(_runtime(tmp_path, traces=traces), "迟到怎么处理？")
+    events = await _run(_runtime(tmp_path, traces=traces), "迟到怎么处理？")
 
     assert events[-1]["event"] == "error"
     assert events[-1]["data"]["code"] == "internal"
@@ -1931,17 +1955,17 @@ class CountingSaver(InMemorySaver):
         self.put_count = 0
         self.write_count = 0
 
-    def put(self, config, checkpoint, metadata, new_versions):
+    async def aput(self, config, checkpoint, metadata, new_versions):
         self.put_count += 1
-        return super().put(config, checkpoint, metadata, new_versions)
+        return await super().aput(config, checkpoint, metadata, new_versions)
 
-    def put_writes(self, config, writes, task_id, task_path=""):
+    async def aput_writes(self, config, writes, task_id, task_path=""):
         self.write_count += 1
-        return super().put_writes(config, writes, task_id, task_path)
+        return await super().aput_writes(config, writes, task_id, task_path)
 
 
 @pytest.mark.parametrize("mode", ["standard", "adaptive", "agentic"])
-def test_checkpoint_put_count_with_exit_durability(tmp_path: Path, mode: str) -> None:
+async def test_checkpoint_put_count_with_exit_durability(tmp_path: Path, mode: str) -> None:
     saver = CountingSaver()
     if mode == "standard":
         chat = FakeChat()
@@ -1957,7 +1981,7 @@ def test_checkpoint_put_count_with_exit_durability(tmp_path: Path, mode: str) ->
             ],
         )
     runtime = AgentRuntime(make_deps(tmp_path, chat=chat), saver)
-    events = _run(runtime, "迟到怎么处理？")
+    events = await _run(runtime, "迟到怎么处理？")
 
     assert events[-1]["event"] == "done"
     assert saver.put_count <= 2
@@ -1972,8 +1996,8 @@ class LegacyState(TypedDict, total=False):
     react_steps: list[dict[str, Any]]
 
 
-def test_legacy_thread_history_reads_and_continues(tmp_path: Path) -> None:
-    def legacy_node(state: dict[str, Any]) -> dict[str, Any]:
+async def test_legacy_thread_history_reads_and_continues(tmp_path: Path) -> None:
+    async def legacy_node(state: dict[str, Any]) -> dict[str, Any]:
         return {
             "messages": [
                 HumanMessage("旧问题"),
@@ -1997,18 +2021,18 @@ def test_legacy_thread_history_reads_and_continues(tmp_path: Path) -> None:
     legacy.add_edge("legacy", END)
     saver = InMemorySaver()
     thread_id = personal_thread_id("s-legacy")
-    legacy.compile(checkpointer=saver).invoke({}, {"configurable": {"thread_id": thread_id}})
+    await legacy.compile(checkpointer=saver).ainvoke({}, {"configurable": {"thread_id": thread_id}})
 
     runtime = AgentRuntime(make_deps(tmp_path), saver)
-    events = _run(runtime, "迟到怎么处理？", session_id="s-legacy")
+    events = await _run(runtime, "迟到怎么处理？", session_id="s-legacy")
 
     assert events[-1]["event"] == "done"
-    history = runtime.history(thread_id)
+    history = await runtime.ahistory(thread_id)
     assert [m["role"] for m in history] == ["user", "assistant", "user", "assistant"]
     assert history[0]["content"] == "旧问题"
     assert history[1]["citations"] == [{"index": 1, "title": "制度1"}]
     assert history[1]["trace_id"] == "old-trace"
-    assert runtime.history_via_graph(thread_id) == history
-    state = runtime._graph.get_state({"configurable": {"thread_id": thread_id}}).values
+    assert await runtime.ahistory_via_graph(thread_id) == history
+    state = (await runtime._graph.aget_state({"configurable": {"thread_id": thread_id}})).values
     assert not ({"lanes", "retry_lane_ids", "adaptive_retry", "react_steps"} & set(state))
     assert state["chitchat_attempt"] == 0

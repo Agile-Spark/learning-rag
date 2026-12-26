@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from llama_index.vector_stores.postgres import PGVectorStore
 from starlette.datastructures import Headers
+from starlette.types import Send
 from tests.support.fake_embedder import FakeEmbedder
 
 from api.admin.app import create_app
@@ -173,8 +178,8 @@ class BrowserClient:
     def delete(self, url: str, **kwargs: Any):
         return self.request("DELETE", url, **kwargs)
 
-    def login(self, username: str, password: str):
-        response = self.inner.post(
+    def _login_request(self, username: str, password: str):
+        return self.inner.post(
             "/auth/login",
             json={"username": username, "password": password},
             headers={
@@ -183,9 +188,81 @@ class BrowserClient:
                 "Content-Type": "application/json",
             },
         )
+
+    def login(self, username: str, password: str):
+        response = self._login_request(username, password)
         if response.status_code == 200:
             self.csrf_token = response.json()["csrf_token"]
         return response
+
+
+class AsyncBrowserClient(BrowserClient):
+    def __init__(self, inner: httpx.AsyncClient, app: FastAPI) -> None:
+        self.inner = inner
+        self.app = app
+        self.csrf_token = ""
+
+    async def login(self, username: str, password: str):
+        response = await self._login_request(username, password)
+        if response.status_code == 200:
+            self.csrf_token = response.json()["csrf_token"]
+        return response
+
+
+async def call_chat_asgi(
+    client: AsyncBrowserClient,
+    body: dict[str, str],
+    disconnected: asyncio.Event,
+    send: Send,
+    *,
+    disconnect_received: asyncio.Event | None = None,
+) -> None:
+    request = client.inner.build_request(
+        "POST",
+        "/chat",
+        json=body,
+        headers={"origin": TEST_ORIGIN, "x-csrf-token": client.csrf_token},
+    )
+    body_received = False
+
+    async def receive():
+        nonlocal body_received
+        if not body_received:
+            body_received = True
+            return {"type": "http.request", "body": request.content, "more_body": False}
+        await disconnected.wait()
+        if disconnect_received is not None:
+            disconnect_received.set()
+        return {"type": "http.disconnect"}
+
+    await client.app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "scheme": "http",
+            "method": "POST",
+            "path": "/chat",
+            "raw_path": b"/chat",
+            "query_string": b"",
+            "headers": [(name.lower(), value) for name, value in request.headers.raw],
+            "server": ("testserver", 80),
+            "client": ("127.0.0.1", 54321),
+        },
+        receive,
+        send,
+    )
+
+
+@asynccontextmanager
+async def authenticated_browser(app: FastAPI) -> AsyncIterator[AsyncBrowserClient]:
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=TEST_ORIGIN) as inner,
+    ):
+        browser = AsyncBrowserClient(inner, app)
+        assert (await browser.login(ADMIN_USER, ADMIN_PASSWORD)).status_code == 200
+        yield browser
 
 
 def ensure_admin(settings: Settings) -> None:

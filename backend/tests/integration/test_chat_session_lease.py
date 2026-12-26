@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import select
 import socket
@@ -634,10 +635,10 @@ def test_chat_http_registers_renews_and_unregisters_app_keeper(kb_settings, owne
     finish_chat = threading.Event()
 
     class HeldChat(FakeChat):
-        def stream(self, *args, **kwargs):
+        async def acomplete(self, *args, **kwargs):
             in_chat.set()
-            assert finish_chat.wait(timeout=8)
-            return super().stream(*args, **kwargs)
+            assert await asyncio.to_thread(finish_chat.wait, 8)
+            return await super().acomplete(*args, **kwargs)
 
     app = create_app(
         settings,
@@ -662,7 +663,7 @@ def test_chat_http_registers_renews_and_unregisters_app_keeper(kb_settings, owne
         monkeypatch.setattr(keeper, "unregister", record_unregister)
         browser = BrowserClient(client)
         assert browser.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
-        request = executor.submit(browser.post, "/chat", json={"question": "你好"})
+        request = executor.submit(browser.post, "/chat", json={"question": "测试问候"})
         try:
             assert in_chat.wait(timeout=4)
             assert len(registered) == 1

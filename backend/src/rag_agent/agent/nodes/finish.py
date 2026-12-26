@@ -21,7 +21,7 @@ from rag_agent.agent.tracing import traced
         "cited": s.get("validation_result", {}).get("cited", []),
     },
 )
-def format_response(state: AgentState) -> dict[str, Any]:
+async def format_response(state: AgentState) -> dict[str, Any]:
     validation = state.get("validation_result", {})
     cited = set(validation.get("cited", []))
     citations = [c for c in state.get("citations", []) if c["index"] in cited]
@@ -79,13 +79,13 @@ def format_response(state: AgentState) -> dict[str, Any]:
     lambda u: {"trace_id": u["trace_id"]},
     inputs=lambda s: {"steps": len(s.get("trace", []))},
 )
-def persist_trace(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def persist_trace(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     trace_id = state["trace_id"]
     update: dict[str, Any] = {"trace_id": trace_id}
     if deps.traces is None:
         return update
-    # 只组装记录，真正落库由 runtime 在发出 done 之后异步执行，避免拖住主链路。
+    # 只组装记录，由 runtime 在发出 done 前与本轮 checkpoint 一起落库。
     update["trace_record"] = {
         "trace_id": trace_id,
         "request_id": state["request_id"],

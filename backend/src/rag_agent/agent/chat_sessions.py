@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
@@ -13,7 +16,7 @@ from uuid import UUID
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from psycopg import Connection, Error, sql, waiting
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from rag_agent.agent.authorized import (
     AuthorizedChat,
@@ -22,6 +25,7 @@ from rag_agent.agent.authorized import (
     personal_thread_id,
     title_from_question,
 )
+from rag_agent.agent.checkpoints import adelete_thread
 from rag_agent.config.settings import (
     DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS,
     DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS,
@@ -359,41 +363,41 @@ class ChatSessionService:
             raise NotFoundError("会话不存在。")
         return row
 
-    def release(self, chat: AuthorizedChat, *, started: bool) -> None:
+    def release(self, chat: AuthorizedChat, *, started: bool) -> bool:
         if chat.is_evaluation:
-            return
+            return True
         hide_unstarted_create = chat.created and not started
-        if self._lease_keeper is not None:
-            self._lease_keeper.unregister(chat.session_id, chat.request_id)
-        with borrow_connection(self._database_url, self._pool) as conn:
-            if hide_unstarted_create:
-                conn.execute(
+        state = "deleted" if hide_unstarted_create else "ready"
+        try:
+            with ExitStack() as stack:
+                try:
+                    conn = stack.enter_context(borrow_connection(self._database_url, self._pool))
+                except PoolTimeout:
+                    conn = stack.enter_context(borrow_connection(self._database_url, self._pool))
+                updated = conn.execute(
                     self._sql(
                         """
                         UPDATE {}.chat_sessions
-                        SET state = 'deleted', active_request_id = NULL,
-                            lease_expires_at = NULL, title = '',
-                            updated_at = NOW()
+                        SET state = %s, active_request_id = NULL,
+                            lease_expires_at = NULL, updated_at = NOW(),
+                            title = CASE WHEN %s THEN '' ELSE title END
                         WHERE session_id = %s AND owner_id = %s
                           AND state = 'running' AND active_request_id = %s
                         """
                     ),
-                    (chat.session_id, UUID(chat.user_id), chat.request_id),
-                )
-            else:
-                conn.execute(
-                    self._sql(
-                        """
-                        UPDATE {}.chat_sessions
-                        SET state = 'ready', active_request_id = NULL,
-                            lease_expires_at = NULL, updated_at = NOW()
-                        WHERE session_id = %s AND owner_id = %s
-                          AND state = 'running' AND active_request_id = %s
-                        """
+                    (
+                        state,
+                        hide_unstarted_create,
+                        chat.session_id,
+                        UUID(chat.user_id),
+                        chat.request_id,
                     ),
-                    (chat.session_id, UUID(chat.user_id), chat.request_id),
                 )
-            conn.commit()
+                conn.commit()
+                return updated.rowcount == 1
+        finally:
+            if self._lease_keeper is not None:
+                self._lease_keeper.unregister(chat.session_id, chat.request_id)
 
     def begin_delete(self, owner_id: UUID, session_id: str) -> AuthorizedChat:
         with borrow_connection(self._database_url, self._pool) as conn:
@@ -411,7 +415,11 @@ class ChatSessionService:
                     (self._lease_ttl, session_id),
                 )
                 row = cur.fetchone()
-            if row is None or row["owner_id"] != owner_id or row["state"] not in VISIBLE_STATES:
+            if (
+                row is None
+                or row["owner_id"] != owner_id
+                or row["state"] not in (*VISIBLE_STATES, "deleting")
+            ):
                 raise NotFoundError("会话不存在。")
             if row["state"] == "running" and not row["lease_expired"]:
                 raise ConflictError("该会话正在生成回答，请稍后再试。")
@@ -438,14 +446,23 @@ class ChatSessionService:
             kind="personal",
         )
 
-    def finish_delete(
+    async def afinish_delete(
         self,
         chat: AuthorizedChat,
         checkpointer: BaseCheckpointSaver,
         traces: TraceStore,
+        *,
+        executor: ThreadPoolExecutor | None = None,
     ) -> None:
-        checkpointer.delete_thread(chat.thread_id)
-        traces.delete_owned_session(chat.session_id, chat.user_id)
+        await adelete_thread(checkpointer, chat.thread_id)
+
+        def finish() -> None:
+            traces.delete_owned_session(chat.session_id, chat.user_id)
+            self.mark_deleted(chat)
+
+        await asyncio.get_running_loop().run_in_executor(executor, finish)
+
+    def mark_deleted(self, chat: AuthorizedChat) -> None:
         with borrow_connection(self._database_url, self._pool) as conn:
             conn.execute(
                 self._sql(

@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
+from tests.support.fake_agent import FakeChat, FakeTraces, make_deps
 from tests.support.fake_embedder import FakeEmbedder
 
+from rag_agent.agent.authorized import evaluation_context
 from rag_agent.agent.nodes.answer import EMPTY_FALLBACK
+from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.evaluation import (
     answered,
     clarified,
@@ -26,7 +30,14 @@ from rag_agent.evaluation.ragas_eval import (
 )
 from rag_agent.models.schemas import ChatMessage, ChatResult
 from rag_agent.rag.generation.prompts import FALLBACK_HEADER, NO_EVIDENCE_REPLY
-from worker.evaluation.main import answered_eval, clarified_eval, refused_eval, select_examples
+from worker.evaluation.main import (
+    INPUT_KEY,
+    answered_eval,
+    clarified_eval,
+    make_target,
+    refused_eval,
+    select_examples,
+)
 
 
 class JudgeChat:
@@ -46,6 +57,29 @@ class JudgeChat:
         self.prompts.append(messages[0].content)
         self.max_tokens.append(max_tokens)
         return ChatResult(text=self.text, model="judge")
+
+
+@pytest.mark.parametrize("keep_sessions", [False, True])
+async def test_evaluation_target_streams_response_and_cleans_session(
+    tmp_path, monkeypatch, keep_sessions
+) -> None:
+    chat = evaluation_context()
+    monkeypatch.setattr("worker.evaluation.main.evaluation_context", lambda: chat)
+
+    class Traces(FakeTraces):
+        def delete_session(self, session_id: str) -> None:
+            self.saved[:] = [item for item in self.saved if item["session_id"] != session_id]
+
+    traces = Traces()
+    deps = make_deps(tmp_path, chat=FakeChat(chitchat_answers=["你好。"]), traces=traces)
+    runtime = await AgentRuntime.acreate(deps, checkpointer=InMemorySaver())
+    try:
+        result = await make_target(runtime, keep_sessions=keep_sessions)({INPUT_KEY: "你好"})
+        assert result["answer"] == "你好。" and result["error"] == ""
+        assert bool(await runtime.ahistory(chat.thread_id)) is keep_sessions
+        assert bool(traces.saved) is keep_sessions
+    finally:
+        await runtime.aclose()
 
 
 def test_answered_requires_text_and_no_error() -> None:

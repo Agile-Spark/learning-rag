@@ -27,7 +27,7 @@ from rag_agent.agent.planning.types import (
     TOP_K,
 )
 from rag_agent.agent.state import history_of
-from rag_agent.agent.tools.actions import action_key, execute_action
+from rag_agent.agent.tools.actions import action_key, aexecute_action
 from rag_agent.agent.tracing import degraded, traced, with_usage
 from rag_agent.model_gateway.exceptions import ModelGatewayError
 
@@ -78,7 +78,7 @@ def _decide_summary(update: dict[str, Any]) -> dict[str, Any]:
         "tool_calls": s.get("tool_calls", 0),
     },
 )
-def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     question = state.get("rewritten_query") or state.get("question", "")
     history = history_of(state)
@@ -106,7 +106,7 @@ def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str
     update["iteration"] = iteration
     observations = list(state.get("observations") or [])
     try:
-        result = deps.chat.complete(
+        result = await deps.chat.acomplete(
             build_agentic_messages(question, observations, history),
             temperature=0,
             max_tokens=AUX_MAX_TOKENS,
@@ -179,14 +179,14 @@ def _tool_summary(update: dict[str, Any]) -> dict[str, Any]:
         "query": (s.get("pending_action") or {}).get("query", ""),
     },
 )
-def agentic_tool(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def agentic_tool(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     action = dict(state.get("pending_action") or {})
     category = state.get("category", "")
     deadline_at = float(state.get("deadline_at") or 0.0)
     if deadline_at > 0 and time.time() >= deadline_at:
         return {"pending_action": None, "stop_reason": STOP_TIMEOUT}
-    payload = execute_action(deps, action, category=category, top_k=TOP_K)
+    payload = await aexecute_action(deps, action, category=category, top_k=TOP_K)
     hits = list(state.get("hits") or [])
     seen = set(state.get("seen_chunks") or [])
     for hit in payload.get("hits") or []:
@@ -252,7 +252,7 @@ def _audit_summary(update: dict[str, Any]) -> dict[str, Any]:
         "stop_reason": s.get("stop_reason", ""),
     },
 )
-def agentic_audit(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def agentic_audit(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     question = state.get("rewritten_query") or state.get("question", "")
     hits = list(state.get("hits") or [])
