@@ -150,10 +150,11 @@ def test_chat_error_is_recorded_reraised_and_not_noisy(caplog: pytest.LogCapture
     assert "process_outputs failed" not in caplog.text
 
 
-def test_reranker_is_a_tool_run() -> None:
+async def test_reranker_is_a_tool_run() -> None:
     client = RecordingClient()
     reranker = TracedReranker(FakeReranker(order=[1, 0]), "rerank-qwen3")
-    hits = _run(client, reranker.rerank, "问题", ["a", "b"], 2)
+    with tracing_context(enabled=True, client=client):
+        hits = await reranker.arerank("问题", ["a", "b"], 2)
     assert [h.index for h in hits] == [1, 0]
     run = _by_name(client, "rerank")
     assert run["run_type"] == "tool"
@@ -205,21 +206,21 @@ def test_with_traced_models_without_reranker(tmp_path: Path) -> None:
     assert _with_traced_models(make_deps(tmp_path)).reranker is None
 
 
-def test_graph_still_answers_with_traced_models(tmp_path: Path) -> None:
+async def test_graph_still_answers_with_traced_models(tmp_path: Path) -> None:
     """包装后的 chat / reranker 跑完整张图，答案不变，且产生嵌套在节点下的 llm 子运行。"""
     deps = _with_traced_models(make_deps(tmp_path, reranker=FakeReranker(), agent_rerank=True))
     graph = build_rag_graph(InMemorySaver())
     client = RecordingClient()
     with tracing_context(enabled=True, client=client):
-        state = graph.invoke(
+        state = await graph.ainvoke(
             {"question": "迟到怎么处理", "request_id": "r", "session_id": "s", "user_id": "u"},
             {"configurable": {"thread_id": "s"}},
             context=deps,
         )
     assert state["response"]["answer"]
     names = {r["name"] for r in client.created}
-    assert {"chat.complete", "chat.stream", "rerank"} <= names
-    child_runs = [r for r in client.created if r["name"] in {"chat.complete", "chat.stream"}]
+    assert {"chat.acomplete", "chat.astream", "rerank"} <= names
+    child_runs = [r for r in client.created if r["name"] in {"chat.acomplete", "chat.astream"}]
     assert all(r.get("parent_run_id") for r in child_runs)  # 都挂在图里的节点下
 
 

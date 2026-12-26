@@ -22,7 +22,7 @@ def _summary(update: dict[str, Any]) -> dict[str, Any]:
     reset=True,
     inputs=lambda s: {"question": s.get("question", ""), "category": s.get("category", "")},
 )
-def initialize(state: AgentState) -> dict[str, Any]:
+async def initialize(state: AgentState) -> dict[str, Any]:
     question = (state.get("question") or "").strip()
     if not question:
         raise ValueError("question 不能为空")

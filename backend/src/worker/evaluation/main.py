@@ -25,14 +25,15 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from langsmith import Client, evaluate
+from langsmith import Client, aevaluate
 
 from rag_agent.agent.authorized import evaluation_context
 from rag_agent.agent.deps import AgentDeps
@@ -67,36 +68,46 @@ INPUT_KEY = "Inputs"
 REFERENCE_KEY = "Reference Outputs"
 
 
-def build_runtime(settings: Settings, gateway: ModelGateway) -> tuple[AgentRuntime, Embedder]:
+@asynccontextmanager
+async def abuild_runtime(
+    settings: Settings, gateway: ModelGateway
+) -> AsyncIterator[tuple[AgentRuntime, Embedder]]:
     vector_store = build_vector_store(
         settings.database_url, settings.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
     )
-    embedder = gateway.embedder()
+    try:
+        embedder = gateway.embedder()
 
-    @contextmanager
-    def open_docs() -> Iterator[DocumentStore]:
-        conn = connect(settings.database_url)
+        @contextmanager
+        def open_docs() -> Iterator[DocumentStore]:
+            conn = connect(settings.database_url)
+            try:
+                yield DocumentStore(
+                    conn, settings.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
+                )
+            finally:
+                conn.close()
+
+        search = SearchService(
+            vector_store, open_docs, lambda: LlamaEmbedding(embedder), settings.bm25_tokenizer
+        )
+        deps = AgentDeps(
+            settings=settings,
+            search=search,
+            chat=gateway.chat(),
+            rewrite_chat=gateway.chat(settings.rewrite_model) if settings.rewrite_model else None,
+            judge_chat=gateway.chat(settings.judge_model) if settings.judge_model else None,
+            docs=open_docs,
+            reranker=gateway.reranker() if settings.agent_rerank else None,
+            traces=TraceStore(settings.database_url, settings.schema),
+        )
+        runtime = await AgentRuntime.acreate(deps)
         try:
-            yield DocumentStore(
-                conn, settings.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
-            )
+            yield runtime, embedder
         finally:
-            conn.close()
-
-    search = SearchService(
-        vector_store, open_docs, lambda: LlamaEmbedding(embedder), settings.bm25_tokenizer
-    )
-    deps = AgentDeps(
-        settings=settings,
-        search=search,
-        chat=gateway.chat(),
-        rewrite_chat=gateway.chat(settings.rewrite_model) if settings.rewrite_model else None,
-        judge_chat=gateway.chat(settings.judge_model) if settings.judge_model else None,
-        docs=open_docs,
-        reranker=gateway.reranker() if settings.agent_rerank else None,
-        traces=TraceStore(settings.database_url, settings.schema),
-    )
-    return AgentRuntime.create(deps), embedder
+            await runtime.aclose()
+    finally:
+        await vector_store.close()
 
 
 def select_examples(
@@ -126,22 +137,24 @@ def select_examples(
 
 
 def make_target(runtime: AgentRuntime, *, keep_sessions: bool):
-    def target(inputs: dict[str, Any]) -> dict[str, Any]:
+    async def target(inputs: dict[str, Any]) -> dict[str, Any]:
         question = str(inputs[INPUT_KEY]).strip()
         response: dict[str, Any] = {}
         error = ""
         chat = evaluation_context()
-        for event in runtime.stream_chat(question, chat):
-            data = event["data"]
-            if event["event"] == "done":
-                response = data["response"]
-            elif event["event"] == "error":
-                error = f"{data['code']}: {data['message']}"
-        if not keep_sessions:
-            try:
-                runtime.delete_evaluation_session(chat)
-            except Exception:
-                logger.warning("删除评测会话失败 %s", chat.session_id, exc_info=True)
+        try:
+            async for event in runtime.astream_chat(question, chat):
+                data = event["data"]
+                if event["event"] == "done":
+                    response = data["response"]
+                elif event["event"] == "error":
+                    error = f"{data['code']}: {data['message']}"
+        finally:
+            if not keep_sessions:
+                try:
+                    await runtime.adelete_evaluation_session(chat)
+                except Exception:
+                    logger.warning("删除评测会话失败 %s", chat.session_id, exc_info=True)
         return {
             "answer": response.get("answer", ""),
             "citations": [
@@ -288,31 +301,34 @@ def main(argv: list[str] | None = None) -> int:
         from worker.evaluation.local import run_local
 
         summary = Path(args.summary) if args.summary else None
-        return run_local(
-            dataset=Path(args.local_dataset),
-            mode=args.mode,
-            report=Path(args.report),
-            summary=summary,
-            compare=Path(args.compare) if args.compare else None,
+        return asyncio.run(
+            run_local(
+                dataset=Path(args.local_dataset),
+                mode=args.mode,
+                report=Path(args.report),
+                summary=summary,
+                compare=Path(args.compare) if args.compare else None,
+            )
         )
+    return asyncio.run(_run_langsmith_eval(args, parser))
+
+
+async def _run_langsmith_eval(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     settings = load_settings()
     gateway = ModelGateway(settings)
-    runtime, embedder = build_runtime(settings, gateway)
-
-    evaluators: list[Any] = [
-        answered_eval,
-        refused_eval,
-        clarified_eval,
-        has_citation_eval,
-        validation_passed_eval,
-    ]
-    if not args.no_judge:
-        evaluators.append(make_correctness(gateway.chat(args.judge_model or None)))
-    if not args.no_ragas:
-        metrics = build_ragas_metrics(gateway.chat(args.judge_model or None), embedder)
-        evaluators.extend(make_ragas_eval(name, metric) for name, metric in metrics.items())
-
-    try:
+    async with abuild_runtime(settings, gateway) as (runtime, embedder):
+        evaluators: list[Any] = [
+            answered_eval,
+            refused_eval,
+            clarified_eval,
+            has_citation_eval,
+            validation_passed_eval,
+        ]
+        if not args.no_judge:
+            evaluators.append(make_correctness(gateway.chat(args.judge_model or None)))
+        if not args.no_ragas:
+            metrics = build_ragas_metrics(gateway.chat(args.judge_model or None), embedder)
+            evaluators.extend(make_ragas_eval(name, metric) for name, metric in metrics.items())
         client = Client()
         data: Any = args.dataset
         sliced = args.offset or args.limit or args.shards is not None
@@ -328,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
             if not data:
                 parser.error("当前分片没有可评测的样本")
         experiment = client.read_project(project_name=args.experiment) if args.experiment else None
-        results = evaluate(
+        results = await aevaluate(
             make_target(runtime, keep_sessions=args.keep_sessions),
             data=data,
             evaluators=evaluators,
@@ -348,6 +364,4 @@ def main(argv: list[str] | None = None) -> int:
         print(f"实验：{results.experiment_name}，到 LangSmith → Datasets & Experiments 查看。")
         if isinstance(data, list):
             print(f"本进程评测 {len(data)} 条。")
-    finally:
-        runtime.close()
     return 0

@@ -224,12 +224,12 @@ def test_graphs_use_agent_deps_context_schema_and_subgraph_checkpointer_off() ->
 # ---- 状态清理（AC-7） ----
 
 
-def test_removed_private_keys_are_gone_from_state_and_initialize() -> None:
+async def test_removed_private_keys_are_gone_from_state_and_initialize() -> None:
     annotations = set(AgentState.__annotations__)
     assert not (REMOVED_STATE_KEYS & annotations)
     assert "chitchat_attempt" in annotations
 
-    update = initialize(
+    update = await initialize(
         _state(
             question="  迟到怎么处理？ ",
             category=" 人事 ",
@@ -249,60 +249,62 @@ def test_removed_private_keys_are_gone_from_state_and_initialize() -> None:
 # ---- 主图节点 ----
 
 
-def test_fast_route_shortcut_and_model_usage(tmp_path: Path) -> None:
+async def test_fast_route_shortcut_and_model_usage(tmp_path: Path) -> None:
     chat = FakeChat()
     deps = make_deps(tmp_path, chat=chat)
     runtime = _rt(deps)
 
-    shortcut = fast_route({"question": "你好", "messages": []}, runtime)
+    shortcut = await fast_route({"question": "你好", "messages": []}, runtime)
     assert shortcut["intent"] == "chitchat" and shortcut["need_retrieval"] is False
     assert "usage" not in shortcut["trace"][-1]
     assert chat.complete_calls == []
 
-    routed = fast_route({"question": "迟到怎么处理？", "messages": []}, runtime)
+    routed = await fast_route({"question": "迟到怎么处理？", "messages": []}, runtime)
     assert routed["intent"] == "knowledge_qa" and routed["need_retrieval"] is True
     assert routed["trace"][-1]["usage"]["total_tokens"] == 16
 
 
-def test_fast_route_degrades_on_model_error(tmp_path: Path) -> None:
+async def test_fast_route_degrades_on_model_error(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, chat=FakeChat(classify_error=unavailable()))
-    update = fast_route({"question": "迟到怎么处理？", "messages": []}, _rt(deps))
+    update = await fast_route({"question": "迟到怎么处理？", "messages": []}, _rt(deps))
     assert update["intent"] == "knowledge_qa"
     assert update["trace"][-1]["status"] == "degraded"
 
 
-def test_prepare_standard_uses_rewritten_query_and_retry_uses_question(tmp_path: Path) -> None:
+async def test_prepare_standard_uses_rewritten_query_and_retry_uses_question(
+    tmp_path: Path,
+) -> None:
     deps = make_deps(tmp_path)
     runtime = _rt(deps)
-    first = prepare_standard(
+    first = await prepare_standard(
         _state(rewritten_query="迟到的规定", retrieval_retry=0, need={"task": "lookup"}), runtime
     )
     assert first["mode"] == "standard"
     assert first["retrieval_config"]["query"] == "迟到的规定"
-    retry = prepare_standard(
+    retry = await prepare_standard(
         _state(rewritten_query="迟到的规定", retrieval_retry=1, need={"task": "lookup"}), runtime
     )
     assert retry["retrieval_config"]["query"] == QUESTION
     assert retry["retrieval_config"]["retry"] == 1
 
 
-def test_plan_request_returns_plan_and_usage(tmp_path: Path) -> None:
+async def test_plan_request_returns_plan_and_usage(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, chat=FakeChat(rewrite="迟到的处理规定"))
-    update = plan_request(_state(messages=[]), _rt(deps))
+    update = await plan_request(_state(messages=[]), _rt(deps))
     assert update["mode"] == "standard"
     assert update["rewritten_query"] == "迟到的处理规定"
     assert update["actions"]
     assert update["trace"][-1]["usage"]["total_tokens"] == 16
 
 
-def test_plan_request_degrades_when_plan_model_fails(tmp_path: Path) -> None:
+async def test_plan_request_degrades_when_plan_model_fails(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, chat=RaisingChat(PLAN_SYSTEM, unavailable()))
-    update = plan_request(_state(messages=[]), _rt(deps))
+    update = await plan_request(_state(messages=[]), _rt(deps))
     assert update["mode"] == "standard"
     assert update["trace"][-1]["status"] == "degraded"
 
 
-def test_retrieval_chain_nodes(tmp_path: Path) -> None:
+async def test_retrieval_chain_nodes(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, reranker=FakeReranker(order=[1, 0]), agent_rerank=True)
     runtime = _rt(deps)
     config = {
@@ -312,12 +314,12 @@ def test_retrieval_chain_nodes(tmp_path: Path) -> None:
         "top_k": 5,
         "rerank": True,
     }
-    dense = dense_retrieval(_state(retrieval_config=config, filters={}), runtime)
-    sparse = sparse_retrieval(_state(retrieval_config=config, filters={}), runtime)
+    dense = await dense_retrieval(_state(retrieval_config=config, filters={}), runtime)
+    sparse = await sparse_retrieval(_state(retrieval_config=config, filters={}), runtime)
     assert dense["vector_results"] and sparse["keyword_results"]
     assert dense["trace"][-1]["input"]["candidate_k"] == 10
 
-    fused = fusion(
+    fused = await fusion(
         _state(
             retrieval_config=config,
             vector_results=dense["vector_results"],
@@ -325,10 +327,12 @@ def test_retrieval_chain_nodes(tmp_path: Path) -> None:
         )
     )
     assert fused["fused_results"]
-    ranked = rerank(_state(retrieval_config=config, fused_results=fused["fused_results"]), runtime)
+    ranked = await rerank(
+        _state(retrieval_config=config, fused_results=fused["fused_results"]), runtime
+    )
     assert ranked["reranked_results"][0]["rerank_score"] is not None
 
-    evaluated = evaluate_retrieval(
+    evaluated = await evaluate_retrieval(
         _state(
             retrieval_config=config,
             question=QUESTION,
@@ -342,10 +346,10 @@ def test_retrieval_chain_nodes(tmp_path: Path) -> None:
     assert evaluated["trace"][-1]["input"]["threshold"] == deps.settings.agent_evidence_threshold
 
 
-def test_rerank_degrades_when_reranker_fails(tmp_path: Path) -> None:
+async def test_rerank_degrades_when_reranker_fails(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, reranker=FakeReranker(error=unavailable()), agent_rerank=True)
     config = {"query": QUESTION, "top_k": 5, "rerank": True}
-    update = rerank(
+    update = await rerank(
         _state(retrieval_config=config, fused_results=[make_hit(1)]),
         _rt(deps),
     )
@@ -353,7 +357,7 @@ def test_rerank_degrades_when_reranker_fails(tmp_path: Path) -> None:
     assert update["reranked_results"] == [make_hit(1)][:5]
 
 
-def test_assemble_generate_validate_and_quality_gate(tmp_path: Path) -> None:
+async def test_assemble_generate_validate_and_quality_gate(tmp_path: Path) -> None:
     chat = FakeChat(answers=["迟到超过30分钟按旷工半天处理 [1]。"])
     deps = make_deps(tmp_path, chat=chat)
     runtime = _rt(deps)
@@ -366,20 +370,20 @@ def test_assemble_generate_validate_and_quality_gate(tmp_path: Path) -> None:
         retry_count=0,
         validation_result={},
     )
-    assembled = assemble_context(state)
+    assembled = await assemble_context(state)
     state.update(assembled)
     assert state["citations"] and state["context"]
-    generated = generate_answer(state, runtime)
+    generated = await generate_answer(state, runtime)
     state.update(generated)
     assert state["answer"] == "迟到超过30分钟按旷工半天处理 [1]。"
     assert generated["trace"][-1]["usage"]["total_tokens"] == 28
-    validated = validate_answer(state, runtime)
+    validated = await validate_answer(state, runtime)
     assert validated["validation_result"]["passed"] is True
     state.update(validated)
-    gate = quality_gate(state)
+    gate = await quality_gate(state)
     assert gate["next_action"] == "finish"
 
-    failed = quality_gate(
+    failed = await quality_gate(
         {
             "validation_result": {"passed": False, "issues": ["missing_citation"]},
             "retry_count": 0,
@@ -388,7 +392,7 @@ def test_assemble_generate_validate_and_quality_gate(tmp_path: Path) -> None:
         }
     )
     assert failed["next_action"] == "regenerate" and failed["retry_count"] == 1
-    fallback = quality_gate(
+    fallback = await quality_gate(
         {
             "validation_result": {"passed": False, "issues": ["missing_citation"]},
             "retry_count": 1,
@@ -401,7 +405,7 @@ def test_assemble_generate_validate_and_quality_gate(tmp_path: Path) -> None:
     )
 
 
-def test_format_response_and_persist_trace(tmp_path: Path) -> None:
+async def test_format_response_and_persist_trace(tmp_path: Path) -> None:
     traces = FakeTraces()
     deps = make_deps(tmp_path, traces=traces)
     state = _state(
@@ -412,7 +416,7 @@ def test_format_response_and_persist_trace(tmp_path: Path) -> None:
         trace_id="t1",
         started_at=0.0,
     )
-    formatted = format_response(state)
+    formatted = await format_response(state)
     response = formatted["response"]
     assert response["citations"] == [{"index": 1, "text": "原文", "title": "制度1"}]
     assert response["degraded"] == ["rerank"]
@@ -421,18 +425,18 @@ def test_format_response_and_persist_trace(tmp_path: Path) -> None:
     assert message.additional_kwargs["citations"] == response["citations"]
 
     state.update(formatted)
-    persisted = persist_trace(state, _rt(deps))
+    persisted = await persist_trace(state, _rt(deps))
     saved_steps = persisted["trace_record"]["steps"]
     assert saved_steps == [*state["trace"], *persisted["trace"]]
     assert saved_steps[-1]["node"] == "persist_trace"
-    no_traces = persist_trace(state, _rt(make_deps(tmp_path)))
+    no_traces = await persist_trace(state, _rt(make_deps(tmp_path)))
     assert "trace_record" not in no_traces
 
 
 # ---- 寒暄与固定回复（AC-5） ----
 
 
-def test_reply_chitchat_single_attempt_and_reset_before_retry(
+async def test_reply_chitchat_single_attempt_and_reset_before_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: list[dict[str, Any]] = []
@@ -441,44 +445,44 @@ def test_reply_chitchat_single_attempt_and_reset_before_retry(
     deps = make_deps(tmp_path, chat=chat)
     runtime = _rt(deps)
 
-    first = reply_chitchat(_state(chitchat_attempt=0, messages=[]), runtime)
+    first = await reply_chitchat(_state(chitchat_attempt=0, messages=[]), runtime)
     assert first["answer"] == "" and first["chitchat_attempt"] == 1
     assert first["trace"][-1]["usage"]["total_tokens"] == 28
     assert events == [{"type": "token", "text": ""}, {"type": "token", "text": ""}]
     assert len(chat.stream_calls) == 1
 
     events.clear()
-    second = reply_chitchat(_state(chitchat_attempt=1, messages=[]), runtime)
+    second = await reply_chitchat(_state(chitchat_attempt=1, messages=[]), runtime)
     assert second["answer"] == "你好，我是制度助手。" and second["chitchat_attempt"] == 2
     assert second["trace"][-1]["usage"]["total_tokens"] == 28
     assert events[0] == {"type": "reset"}
     assert any(e.get("text") for e in events[1:])
 
 
-def test_chitchat_fallback_emits_fallback_text(
+async def test_chitchat_fallback_emits_fallback_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: list[dict[str, Any]] = []
     monkeypatch.setattr(bypass_nodes, "emit", events.append)
-    update = chitchat_fallback(_state(chitchat_attempt=MAX_CHITCHAT_TRIES))
+    update = await chitchat_fallback(_state(chitchat_attempt=MAX_CHITCHAT_TRIES))
     assert update["answer"] == CHITCHAT_FALLBACK
     assert update["citations"] == [] and update["evidence_sufficient"] is False
     assert events == [{"type": "reset"}, {"type": "token", "text": CHITCHAT_FALLBACK}]
     assert update["trace"][-1]["node"] == "chitchat_fallback"
 
     events.clear()
-    chitchat_fallback(_state(chitchat_attempt=0))
+    await chitchat_fallback(_state(chitchat_attempt=0))
     assert events == [{"type": "token", "text": CHITCHAT_FALLBACK}]
 
 
-def test_reply_fixed_variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_reply_fixed_variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[dict[str, Any]] = []
     monkeypatch.setattr(bypass_nodes, "emit", events.append)
-    out = reply_fixed(_state(intent="out_of_scope", fixed_reply="out_of_scope"))
+    out = await reply_fixed(_state(intent="out_of_scope", fixed_reply="out_of_scope"))
     assert out["answer"] and out["fixed_reply"] == "out_of_scope"
-    clarify = reply_fixed(_state(fixed_reply="clarify", evidence_audit={"missing": ["北京"]}))
+    clarify = await reply_fixed(_state(fixed_reply="clarify", evidence_audit={"missing": ["北京"]}))
     assert "北京" in clarify["answer"]
-    no_evidence = reply_fixed(_state(fixed_reply="no_evidence"))
+    no_evidence = await reply_fixed(_state(fixed_reply="no_evidence"))
     assert no_evidence["fixed_reply"] == "no_evidence"
     assert len(events) == 3
 
@@ -526,23 +530,23 @@ def test_after_chitchat_routes_by_answer_and_attempts() -> None:
 # ---- Agentic 节点 ----
 
 
-def test_agentic_decide_finish_and_timeout(tmp_path: Path) -> None:
+async def test_agentic_decide_finish_and_timeout(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, chat=FakeChat(agentic=[{"action": "finish"}]))
     runtime = _rt(deps)
     state = _state(messages=[])
-    update = agentic_decide(state, runtime)
+    update = await agentic_decide(state, runtime)
     assert update["stop_reason"] == STOP_FINISH
     assert update["pending_action"] is None
     assert isinstance(update["deadline_at"], float)
     assert update["iteration"] == 1
     assert update["trace"][-1]["usage"]["total_tokens"] == 16
 
-    expired = agentic_decide({**state, "deadline_at": 0.5, "iteration": 1}, runtime)
+    expired = await agentic_decide({**state, "deadline_at": 0.5, "iteration": 1}, runtime)
     assert expired["stop_reason"] == STOP_TIMEOUT
     assert "usage" not in expired["trace"][-1]
 
 
-def test_agentic_tool_and_audit(tmp_path: Path) -> None:
+async def test_agentic_tool_and_audit(tmp_path: Path) -> None:
     deps = make_deps(tmp_path)
     runtime = _rt(deps)
     action = {
@@ -554,7 +558,7 @@ def test_agentic_tool_and_audit(tmp_path: Path) -> None:
         "title_keywords": [],
         "doc_ids": [],
     }
-    tool_update = agentic_tool(
+    tool_update = await agentic_tool(
         {
             "pending_action": action,
             "hits": [],
@@ -568,7 +572,7 @@ def test_agentic_tool_and_audit(tmp_path: Path) -> None:
     assert tool_update["hits"] and tool_update["observations"]
     assert tool_update["trace"][-1]["node"] == "agentic_tool"
 
-    audit = agentic_audit(
+    audit = await agentic_audit(
         {
             "question": QUESTION,
             "rewritten_query": "",
@@ -583,9 +587,9 @@ def test_agentic_tool_and_audit(tmp_path: Path) -> None:
     assert audit["reranked_results"] == tool_update["hits"]
 
 
-def test_agentic_decide_degrades_on_model_error(tmp_path: Path) -> None:
+async def test_agentic_decide_degrades_on_model_error(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, chat=RaisingChat(AGENTIC_SYSTEM, unavailable()))
-    update = agentic_decide(_state(messages=[]), _rt(deps))
+    update = await agentic_decide(_state(messages=[]), _rt(deps))
     assert update["trace"][-1]["status"] == "degraded"
     assert "Agentic 决策失败" in update["trace"][-1]["reason"]
 
@@ -623,17 +627,17 @@ def test_validate_plan_accepts_duplicate_and_auto_colliding_action_ids() -> None
 # ---- Adaptive 节点 ----
 
 
-def test_adaptive_prepare_assigns_original_order_and_overwrites_round() -> None:
+async def test_adaptive_prepare_assigns_original_order_and_overwrites_round() -> None:
     actions = [
         {"id": "custom-a", "type": "search_passages", "query": "a"},
         {"id": "custom-b", "type": "search_passages", "query": "b"},
         {"id": "custom-c", "type": "search_passages", "query": "c"},
     ]
-    update = adaptive_prepare({"actions": actions, "retry_lane_ids": ["custom-c"]})
+    update = await adaptive_prepare({"actions": actions, "retry_lane_ids": ["custom-c"]})
     assert update["pending_tasks"] == [{"order": 2, "action": actions[2]}]
     assert isinstance(update["round_lanes"], Overwrite)
     assert update["round_lanes"].value == []
-    full = adaptive_prepare({"actions": actions, "retry_lane_ids": []})
+    full = await adaptive_prepare({"actions": actions, "retry_lane_ids": []})
     assert [task["order"] for task in full["pending_tasks"]] == [0, 1, 2]
 
 
@@ -648,13 +652,13 @@ def test_dispatch_adaptive_actions_builds_sends() -> None:
     assert after_adaptive_evaluate({"next_action": "continue"}) == END
 
 
-def test_adaptive_run_action_degrades_with_fixed_lane_shape(
+async def test_adaptive_run_action_degrades_with_fixed_lane_shape(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     deps = make_deps(tmp_path)
     runtime = _rt(deps)
 
-    def boom(deps, action, *, category, top_k):
+    async def boom(deps, action, *, category, top_k):
         return {
             "ok": False,
             "hits": [],
@@ -663,9 +667,11 @@ def test_adaptive_run_action_degrades_with_fixed_lane_shape(
             "retryable": True,
         }
 
-    monkeypatch.setattr(adaptive_nodes, "run_action", boom)
+    monkeypatch.setattr(adaptive_nodes, "aexecute_action", boom)
     action = {"id": "lane-1", "type": "search_passages", "query": "坏查询"}
-    update = adaptive_run_action({"task": {"order": 0, "action": action}, "category": ""}, runtime)
+    update = await adaptive_run_action(
+        {"task": {"order": 0, "action": action}, "category": ""}, runtime
+    )
     assert update["round_lanes"] == [
         {
             "order": 0,
@@ -681,22 +687,22 @@ def test_adaptive_run_action_degrades_with_fixed_lane_shape(
     assert record["node"] == "adaptive_run_action" and record["status"] == "degraded"
     assert record["reason"] == "动作 lane-1(search_passages) 执行失败：tool_execution_error"
 
-    def interrupt(deps, action, *, category, top_k):
+    async def interrupt(deps, action, *, category, top_k):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(adaptive_nodes, "run_action", interrupt)
+    monkeypatch.setattr(adaptive_nodes, "aexecute_action", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        adaptive_run_action({"task": {"order": 0, "action": action}, "category": ""}, runtime)
+        await adaptive_run_action({"task": {"order": 0, "action": action}, "category": ""}, runtime)
 
 
-def test_adaptive_merge_overrides_by_id_orders_and_dedupes() -> None:
+async def test_adaptive_merge_overrides_by_id_orders_and_dedupes() -> None:
     actions = [
         {"id": "custom-b", "type": "search_passages", "query": "b"},
         {"id": "custom-a", "type": "search_passages", "query": "a"},
     ]
     hit_b = make_hit(2)
     hit_a = make_hit(1)
-    merged = adaptive_merge(
+    merged = await adaptive_merge(
         {
             "actions": actions,
             "lanes": [
@@ -714,7 +720,7 @@ def test_adaptive_merge_overrides_by_id_orders_and_dedupes() -> None:
         hit_a["chunk_id"],
     ]
 
-    overridden = adaptive_merge(
+    overridden = await adaptive_merge(
         {
             "actions": actions[:1],
             "lanes": [{"order": 0, "id": "custom-b", "ok": True, "hits": [hit_b]}],
@@ -725,7 +731,7 @@ def test_adaptive_merge_overrides_by_id_orders_and_dedupes() -> None:
     assert overridden["reranked_results"] == []
 
 
-def test_adaptive_merge_preserves_positions_for_duplicate_action_ids() -> None:
+async def test_adaptive_merge_preserves_positions_for_duplicate_action_ids() -> None:
     actions = [
         {"id": "same", "type": "search_passages", "query": "q-first"},
         {"id": "other", "type": "search_passages", "query": "q-other"},
@@ -733,7 +739,7 @@ def test_adaptive_merge_preserves_positions_for_duplicate_action_ids() -> None:
     ]
     hit2 = make_hit(2)
     hit3 = make_hit(3)
-    merged = adaptive_merge(
+    merged = await adaptive_merge(
         {
             "actions": actions,
             "lanes": [],
@@ -751,7 +757,7 @@ def test_adaptive_merge_preserves_positions_for_duplicate_action_ids() -> None:
         hit2["chunk_id"],
     ]
 
-    overridden = adaptive_merge(
+    overridden = await adaptive_merge(
         {
             "actions": actions,
             "lanes": [
@@ -767,11 +773,11 @@ def test_adaptive_merge_preserves_positions_for_duplicate_action_ids() -> None:
     assert [hit["chunk_id"] for hit in overridden["reranked_results"]] == [hit2["chunk_id"]]
 
 
-def test_adaptive_evaluate_retry_and_refuse(tmp_path: Path) -> None:
+async def test_adaptive_evaluate_retry_and_refuse(tmp_path: Path) -> None:
     deps = make_deps(tmp_path)
     runtime = _rt(deps)
     actions = [{"id": "a1", "type": "search_passages", "query": QUESTION}]
-    retry = adaptive_evaluate(
+    retry = await adaptive_evaluate(
         {
             "question": QUESTION,
             "rewritten_query": "",
@@ -795,7 +801,7 @@ def test_adaptive_evaluate_retry_and_refuse(tmp_path: Path) -> None:
     assert retry["next_action"] == "retry_missing"
     assert retry["retry_lane_ids"] == ["a1"] and retry["adaptive_retry"] == 1
 
-    refused = adaptive_evaluate(
+    refused = await adaptive_evaluate(
         {
             "question": QUESTION,
             "rewritten_query": "",

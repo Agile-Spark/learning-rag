@@ -6,10 +6,12 @@ frontend 前端的 Vite 代理会去掉 /api 前缀，所以同一组路由同�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
-from collections.abc import Callable
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
@@ -27,6 +29,7 @@ from api.admin.routers import assert_routes_classified, include_business_routers
 from api.admin.security import LoginLimiter
 from api.admin.workers import spawn_ingestion_worker
 from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
+from rag_agent.agent.checkpoints import aopen_checkpointer
 from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, Settings, load_settings
@@ -86,7 +89,7 @@ def create_app(
     chat_factory: Callable[[Settings], ChatClient] | None = None,
     rewrite_chat_factory: Callable[[Settings], ChatClient] | None = None,
     reranker_factory: Callable[[Settings], RerankClient] | None = None,
-    agent_factory: Callable[[AgentDeps], AgentRuntime] | None = None,
+    agent_factory: Callable[[AgentDeps], AgentRuntime | Awaitable[AgentRuntime]] | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -104,16 +107,21 @@ def create_app(
             jobs.recover_stale(store)
         finally:
             conn.close()
-        db_pool = None
-        lease_keeper: LeaseKeeper | None = None
-        vector_store = None
-        try:
+        async with AsyncExitStack() as resources:
+            vector_store = None
+
+            async def close_vector_store() -> None:
+                if vector_store is not None:
+                    await vector_store.close()
+
+            resources.push_async_callback(close_vector_store)
             db_pool = open_db_pool(
                 loaded.database_url,
                 max_size=loaded.db_pool_max_size,
                 timeout=loaded.db_pool_timeout_seconds,
             )
             app.state.db_pool = db_pool
+            resources.callback(db_pool.close)
             recovered = ChatSessionService(
                 loaded.database_url,
                 loaded.schema,
@@ -121,6 +129,26 @@ def create_app(
                 pool=db_pool,
             ).recover_stale()
             logger.info("启动时回收过期会话租约 %d 条", recovered)
+            checkpoint_pool, checkpointer = await aopen_checkpointer(
+                loaded.database_url,
+                loaded.schema,
+                max_size=loaded.checkpoint_pool_max_size,
+                timeout=loaded.checkpoint_pool_timeout_seconds,
+            )
+            app.state.checkpoint_pool = checkpoint_pool
+            app.state.checkpointer = checkpointer
+            resources.push_async_callback(checkpoint_pool.close)
+            search_executor = ThreadPoolExecutor(
+                max_workers=loaded.search_executor_max_workers, thread_name_prefix="nexa-search"
+            )
+            app.state.search_executor = search_executor
+            resources.callback(search_executor.shutdown, wait=True)
+            app.state.chat_semaphore = asyncio.Semaphore(loaded.chat_max_active_graphs)
+            chat_cleanup_tasks: set[asyncio.Task[None]] = set()
+            app.state.chat_cleanup_tasks = chat_cleanup_tasks
+            app.state.agent_lock = asyncio.Lock()
+            app.state.agent = None
+            app.state.search = None
             lease_keeper = LeaseKeeper(
                 loaded.database_url,
                 loaded.schema,
@@ -129,26 +157,23 @@ def create_app(
                 lease_max_seconds=loaded.chat_session_lease_max_seconds,
             )
             app.state.lease_keeper = lease_keeper
+
+            async def close_agent() -> None:
+                if app.state.agent is not None:
+                    await app.state.agent.aclose()
+
+            resources.push_async_callback(close_agent)
+            resources.callback(lease_keeper.stop)
             lease_keeper.start()
             vector_store = build_vector_store(
                 loaded.database_url, loaded.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
             )
             app.state.vector_store = vector_store
-            yield
-        finally:
             try:
-                if lease_keeper is not None:
-                    lease_keeper.stop()
-                if app.state.agent is not None:
-                    app.state.agent.close()
-                pool = getattr(app.state, "checkpoint_pool", None)
-                if pool is not None:
-                    pool.close()
-                if vector_store is not None:
-                    await vector_store.close()
+                yield
             finally:
-                if db_pool is not None:
-                    db_pool.close()
+                if chat_cleanup_tasks:
+                    await asyncio.gather(*chat_cleanup_tasks, return_exceptions=True)
 
     docs = _docs_enabled(settings)
     app = FastAPI(
@@ -172,7 +197,6 @@ def create_app(
     app.state.reranker_factory = reranker_factory or default_reranker
     app.state.agent_factory = agent_factory or default_agent
     app.state.agent = None
-    app.state.agent_lock = threading.Lock()
     app.state.clock = SystemClock()
     app.state.login_limiter = LoginLimiter()
     app.state.checkpointer = None

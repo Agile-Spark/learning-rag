@@ -105,16 +105,16 @@ def _agentic_input(**overrides: Any) -> dict[str, Any]:
     return state
 
 
-def _run_agentic(deps: Any, state: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _run_agentic(deps: Any, state: dict[str, Any] | None = None) -> dict[str, Any]:
     graph = build_agentic_graph()
-    return graph.invoke(
+    return await graph.ainvoke(
         state or _agentic_input(),
         context=deps,
         config={"recursion_limit": RECURSION_LIMIT},
     )
 
 
-def _run_adaptive(
+async def _run_adaptive(
     deps: Any,
     actions: list[dict[str, Any]],
     *,
@@ -133,7 +133,7 @@ def _run_adaptive(
         "actions": actions,
     }
     merged_config = {"recursion_limit": RECURSION_LIMIT, **(config or {})}
-    return graph.invoke(state, context=deps, config=merged_config)
+    return await graph.ainvoke(state, context=deps, config=merged_config)
 
 
 def _nodes(output: dict[str, Any]) -> list[str]:
@@ -162,10 +162,10 @@ def _stable_output(output: dict[str, Any]) -> dict[str, Any]:
 # ---- Agentic 子图 ----
 
 
-def test_agentic_finish_path_records_decide_and_audit(tmp_path: Path) -> None:
+async def test_agentic_finish_path_records_decide_and_audit(tmp_path: Path) -> None:
     chat = FakeChat(agentic=[{"action": "finish"}])
     deps = make_deps(tmp_path, chat=chat)
-    output = _run_agentic(deps)
+    output = await _run_agentic(deps)
 
     assert _nodes(output) == ["agentic_decide", "agentic_audit"]
     assert _decide_stops(output) == [STOP_FINISH]
@@ -177,7 +177,7 @@ def test_agentic_finish_path_records_decide_and_audit(tmp_path: Path) -> None:
     assert len(chat.complete_calls) == 1
 
 
-def test_agentic_multi_round_usage_sums_all_model_calls(tmp_path: Path) -> None:
+async def test_agentic_multi_round_usage_sums_all_model_calls(tmp_path: Path) -> None:
     hits = [_hit("doc1:0"), _hit("doc1:0"), _hit("doc2:0")]
     search = ScriptedSearch(script={"考勤审批": [hits]})
     chat = FakeChat(
@@ -187,7 +187,7 @@ def test_agentic_multi_round_usage_sums_all_model_calls(tmp_path: Path) -> None:
         ]
     )
     deps = make_deps(tmp_path, chat=chat, search=search)
-    output = _run_agentic(deps)
+    output = await _run_agentic(deps)
 
     assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_decide", "agentic_audit"]
     decides = [r for r in output["trace"] if r["node"] == "agentic_decide"]
@@ -200,14 +200,14 @@ def test_agentic_multi_round_usage_sums_all_model_calls(tmp_path: Path) -> None:
     assert output["next_action"] == "continue" and output["evidence_sufficient"] is True
 
 
-def test_agentic_iteration_budget_exhausted(tmp_path: Path) -> None:
+async def test_agentic_iteration_budget_exhausted(tmp_path: Path) -> None:
     decisions = [
         {"action": "tool", "name": "search_passages", "query": f"查询{i}"} for i in range(5)
     ]
     search = ScriptedSearch(default=[_hit("doc1:0")])
     chat = FakeChat(agentic=decisions)
     deps = make_deps(tmp_path, chat=chat, search=search)
-    output = _run_agentic(deps)
+    output = await _run_agentic(deps)
 
     nodes = _nodes(output)
     assert nodes.count("agentic_decide") == 6
@@ -218,7 +218,7 @@ def test_agentic_iteration_budget_exhausted(tmp_path: Path) -> None:
     assert len(chat.complete_calls) == 5 and len(search.calls) == 5
 
 
-def test_agentic_tool_budget_exhausted(tmp_path: Path, monkeypatch: Any) -> None:
+async def test_agentic_tool_budget_exhausted(tmp_path: Path, monkeypatch: Any) -> None:
     monkeypatch.setattr(agentic_nodes, "MAX_AGENTIC_TOOLS", 1)
     search = ScriptedSearch(default=[_hit("doc1:0")])
     chat = FakeChat(
@@ -228,7 +228,7 @@ def test_agentic_tool_budget_exhausted(tmp_path: Path, monkeypatch: Any) -> None
         ]
     )
     deps = make_deps(tmp_path, chat=chat, search=search)
-    output = _run_agentic(deps)
+    output = await _run_agentic(deps)
 
     assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_decide", "agentic_audit"]
     assert _decide_stops(output) == ["", STOP_MAX_TOOLS]
@@ -236,12 +236,12 @@ def test_agentic_tool_budget_exhausted(tmp_path: Path, monkeypatch: Any) -> None
     assert search.calls == ["查询1"] and len(chat.complete_calls) == 2
 
 
-def test_agentic_consecutive_duplicate_actions(tmp_path: Path) -> None:
+async def test_agentic_consecutive_duplicate_actions(tmp_path: Path) -> None:
     duplicate = {"action": "tool", "name": "search_passages", "query": "重复查询"}
     search = ScriptedSearch(default=[_hit("doc1:0")])
     chat = FakeChat(agentic=[duplicate, duplicate, duplicate])
     deps = make_deps(tmp_path, chat=chat, search=search)
-    output = _run_agentic(deps)
+    output = await _run_agentic(deps)
 
     assert _nodes(output) == [
         "agentic_decide",
@@ -255,9 +255,9 @@ def test_agentic_consecutive_duplicate_actions(tmp_path: Path) -> None:
     assert search.calls == ["重复查询"] and len(chat.complete_calls) == 3
 
 
-def test_agentic_model_error_degrades_and_still_audits(tmp_path: Path) -> None:
+async def test_agentic_model_error_degrades_and_still_audits(tmp_path: Path) -> None:
     deps = make_deps(tmp_path, chat=AgenticErrorChat())
-    output = _run_agentic(deps)
+    output = await _run_agentic(deps)
 
     assert _nodes(output) == ["agentic_decide", "agentic_audit"]
     decide = output["trace"][0]
@@ -266,7 +266,9 @@ def test_agentic_model_error_degrades_and_still_audits(tmp_path: Path) -> None:
     assert output["next_action"] == "refuse"
 
 
-def test_agentic_wall_clock_timeout_uses_deadline_at(tmp_path: Path, monkeypatch: Any) -> None:
+async def test_agentic_wall_clock_timeout_uses_deadline_at(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     class FakeClock:
         def __init__(self) -> None:
             self.calls = 0
@@ -279,7 +281,7 @@ def test_agentic_wall_clock_timeout_uses_deadline_at(tmp_path: Path, monkeypatch
     search = ScriptedSearch(default=[_hit("doc1:0")])
     chat = FakeChat(agentic=[{"action": "tool", "name": "search_passages", "query": "查询1"}])
     deps = make_deps(tmp_path, chat=chat, search=search)
-    output = _run_agentic(deps)
+    output = await _run_agentic(deps)
 
     assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_audit"]
     assert _decide_stops(output) == [""]
@@ -296,14 +298,16 @@ def test_agentic_wall_clock_timeout_uses_deadline_at(tmp_path: Path, monkeypatch
         (ValueError, ["q1"], "invalid_action_params"),
     ],
 )
-def test_agentic_tool_failure_circuit_breaker(tmp_path, failure, expected_queries, code) -> None:
+async def test_agentic_tool_failure_circuit_breaker(
+    tmp_path, failure, expected_queries, code
+) -> None:
     secret = "SELECT private FROM vault; postgresql://u:SECRET@example.invalid/db"
     queries = ["q1", "q2", "q3"]
     search = ScriptedSearch(script={query: [failure(secret)] for query in queries})
     chat = FakeChat(
         agentic=[{"action": "tool", "name": "search_passages", "query": q} for q in queries]
     )
-    output = _run_agentic(make_deps(tmp_path, chat=chat, search=search))
+    output = await _run_agentic(make_deps(tmp_path, chat=chat, search=search))
     assert search.calls == expected_queries
     assert _nodes(output) == ["agentic_decide", "agentic_tool"] * len(expected_queries) + [
         "agentic_audit"
@@ -331,17 +335,18 @@ def test_agentic_tool_failure_circuit_breaker(tmp_path, failure, expected_querie
     ],
 )
 @pytest.mark.parametrize("mode", ["agentic", "adaptive"])
-def test_malformed_model_action_is_rejected_in_subgraph(tmp_path, monkeypatch, params, mode):
+async def test_malformed_model_action_is_rejected_in_subgraph(tmp_path, monkeypatch, params, mode):
     executed = []
-    monkeypatch.setattr(
-        action_tools,
-        "run_action",
-        lambda *args, **kwargs: executed.append(args) or {"hits": []},
-    )
+
+    async def run(*args, **kwargs):
+        executed.append(args)
+        return {"hits": []}
+
+    monkeypatch.setattr(action_tools, "arun_action", run)
     fields = {"query": QUESTION, **params}
     if mode == "agentic":
         chat = FakeChat(agentic=[{"action": "tool", "name": "search_passages", **fields}])
-        output = _run_agentic(make_deps(tmp_path, chat=chat))
+        output = await _run_agentic(make_deps(tmp_path, chat=chat))
         assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_audit"]
         assert len(chat.complete_calls) == 1
         assert output["fixed_reply"] == "tool_unavailable"
@@ -354,21 +359,23 @@ def test_malformed_model_action_is_rejected_in_subgraph(tmp_path, monkeypatch, p
             rewritten="",
             category="",
         )
-        output = _run_adaptive(make_deps(tmp_path), plan["actions"])
+        output = await _run_adaptive(make_deps(tmp_path), plan["actions"])
         steps = [step for step in output["trace"] if step["node"] == "adaptive_run_action"]
         assert steps
         assert all(step["summary"]["error"] == "invalid_action_params" for step in steps)
     assert executed == []
 
 
-def test_agentic_success_resets_failure_count_and_does_not_expose_tool_exception(tmp_path) -> None:
+async def test_agentic_success_resets_failure_count_and_does_not_expose_tool_exception(
+    tmp_path,
+) -> None:
     secret = "SELECT private FROM vault; postgresql://u:SECRET@example.invalid/db"
     search = ScriptedSearch(script={"q": [ConnectionError(secret), [], ConnectionError(secret)]})
     runtime = Runtime(context=make_deps(tmp_path, search=search))
     state = _agentic_input()
     for count in [1, 0, 1]:
         state["pending_action"] = {"type": "search_passages", "query": "q"}
-        state.update(agentic_nodes.agentic_tool(state, runtime))
+        state.update(await agentic_nodes.agentic_tool(state, runtime))
         assert state["consecutive_tool_failures"] == count
         assert state["stop_reason"] == ""
     assert state["tool_successes"] == 1
@@ -393,7 +400,7 @@ def test_agentic_success_resets_failure_count_and_does_not_expose_tool_exception
         (True, False, "sufficient", "answer", None, False),
     ],
 )
-def test_agentic_audit_preserves_priority_and_evidence(
+async def test_agentic_audit_preserves_priority_and_evidence(
     tmp_path, monkeypatch, with_hits, with_errors, verdict, action, fixed, partial
 ) -> None:
     hits = [_hit("doc:1")] if with_hits else []
@@ -410,7 +417,7 @@ def test_agentic_audit_preserves_priority_and_evidence(
         },
     )
     state = _agentic_input(hits=hits, tool_errors=errors, tool_successes=1)
-    result = agentic_nodes.agentic_audit(state, Runtime(context=make_deps(tmp_path)))
+    result = await agentic_nodes.agentic_audit(state, Runtime(context=make_deps(tmp_path)))
     assert result["reranked_results"] == hits
     assert result["next_action"] == action
     assert result.get("fixed_reply") == fixed
@@ -423,7 +430,7 @@ def test_agentic_audit_preserves_priority_and_evidence(
 # ---- Adaptive 子图 ----
 
 
-def test_adaptive_merges_in_action_order_when_completed_out_of_order(tmp_path: Path) -> None:
+async def test_adaptive_merges_in_action_order_when_completed_out_of_order(tmp_path: Path) -> None:
     actions = [{"id": f"id{i}", "type": "search_passages", "query": f"q{i}"} for i in (1, 2, 3)]
     search = ScriptedSearch(
         script={
@@ -434,7 +441,7 @@ def test_adaptive_merges_in_action_order_when_completed_out_of_order(tmp_path: P
         delays={"q1": 0.12, "q2": 0.06, "q3": 0.01},
     )
     deps = make_deps(tmp_path, search=search)
-    output = _run_adaptive(deps, actions, config={"max_concurrency": 4})
+    output = await _run_adaptive(deps, actions, config={"max_concurrency": 4})
 
     assert search.completed == ["q3", "q2", "q1"]
     assert [hit["chunk_id"] for hit in output["reranked_results"]] == ["c1:0", "c2:0", "c3:0"]
@@ -444,7 +451,7 @@ def test_adaptive_merges_in_action_order_when_completed_out_of_order(tmp_path: P
     assert output["evidence_sufficient"] is True and output["partial"] is False
 
 
-def test_adaptive_duplicate_action_ids_merge_by_latest_lane_keeping_positions(
+async def test_adaptive_duplicate_action_ids_merge_by_latest_lane_keeping_positions(
     tmp_path: Path,
 ) -> None:
     actions = [
@@ -463,7 +470,7 @@ def test_adaptive_duplicate_action_ids_merge_by_latest_lane_keeping_positions(
         delays={"q-first": 0.06, "q-other": 0.03},
     )
     deps = make_deps(tmp_path, search=search)
-    output = _run_adaptive(deps, actions, config={"max_concurrency": 4})
+    output = await _run_adaptive(deps, actions, config={"max_concurrency": 4})
 
     assert [hit["chunk_id"] for hit in output["reranked_results"]] == [
         hit3["chunk_id"],
@@ -474,14 +481,16 @@ def test_adaptive_duplicate_action_ids_merge_by_latest_lane_keeping_positions(
     assert [r["summary"]["order"] for r in run_records] == [0, 1, 2]
 
 
-def test_adaptive_supports_custom_action_id_and_retries_only_missing_lane(tmp_path: Path) -> None:
+async def test_adaptive_supports_custom_action_id_and_retries_only_missing_lane(
+    tmp_path: Path,
+) -> None:
     actions = [
         {"id": "custom-x", "type": "search_passages", "query": "q1"},
         {"id": "custom-y", "type": "search_passages", "query": "q2"},
     ]
     search = ScriptedSearch(script={"q1": [[_hit("c1:0")]], "q2": [[], [_hit("c2:0")]]})
     deps = make_deps(tmp_path, search=search)
-    output = _run_adaptive(deps, actions, config={"max_concurrency": 4})
+    output = await _run_adaptive(deps, actions, config={"max_concurrency": 4})
 
     assert [hit["chunk_id"] for hit in output["reranked_results"]] == ["c1:0", "c2:0"]
     assert search.calls.count("q1") == 1 and search.calls.count("q2") == 2
@@ -492,7 +501,7 @@ def test_adaptive_supports_custom_action_id_and_retries_only_missing_lane(tmp_pa
     assert output["partial"] is False and output["evidence_sufficient"] is True
 
 
-def test_adaptive_retry_failure_keeps_degraded_lane_and_marks_partial(tmp_path: Path) -> None:
+async def test_adaptive_retry_failure_keeps_degraded_lane_and_marks_partial(tmp_path: Path) -> None:
     actions = [
         {"id": "good", "type": "search_passages", "query": "q-good"},
         {"id": "bad", "type": "search_passages", "query": "q-bad"},
@@ -504,7 +513,7 @@ def test_adaptive_retry_failure_keeps_degraded_lane_and_marks_partial(tmp_path: 
         }
     )
     deps = make_deps(tmp_path, search=search)
-    output = _run_adaptive(deps, actions, config={"max_concurrency": 4})
+    output = await _run_adaptive(deps, actions, config={"max_concurrency": 4})
 
     bad_records = [
         r
@@ -521,7 +530,9 @@ def test_adaptive_retry_failure_keeps_degraded_lane_and_marks_partial(tmp_path: 
     assert search.calls.count("q-good") == 1 and search.calls.count("q-bad") == 2
 
 
-def test_adaptive_single_lane_exception_degrades_without_breaking_others(tmp_path: Path) -> None:
+async def test_adaptive_single_lane_exception_degrades_without_breaking_others(
+    tmp_path: Path,
+) -> None:
     actions = [
         {"id": "bad", "type": "search_passages", "query": "q-bad"},
         {"id": "good", "type": "search_passages", "query": "q-good"},
@@ -534,7 +545,7 @@ def test_adaptive_single_lane_exception_degrades_without_breaking_others(tmp_pat
         }
     )
     deps = make_deps(tmp_path, search=search)
-    output = _run_adaptive(deps, actions, config={"max_concurrency": 4})
+    output = await _run_adaptive(deps, actions, config={"max_concurrency": 4})
 
     bad_records = [
         r
@@ -562,7 +573,9 @@ def test_adaptive_single_lane_exception_degrades_without_breaking_others(tmp_pat
     assert search.calls.count("q-good") == 1 and search.calls.count("q-bad") == 2
 
 
-def test_adaptive_reranked_results_dedupe_by_chunk_id_preserving_order(tmp_path: Path) -> None:
+async def test_adaptive_reranked_results_dedupe_by_chunk_id_preserving_order(
+    tmp_path: Path,
+) -> None:
     actions = [
         {"id": "a1", "type": "search_passages", "query": "q1"},
         {"id": "a2", "type": "search_passages", "query": "q2"},
@@ -574,30 +587,30 @@ def test_adaptive_reranked_results_dedupe_by_chunk_id_preserving_order(tmp_path:
         }
     )
     deps = make_deps(tmp_path, search=search)
-    output = _run_adaptive(deps, actions, config={"max_concurrency": 4})
+    output = await _run_adaptive(deps, actions, config={"max_concurrency": 4})
 
     assert [hit["chunk_id"] for hit in output["reranked_results"]] == ["c1:0", "c2:0", "c3:0"]
 
 
-def test_adaptive_concurrency_peak_within_limit(tmp_path: Path) -> None:
+async def test_adaptive_concurrency_peak_within_limit(tmp_path: Path) -> None:
     actions = [{"id": f"id{i}", "type": "search_passages", "query": f"q{i}"} for i in range(6)]
     delays = {f"q{i}": 0.15 for i in range(6)}
     search = ScriptedSearch(default=[_hit("c1:0")], delays=delays)
     deps = make_deps(tmp_path, search=search)
-    _run_adaptive(deps, actions, config={"max_concurrency": GRAPH_MAX_CONCURRENCY})
+    await _run_adaptive(deps, actions, config={"max_concurrency": GRAPH_MAX_CONCURRENCY})
 
     assert GRAPH_MAX_CONCURRENCY == 4
     assert 1 < search.peak <= 4
 
 
-def test_adaptive_repeated_runs_are_deterministic(tmp_path: Path) -> None:
+async def test_adaptive_repeated_runs_are_deterministic(tmp_path: Path) -> None:
     actions = [
         {"id": "custom-a", "type": "search_passages", "query": "q1"},
         {"id": "custom-b", "type": "search_passages", "query": "q2"},
         {"id": "custom-c", "type": "search_passages", "query": "q3"},
     ]
 
-    def run_once() -> dict[str, Any]:
+    async def run_once() -> dict[str, Any]:
         search = ScriptedSearch(
             script={
                 "q1": [[_hit("c1:0"), _hit("shared:0")]],
@@ -607,9 +620,9 @@ def test_adaptive_repeated_runs_are_deterministic(tmp_path: Path) -> None:
             delays={"q1": 0.03, "q2": 0.02, "q3": 0.01},
         )
         deps = make_deps(tmp_path, search=search)
-        return _stable_output(_run_adaptive(deps, actions, config={"max_concurrency": 4}))
+        return _stable_output(await _run_adaptive(deps, actions, config={"max_concurrency": 4}))
 
-    outputs = [run_once() for _ in range(20)]
+    outputs = [await run_once() for _ in range(20)]
     first = outputs[0]
     assert [hit["chunk_id"] for hit in first["reranked_results"]] == [
         "c1:0",

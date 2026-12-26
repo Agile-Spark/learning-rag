@@ -4,10 +4,10 @@ from rag_agent.evaluation.branch_baseline import (
     BRANCHES,
     BaselineRow,
     BranchForcedChat,
+    arun_branch,
     build_manifest,
     compare_manifests,
     render_baseline_report,
-    run_branch,
 )
 from rag_agent.evaluation.fact_report import (
     merge_before_summary,
@@ -15,10 +15,10 @@ from rag_agent.evaluation.fact_report import (
     write_mode_report,
 )
 from rag_agent.evaluation.fact_runtime import (
+    arun_sample,
     build_offline_runtime,
     evidence_hits,
     offline_settings,
-    run_sample,
 )
 from rag_agent.evaluation.fact_samples import EvidenceItem, Expected, FactSample, load_fact_samples
 from rag_agent.evaluation.fact_verdict import is_safe_delivery, judge_verdict
@@ -61,8 +61,8 @@ __all__ = [
     "refused",
     "render_baseline_report",
     "render_mode_report",
-    "run_branch",
-    "run_sample",
+    "arun_branch",
+    "arun_sample",
     "score_ragas_metric",
     "validation_passed",
     "write_mode_report",

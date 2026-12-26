@@ -23,10 +23,6 @@ _fallback_lock = Lock()
 
 
 class RerankClient(Protocol):
-    def rerank(
-        self, query: str, documents: list[str], top_n: int | None = None
-    ) -> list[RerankHit]: ...
-
     async def arerank(
         self, query: str, documents: list[str], top_n: int | None = None
     ) -> list[RerankHit]: ...

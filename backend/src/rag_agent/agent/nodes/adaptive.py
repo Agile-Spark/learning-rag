@@ -15,7 +15,7 @@ from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.evidence import score_hits
 from rag_agent.agent.evidence_audit import audit_evidence, documents_mode, key_conditions
 from rag_agent.agent.planning.types import MAX_ADAPTIVE_RETRIES, TOP_K
-from rag_agent.agent.tools.actions import execute_action
+from rag_agent.agent.tools.actions import aexecute_action
 from rag_agent.agent.tracing import degraded, traced
 
 if TYPE_CHECKING:
@@ -29,9 +29,6 @@ def _lane_ok(lane: dict[str, Any], *, query: str, threshold: float) -> bool:
     return sufficient
 
 
-run_action = execute_action
-
-
 @traced(
     "adaptive_prepare",
     lambda u: {"tasks": len(u.get("pending_tasks") or [])},
@@ -40,7 +37,7 @@ run_action = execute_action
         "retry_ids": s.get("retry_lane_ids") or [],
     },
 )
-def adaptive_prepare(state: AdaptiveState) -> dict[str, Any]:
+async def adaptive_prepare(state: AdaptiveState) -> dict[str, Any]:
     actions = list(state.get("actions") or [])
     retry_ids = set(state.get("retry_lane_ids") or [])
     pending = [
@@ -81,7 +78,7 @@ def _action_summary(update: dict[str, Any]) -> dict[str, Any]:
     _action_summary,
     inputs=_action_input,
 )
-def adaptive_run_action(state: dict[str, Any], runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def adaptive_run_action(state: dict[str, Any], runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     task = dict(state.get("task") or {})
     action = dict(task.get("action") or {})
@@ -95,7 +92,7 @@ def adaptive_run_action(state: dict[str, Any], runtime: Runtime[AgentDeps]) -> d
         "ok": False,
         "hits": [],
     }
-    result = run_action(deps, action, category=category, top_k=TOP_K)
+    result = await aexecute_action(deps, action, category=category, top_k=TOP_K)
     if result.get("error_code"):
         lane["error"] = result["error_code"]
         reason = (
@@ -119,7 +116,7 @@ def adaptive_run_action(state: dict[str, Any], runtime: Runtime[AgentDeps]) -> d
         "round_lanes": len(s.get("round_lanes") or []),
     },
 )
-def adaptive_merge(state: AdaptiveState) -> dict[str, Any]:
+async def adaptive_merge(state: AdaptiveState) -> dict[str, Any]:
     actions = list(state.get("actions") or [])
     merged: dict[str, dict[str, Any]] = {lane["id"]: lane for lane in state.get("lanes") or []}
     for lane in state.get("round_lanes") or []:
@@ -167,7 +164,7 @@ def _evaluate_summary(update: dict[str, Any]) -> dict[str, Any]:
     _evaluate_summary,
     inputs=lambda s: {"lanes": len(s.get("lanes") or []), "retry": s.get("adaptive_retry", 0)},
 )
-def adaptive_evaluate(state: AdaptiveState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def adaptive_evaluate(state: AdaptiveState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     query = state.get("rewritten_query") or state.get("question", "")
     threshold = deps.settings.agent_evidence_threshold

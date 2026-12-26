@@ -12,45 +12,14 @@ from rag_agent.agent.tools.documents import (
     alist_documents,
     aresolve_titles,
     documents_as_hits,
-    list_documents,
-    resolve_titles,
 )
-from rag_agent.agent.tools.filters import aallowed_doc_ids, allowed_doc_ids
-from rag_agent.agent.tools.passages import asearch_passages, search_passages
+from rag_agent.agent.tools.filters import aallowed_doc_ids
+from rag_agent.agent.tools.passages import asearch_passages
 from rag_agent.model_gateway.exceptions import (
     ModelGatewayError,
     ModelNotRegisteredError,
     ModelRequestError,
 )
-
-
-def run_action(
-    deps: AgentDeps, action: dict[str, Any], *, category: str, top_k: int = TOP_K
-) -> dict[str, Any]:
-    action_type = action.get("type")
-    scope = category or str(action.get("category") or "")
-    if action_type == "list_documents":
-        docs = list_documents(
-            deps,
-            category=scope,
-            title_keywords=list(action.get("title_keywords") or []),
-        )
-        hits = documents_as_hits(docs)
-        return {"ok": bool(hits), "hits": hits, "documents": docs}
-
-    query = str(action.get("query") or "")
-    requested = list(action.get("doc_ids") or [])
-    if action_type == "search_in_docs":
-        titles = list(action.get("titles") or [])
-        requested = requested or resolve_titles(deps, titles, category=scope)
-        allowed = allowed_doc_ids(deps, category=scope, requested=requested or None)
-        if not allowed:
-            return {"ok": False, "hits": [], "documents": []}
-        hits = search_passages(deps, query, top_k=top_k, category=scope, doc_ids=allowed)
-        return {"ok": bool(hits), "hits": hits, "documents": []}
-
-    hits = search_passages(deps, query, top_k=top_k, category=scope, doc_ids=requested or None)
-    return {"ok": bool(hits), "hits": hits, "documents": []}
 
 
 async def arun_action(
@@ -135,22 +104,10 @@ def _action_result(
     }
 
 
-def execute_action(
-    deps: AgentDeps, action: dict[str, Any], *, category: str, top_k: int = TOP_K
-) -> dict[str, Any]:
-    """执行动作并将所有受控故障归一为脱敏错误码。"""
-    if error_code := _action_validation_error(action):
-        return _action_result(error_code=error_code)
-    try:
-        return _action_result(run_action(deps, action, category=category, top_k=top_k))
-    except Exception as exc:
-        return _action_exception(exc)
-
-
 async def aexecute_action(
     deps: AgentDeps, action: dict[str, Any], *, category: str, top_k: int = TOP_K
 ) -> dict[str, Any]:
-    """异步执行动作，沿用同步入口的参数校验与脱敏错误码。"""
+    """异步执行动作并将受控故障归一为脱敏错误码。"""
     if error_code := _action_validation_error(action):
         return _action_result(error_code=error_code)
     try:

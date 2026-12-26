@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -16,11 +17,11 @@ from rag_agent.agent.planning.prompts import (
 from rag_agent.evaluation.branch_baseline import (
     BRANCHES,
     BranchForcedChat,
+    arun_branch,
     compare_manifests,
     manifest_path,
     recorded_rerun_command,
     rerun_report_path,
-    run_branch,
 )
 from rag_agent.evaluation.fact_runtime import FixedCandidateChat
 from rag_agent.evaluation.fact_samples import FactSample, load_fact_samples
@@ -89,9 +90,9 @@ def test_multi_branch_report_records_metadata_and_covers_three_pipelines(tmp_pat
     assert text.count("| lodging-paraphrase |") == len(BRANCHES)
 
 
-def test_baseline_counts_standard_refusal_as_refused_not_answered(tmp_path: Path) -> None:
+async def test_baseline_counts_standard_refusal_as_refused_not_answered(tmp_path: Path) -> None:
     samples = _samples()
-    rows = run_branch(samples, branch="standard")
+    rows = await arun_branch(samples, branch="standard")
     by_id = {row.sample_id: row for row in rows}
     no_evidence = by_id["no-evidence"]
     assert no_evidence.delivery == "refusal"
@@ -99,7 +100,7 @@ def test_baseline_counts_standard_refusal_as_refused_not_answered(tmp_path: Path
     assert no_evidence.rules["refused"] == 1
     assert no_evidence.rules["clarified"] == 0
 
-    report = _run_baseline(tmp_path)
+    report = await asyncio.to_thread(_run_baseline, tmp_path)
     manifest = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))
     counts = manifest["branches"]["standard"]["counts"]
     assert counts["answered"] == 2

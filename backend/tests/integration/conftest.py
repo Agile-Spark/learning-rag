@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from llama_index.vector_stores.postgres import PGVectorStore
 from starlette.datastructures import Headers
@@ -173,8 +176,8 @@ class BrowserClient:
     def delete(self, url: str, **kwargs: Any):
         return self.request("DELETE", url, **kwargs)
 
-    def login(self, username: str, password: str):
-        response = self.inner.post(
+    def _login_request(self, username: str, password: str):
+        return self.inner.post(
             "/auth/login",
             json={"username": username, "password": password},
             headers={
@@ -183,9 +186,36 @@ class BrowserClient:
                 "Content-Type": "application/json",
             },
         )
+
+    def login(self, username: str, password: str):
+        response = self._login_request(username, password)
         if response.status_code == 200:
             self.csrf_token = response.json()["csrf_token"]
         return response
+
+
+class AsyncBrowserClient(BrowserClient):
+    def __init__(self, inner: httpx.AsyncClient, app: FastAPI) -> None:
+        self.inner = inner
+        self.app = app
+        self.csrf_token = ""
+
+    async def login(self, username: str, password: str):
+        response = await self._login_request(username, password)
+        if response.status_code == 200:
+            self.csrf_token = response.json()["csrf_token"]
+        return response
+
+
+@asynccontextmanager
+async def authenticated_browser(app: FastAPI) -> AsyncIterator[AsyncBrowserClient]:
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=TEST_ORIGIN) as inner,
+    ):
+        browser = AsyncBrowserClient(inner, app)
+        assert (await browser.login(ADMIN_USER, ADMIN_PASSWORD)).status_code == 200
+        yield browser
 
 
 def ensure_admin(settings: Settings) -> None:

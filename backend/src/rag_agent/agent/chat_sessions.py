@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
@@ -22,6 +24,7 @@ from rag_agent.agent.authorized import (
     personal_thread_id,
     title_from_question,
 )
+from rag_agent.agent.checkpoints import adelete_thread
 from rag_agent.config.settings import (
     DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS,
     DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS,
@@ -438,14 +441,23 @@ class ChatSessionService:
             kind="personal",
         )
 
-    def finish_delete(
+    async def afinish_delete(
         self,
         chat: AuthorizedChat,
         checkpointer: BaseCheckpointSaver,
         traces: TraceStore,
+        *,
+        executor: ThreadPoolExecutor | None = None,
     ) -> None:
-        checkpointer.delete_thread(chat.thread_id)
-        traces.delete_owned_session(chat.session_id, chat.user_id)
+        await adelete_thread(checkpointer, chat.thread_id)
+
+        def finish() -> None:
+            traces.delete_owned_session(chat.session_id, chat.user_id)
+            self.mark_deleted(chat)
+
+        await asyncio.get_running_loop().run_in_executor(executor, finish)
+
+    def mark_deleted(self, chat: AuthorizedChat) -> None:
         with borrow_connection(self._database_url, self._pool) as conn:
             conn.execute(
                 self._sql(

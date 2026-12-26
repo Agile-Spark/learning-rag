@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import lru_cache
 from typing import Annotated
@@ -21,7 +24,6 @@ from api.admin.security import (
     require_trusted_origin,
     should_touch,
 )
-from rag_agent.agent.checkpoints import open_checkpointer
 from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, ConfigError, Settings
@@ -65,11 +67,16 @@ def require_admin(request: Request) -> None:
 def get_checkpointer(request: Request) -> BaseCheckpointSaver:
     checkpointer = getattr(request.app.state, "checkpointer", None)
     if checkpointer is None:
-        settings = get_settings(request)
-        pool, saver = open_checkpointer(settings.database_url, settings.schema)
-        request.app.state.checkpoint_pool = pool
-        request.app.state.checkpointer = saver
-    return request.app.state.checkpointer
+        raise HTTPException(status_code=503, detail="服务尚未完成初始化。")
+    return checkpointer
+
+
+def get_search_executor(request: Request) -> ThreadPoolExecutor:
+    return request.app.state.search_executor
+
+
+def get_chat_semaphore(request: Request) -> asyncio.Semaphore:
+    return request.app.state.chat_semaphore
 
 
 @contextmanager
@@ -132,8 +139,10 @@ def default_reranker(settings: Settings) -> RerankClient:
     return shared_gateway(settings).reranker()
 
 
-def default_agent(deps: AgentDeps) -> AgentRuntime:
-    return AgentRuntime.create(deps)
+async def default_agent(
+    deps: AgentDeps, *, checkpointer: BaseCheckpointSaver | None = None
+) -> AgentRuntime:
+    return await AgentRuntime.acreate(deps, checkpointer=checkpointer)
 
 
 def _embedder(app: FastAPI) -> Embedder:
@@ -157,20 +166,21 @@ def get_search_service(request: Request) -> SearchService:
         return app.state.search
 
 
-def get_agent(request: Request) -> AgentRuntime:
-    """第一次对话时才创建：连接池、checkpointer 建表、模型都在这一步准备好。"""
+async def get_agent(request: Request) -> AgentRuntime:
+    """第一次对话时才装配图与模型。"""
     app = request.app
-    with app.state.agent_lock:
+    async with app.state.agent_lock:
         if app.state.agent is None:
             settings = get_settings(request)
-            try:
+
+            def build_deps() -> AgentDeps:
                 chat = app.state.chat_factory(settings)
                 rewrite_chat = (
                     app.state.rewrite_chat_factory(settings) if settings.rewrite_model else None
                 )
                 judge_chat = default_judge_chat(settings) if settings.judge_model else None
                 reranker = app.state.reranker_factory(settings) if settings.agent_rerank else None
-                deps = AgentDeps(
+                return AgentDeps(
                     settings=settings,
                     search=get_search_service(request),
                     chat=chat,
@@ -178,19 +188,25 @@ def get_agent(request: Request) -> AgentRuntime:
                     judge_chat=judge_chat,
                     docs=lambda: open_documents(settings),
                     reranker=reranker,
+                    search_executor=get_search_executor(request),
                     traces=TraceStore(
                         settings.database_url,
                         settings.schema,
                         pool=getattr(request.app.state, "db_pool", None),
                     ),
                 )
+
+            try:
+                deps = await asyncio.get_running_loop().run_in_executor(
+                    get_search_executor(request), build_deps
+                )
                 factory = app.state.agent_factory
-                if factory is default_agent:
-                    app.state.agent = AgentRuntime.create(
-                        deps, checkpointer=get_checkpointer(request), pool=None
-                    )
-                else:
-                    app.state.agent = factory(deps)
+                agent = (
+                    factory(deps, checkpointer=get_checkpointer(request))
+                    if factory is default_agent
+                    else factory(deps)
+                )
+                app.state.agent = await agent if inspect.isawaitable(agent) else agent
             except (ModelGatewayError, ConfigError):
                 raise HTTPException(
                     status_code=503, detail="对话模型暂不可用，请稍后重试。"

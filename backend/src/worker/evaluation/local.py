@@ -18,6 +18,7 @@ from rag_agent.config.settings import (
 )
 from rag_agent.evaluation.branch_baseline import (
     BRANCHES,
+    arun_branch,
     build_manifest,
     compare_manifests,
     compare_notes,
@@ -28,7 +29,6 @@ from rag_agent.evaluation.branch_baseline import (
     recorded_rerun_command,
     render_baseline_report,
     rerun_report_path,
-    run_branch,
     write_manifest,
 )
 from rag_agent.evaluation.fact_report import (
@@ -44,9 +44,9 @@ from rag_agent.evaluation.fact_report import (
 from rag_agent.evaluation.fact_runtime import (
     FIXED_JUDGE_VERDICTS,
     FixedCandidateChat,
+    arun_sample,
     build_offline_runtime,
     offline_settings,
-    run_sample,
 )
 from rag_agent.evaluation.fact_samples import FactSample, FactSampleError, load_fact_samples
 from rag_agent.evaluation.fact_verdict import judge_verdict
@@ -57,7 +57,7 @@ from rag_agent.model_gateway.exceptions import ModelGatewayError
 logger = logging.getLogger(__name__)
 
 
-def run_local(
+async def run_local(
     *,
     dataset: Path,
     mode: str,
@@ -67,7 +67,7 @@ def run_local(
 ) -> int:
     _disable_tracing()
     if mode == "multi-branch":
-        return _run_multi_branch(dataset=dataset, report=report, compare=compare)
+        return await _run_multi_branch(dataset=dataset, report=report, compare=compare)
     try:
         samples = load_fact_samples(dataset)
     except FactSampleError as exc:
@@ -88,11 +88,11 @@ def run_local(
             skipped = True
             logger.info("真实生成跳过：%s", skip_reason)
         else:
-            rows = _run_samples(
+            rows = await _run_samples(
                 samples, mode=mode, chat=chat, judge_chat=judge_chat, settings=live_settings
             )
     else:
-        rows = _run_fixed(samples)
+        rows = await _run_fixed(samples)
 
     content = render_mode_report(
         mode=mode,
@@ -115,7 +115,7 @@ def run_local(
     return 0
 
 
-def _run_multi_branch(*, dataset: Path, report: Path, compare: Path | None) -> int:
+async def _run_multi_branch(*, dataset: Path, report: Path, compare: Path | None) -> int:
     """三条流水线各跑一遍固定候选，写基线 Markdown 与机器可读 JSON。"""
     try:
         samples = load_fact_samples(dataset)
@@ -142,7 +142,7 @@ def _run_multi_branch(*, dataset: Path, report: Path, compare: Path | None) -> i
 
     command = recorded_baseline_command(report, repo_root)
     rerun_command = recorded_rerun_command(report, repo_root)
-    branch_rows = {branch: run_branch(samples, branch=branch) for branch in BRANCHES}
+    branch_rows = {branch: await arun_branch(samples, branch=branch) for branch in BRANCHES}
     manifest = build_manifest(
         branch_rows=branch_rows,
         dataset=dataset,
@@ -168,7 +168,7 @@ def _run_multi_branch(*, dataset: Path, report: Path, compare: Path | None) -> i
     return 0
 
 
-def _run_fixed(samples: list[FactSample]) -> list[SampleRow]:
+async def _run_fixed(samples: list[FactSample]) -> list[SampleRow]:
     rows: list[SampleRow] = []
     for sample in samples:
         chat = FixedCandidateChat(
@@ -177,12 +177,12 @@ def _run_fixed(samples: list[FactSample]) -> list[SampleRow]:
             sample_id=sample.id,
         )
         runtime = build_offline_runtime(sample, mode="fixed-candidate", chat=chat, judge_chat=chat)
-        run = run_sample(runtime, sample)
+        run = await arun_sample(runtime, sample)
         rows.append(SampleRow(sample=sample, run=run, verdict=judge_verdict(sample, run)))
     return rows
 
 
-def _run_samples(
+async def _run_samples(
     samples: list[FactSample],
     *,
     mode: str,
@@ -195,7 +195,7 @@ def _run_samples(
         runtime = build_offline_runtime(
             sample, mode=mode, chat=chat, judge_chat=judge_chat, settings=settings
         )
-        run = run_sample(runtime, sample)
+        run = await arun_sample(runtime, sample)
         rows.append(SampleRow(sample=sample, run=run, verdict=judge_verdict(sample, run)))
     return rows
 

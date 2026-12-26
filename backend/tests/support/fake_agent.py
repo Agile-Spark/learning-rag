@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -165,6 +165,18 @@ class FakeChat:
             raise AssertionError(f"未预期的 complete 调用：{system[:30]}")
         return ChatResult(text=text, model="fake", usage=Usage(12, 4, 16), finish_reason="stop")
 
+    async def acomplete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> ChatResult:
+        return self.complete(
+            messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout
+        )
+
     def stream(
         self,
         messages: list[ChatMessage],
@@ -185,6 +197,16 @@ class FakeChat:
             answer = _grounded_answer(system, answer)
         return FakeChatStream(answer)
 
+    def astream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> FakeAsyncChatStream:
+        result = self.stream(messages, temperature=temperature, max_tokens=max_tokens)
+        return FakeAsyncChatStream(result)
+
 
 class FakeChatStream:
     """测试用的流：两段文本，读完后带上固定用量。"""
@@ -202,6 +224,21 @@ class FakeChatStream:
         self.usage = Usage(20, 8, 28)
 
 
+class FakeAsyncChatStream:
+    def __init__(self, stream: FakeChatStream) -> None:
+        self._stream = stream
+        self.model = stream.model
+        self.estimated = stream.estimated
+
+    @property
+    def usage(self) -> Usage:
+        return self._stream.usage
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        for delta in self._stream:
+            yield delta
+
+
 class FakeReranker:
     def __init__(self, order: list[int] | None = None, error: Exception | None = None) -> None:
         self.order = order
@@ -214,6 +251,11 @@ class FakeReranker:
             raise self.error
         order = self.order or list(range(len(documents)))
         return [RerankHit(index=i, score=1.0 - 0.1 * rank) for rank, i in enumerate(order)][:top_n]
+
+    async def arerank(
+        self, query: str, documents: list[str], top_n: int | None = None
+    ) -> list[RerankHit]:
+        return self.rerank(query, documents, top_n)
 
 
 class FakeDocs:

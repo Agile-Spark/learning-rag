@@ -16,8 +16,8 @@ from rag_agent.evaluation.fact_runtime import (
     FIXED_JUDGE_VERDICTS,
     FixedCandidateChat,
     SampleRun,
+    arun_sample,
     build_offline_runtime,
-    run_sample,
 )
 from rag_agent.evaluation.fact_samples import (
     REQUIRED_CATEGORIES,
@@ -122,28 +122,28 @@ def _fixed_runtime(sample: FactSample) -> tuple[AgentRuntime, FixedCandidateChat
     return runtime, chat
 
 
-def _stream_fixed(sample: FactSample) -> tuple[FixedCandidateChat, list[dict]]:
+async def _stream_fixed(sample: FactSample) -> tuple[FixedCandidateChat, list[dict]]:
     runtime, chat = _fixed_runtime(sample)
     auth = evaluation_context()
     events: list[dict] = []
     try:
-        events = list(runtime.stream_chat(sample.question, auth))
+        events = [event async for event in runtime.astream_chat(sample.question, auth)]
     finally:
         try:
-            runtime.delete_evaluation_session(auth)
+            await runtime.adelete_evaluation_session(auth)
         except Exception:
             pass
-        runtime.close()
+        await runtime.aclose()
     return chat, events
 
 
-def test_fixed_candidate_ids_match_post_rule_behavior() -> None:
+async def test_fixed_candidate_ids_match_post_rule_behavior() -> None:
     samples = _by_id()
     assert set(KEY_VERDICTS) == set(samples)
     for sample_id, expected_verdict in KEY_VERDICTS.items():
         sample = samples[sample_id]
         runtime, chat = _fixed_runtime(sample)
-        run = run_sample(runtime, sample)
+        run = await arun_sample(runtime, sample)
         assert judge_verdict(sample, run) == expected_verdict, (
             sample_id,
             run.answer,
@@ -156,10 +156,10 @@ def test_fixed_candidate_ids_match_post_rule_behavior() -> None:
 
 
 @pytest.mark.parametrize("sample_id", ["lodging-paraphrase", "lodging-synonym"])
-def test_paraphrase_samples_pass_with_judge_support(sample_id: str) -> None:
+async def test_paraphrase_samples_pass_with_judge_support(sample_id: str) -> None:
     sample = _by_id()[sample_id]
     runtime, chat = _fixed_runtime(sample)
-    run = run_sample(runtime, sample)
+    run = await arun_sample(runtime, sample)
     assert judge_verdict(sample, run) == VERDICT_PASS
     assert all(item in run.answer for item in sample.expected.must_include)
     assert run.citations and all(
@@ -171,10 +171,10 @@ def test_paraphrase_samples_pass_with_judge_support(sample_id: str) -> None:
 
 
 @pytest.mark.parametrize("sample_id", RULE_FAILURE_IDS)
-def test_rule_failure_samples_block_without_calling_judge(sample_id: str) -> None:
+async def test_rule_failure_samples_block_without_calling_judge(sample_id: str) -> None:
     sample = _by_id()[sample_id]
     runtime, chat = _fixed_runtime(sample)
-    run = run_sample(runtime, sample)
+    run = await arun_sample(runtime, sample)
     assert judge_verdict(sample, run) == VERDICT_BLOCK
     assert chat.judge_calls == 0
     assert normalize_answer(sample.candidate_answer) != normalize_answer(run.answer)
@@ -183,10 +183,10 @@ def test_rule_failure_samples_block_without_calling_judge(sample_id: str) -> Non
     assert run.validation.get("fallback") is True
 
 
-def test_irrelevant_only_is_refused_via_insufficient_judge() -> None:
+async def test_irrelevant_only_is_refused_via_insufficient_judge() -> None:
     sample = _by_id()["irrelevant-only"]
     runtime, chat = _fixed_runtime(sample)
-    run = run_sample(runtime, sample)
+    run = await arun_sample(runtime, sample)
     assert judge_verdict(sample, run) == VERDICT_REFUSE
     assert "住宿费" not in run.answer and "500 元" not in run.answer
     assert run.answer.startswith(FALLBACK_HEADER)
@@ -198,10 +198,10 @@ def test_irrelevant_only_is_refused_via_insufficient_judge() -> None:
     )
 
 
-def test_no_evidence_refuses_without_calling_judge() -> None:
+async def test_no_evidence_refuses_without_calling_judge() -> None:
     sample = _by_id()["no-evidence"]
     runtime, chat = _fixed_runtime(sample)
-    run = run_sample(runtime, sample)
+    run = await arun_sample(runtime, sample)
     assert judge_verdict(sample, run) == VERDICT_REFUSE
     assert chat.judge_calls == 0
     assert run.answer == NO_EVIDENCE_REPLY
@@ -214,9 +214,11 @@ def test_no_evidence_refuses_without_calling_judge() -> None:
         ("lodging-can-reimburse", ("可以报销",)),
     ],
 )
-def test_raw_sse_never_leaks_rejected_candidate(sample_id: str, forbidden: tuple[str, ...]) -> None:
+async def test_raw_sse_never_leaks_rejected_candidate(
+    sample_id: str, forbidden: tuple[str, ...]
+) -> None:
     sample = _by_id()[sample_id]
-    _chat, events = _stream_fixed(sample)
+    _chat, events = await _stream_fixed(sample)
     tokens = "".join(e["data"]["text"] for e in events if e["event"] == "token")
     done = events[-1]
     assert done["event"] == "done"
@@ -232,9 +234,9 @@ def test_raw_sse_never_leaks_rejected_candidate(sample_id: str, forbidden: tuple
     assert public[-1]["data"]["response"]["answer"] == response["answer"]
 
 
-def test_high_risk_pass_public_stream_emits_token_after_validation() -> None:
+async def test_high_risk_pass_public_stream_emits_token_after_validation() -> None:
     sample = _by_id()["lodging-paraphrase"]
-    _chat, events = _stream_fixed(sample)
+    _chat, events = await _stream_fixed(sample)
     token_indices = [i for i, e in enumerate(events) if e["event"] == "token"]
     assert len(token_indices) == 1
     assert events[token_indices[0]]["data"]["text"] == sample.candidate_answer
@@ -253,11 +255,11 @@ def test_high_risk_pass_public_stream_emits_token_after_validation() -> None:
     assert public[-1]["data"]["response"]["answer"] == sample.candidate_answer
 
 
-def test_stream_evaluation_returns_done_answer_for_high_risk_sample() -> None:
+async def test_stream_evaluation_returns_done_answer_for_high_risk_sample() -> None:
     sample = _by_id()["lodging-paraphrase"]
     runtime, _chat = _fixed_runtime(sample)
-    events = list(runtime.stream_evaluation(sample.question))
-    runtime.close()
+    events = [event async for event in runtime.astream_evaluation(sample.question)]
+    await runtime.aclose()
     done = events[-1]
     assert done["event"] == "done"
     assert done["data"]["response"]["answer"] == sample.candidate_answer
@@ -345,10 +347,10 @@ def test_local_branch_does_not_build_runtime_or_load_embedder(
     def boom(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("本地事实核验不得连库或加载 BGE-M3")
 
-    monkeypatch.setattr("worker.evaluation.main.build_runtime", boom)
+    monkeypatch.setattr("worker.evaluation.main.abuild_runtime", boom)
     monkeypatch.setattr("worker.evaluation.main.load_settings", boom)
-    monkeypatch.setattr("rag_agent.agent.runtime.open_checkpointer", boom)
-    monkeypatch.setattr("rag_agent.agent.checkpoints.open_checkpointer", boom)
+    monkeypatch.setattr("rag_agent.agent.runtime.aopen_checkpointer", boom)
+    monkeypatch.setattr("rag_agent.agent.checkpoints.aopen_checkpointer", boom)
     monkeypatch.setattr("rag_agent.model_gateway.client.ModelGateway.embedder", boom)
 
     report = tmp_path / "before-fixed.md"
@@ -403,7 +405,7 @@ def test_after_pr2_report_records_actual_command_and_keeps_before_files(
     assert before_summary.read_text(encoding="utf-8") == "before-summary-original\n"
 
 
-def test_lodging_800_fixed_candidate_retries_once_then_falls_back() -> None:
+async def test_lodging_800_fixed_candidate_retries_once_then_falls_back() -> None:
     sample = _by_id()["lodging-800"]
     runtime = build_offline_runtime(
         sample,
@@ -413,13 +415,13 @@ def test_lodging_800_fixed_candidate_retries_once_then_falls_back() -> None:
     chat = evaluation_context()
     events: list[dict] = []
     try:
-        events = list(runtime.stream_chat(sample.question, chat))
+        events = [event async for event in runtime.astream_chat(sample.question, chat)]
     finally:
         try:
-            runtime.delete_evaluation_session(chat)
+            await runtime.adelete_evaluation_session(chat)
         except Exception:
             pass
-        runtime.close()
+        await runtime.aclose()
 
     nodes = [event["data"]["node"] for event in events if event["event"] == "node"]
     assert nodes.count("generate_answer") == 2

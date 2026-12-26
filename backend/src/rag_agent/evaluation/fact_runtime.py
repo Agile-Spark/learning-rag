@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -154,6 +154,27 @@ class FixedCandidateChat:
     ) -> FixedCandidateStream:
         return FixedCandidateStream(self.candidate_answer)
 
+    async def acomplete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> ChatResult:
+        return self.complete(
+            messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout
+        )
+
+    def astream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> FixedCandidateAsyncStream:
+        return FixedCandidateAsyncStream(self.candidate_answer)
+
 
 class FixedCandidateStream:
     def __init__(self, answer: str) -> None:
@@ -167,6 +188,12 @@ class FixedCandidateStream:
         yield self._answer[:middle]
         yield self._answer[middle:]
         self.usage = Usage(12, 8, 20)
+
+
+class FixedCandidateAsyncStream(FixedCandidateStream):
+    async def __aiter__(self) -> AsyncIterator[str]:
+        for part in self:
+            yield part
 
 
 def build_offline_runtime(
@@ -194,11 +221,11 @@ def build_offline_runtime(
     return AgentRuntime(deps, InMemorySaver())
 
 
-def run_sample(runtime: AgentRuntime, sample: FactSample) -> SampleRun:
+async def arun_sample(runtime: AgentRuntime, sample: FactSample) -> SampleRun:
     chat = evaluation_context()
     run = SampleRun(answer="")
     try:
-        for event in runtime.stream_chat(sample.question, chat):
+        async for event in runtime.astream_chat(sample.question, chat):
             data = event["data"]
             if event["event"] == "done":
                 response = data.get("response") or {}
@@ -214,8 +241,8 @@ def run_sample(runtime: AgentRuntime, sample: FactSample) -> SampleRun:
                 run.answer = f"{data.get('code', '')}: {data.get('message', '')}".strip(": ")
     finally:
         try:
-            runtime.delete_evaluation_session(chat)
+            await runtime.adelete_evaluation_session(chat)
         except Exception:
             pass
-        runtime.close()
+        await runtime.aclose()
     return run

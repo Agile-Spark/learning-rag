@@ -9,11 +9,12 @@ from langgraph.runtime import Runtime
 from rag_agent.agent.deps import AgentDeps
 from rag_agent.agent.state import AgentState, history_of
 from rag_agent.agent.tracing import emit, traced, with_usage
+from rag_agent.model_gateway.chat import closing_chat_stream
 from rag_agent.rag.generation.context import assemble_context as build_context
 from rag_agent.rag.generation.context import extractive_fallback
 from rag_agent.rag.generation.prompts import FALLBACK_HEADER, build_qa_messages, is_pure_refusal
 from rag_agent.rag.generation.risk import is_high_risk
-from rag_agent.rag.generation.semantic_judge import run_semantic_judge
+from rag_agent.rag.generation.semantic_judge import arun_semantic_judge
 from rag_agent.rag.generation.validation import validate_answer as check_answer
 
 MAX_GENERATION_RETRIES = 1
@@ -46,7 +47,7 @@ _ISSUE_HINTS = {
         "partial": bool(s.get("partial")),
     },
 )
-def assemble_context(state: AgentState) -> dict[str, Any]:
+async def assemble_context(state: AgentState) -> dict[str, Any]:
     if state.get("need_retrieval") and state.get("evidence_sufficient"):
         context, citations = build_context(state.get("reranked_results", []))
     else:
@@ -80,7 +81,7 @@ def _generate_summary(update: dict[str, Any]) -> dict[str, Any]:
         "retry": s.get("retry_count", 0),
     },
 )
-def generate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def generate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     high_risk = is_high_risk(state.get("question", ""), deps.settings.high_risk_keywords)
     if state.get("retry_count", 0):
@@ -94,11 +95,13 @@ def generate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str,
         state.get("question", ""), history, state.get("context", ""), feedback
     )
     parts: list[str] = []
-    stream = deps.chat.stream(messages, temperature=0.1)
-    for delta in stream:
-        parts.append(delta)
-        if not high_risk:
-            emit({"type": "token", "text": delta})
+    stream = deps.chat.astream(messages, temperature=0.1)
+    iterator = aiter(stream)
+    async with closing_chat_stream(iterator):
+        async for delta in iterator:
+            parts.append(delta)
+            if not high_risk:
+                emit({"type": "token", "text": delta})
     return with_usage(
         {"answer": "".join(parts), "high_risk": high_risk},
         model=stream.model,
@@ -127,7 +130,7 @@ def _validate_summary(update: dict[str, Any]) -> dict[str, Any]:
         "citations": len(s.get("citations", [])),
     },
 )
-def validate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def validate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     result = check_answer(
         state.get("answer", ""),
@@ -142,7 +145,7 @@ def validate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str,
     answer = state.get("answer", "")
     if is_pure_refusal(answer):
         return {"validation_result": result}
-    outcome = run_semantic_judge(
+    outcome = await arun_semantic_judge(
         deps.judge_chat or deps.chat,
         question=state.get("question", ""),
         answer=answer,
@@ -224,7 +227,7 @@ def _fallback_update(state: AgentState, retry: int) -> dict[str, Any]:
         "retry_count": s.get("retry_count", 0),
     },
 )
-def quality_gate(state: AgentState) -> dict[str, Any]:
+async def quality_gate(state: AgentState) -> dict[str, Any]:
     retry = state.get("retry_count", 0)
     validation = state.get("validation_result", {})
     if validation.get("passed"):

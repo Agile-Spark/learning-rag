@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
-from tests.integration.conftest import ADMIN_PASSWORD, ADMIN_USER, BrowserClient, InlineWorker
+from tests.integration.conftest import (
+    ADMIN_PASSWORD,
+    ADMIN_USER,
+    TEST_ORIGIN,
+    AsyncBrowserClient,
+    InlineWorker,
+    authenticated_browser,
+)
 from tests.integration.test_chat_api import ATTENDANCE_PAGES, ATTENDANCE_QUESTION
 from tests.support.fake_agent import FakeChat
 from tests.support.fake_embedder import FakeEmbedder
@@ -41,7 +49,8 @@ def _app(kb_settings: Settings, worker: InlineWorker, chat: FakeChat):
     )
 
 
-def _setup_users(kb_settings: Settings, worker: InlineWorker, chat: FakeChat):
+@asynccontextmanager
+async def _setup_users(kb_settings: Settings, worker: InlineWorker, chat: FakeChat):
     bootstrap_admin(
         kb_settings.database_url,
         kb_settings.schema,
@@ -49,49 +58,55 @@ def _setup_users(kb_settings: Settings, worker: InlineWorker, chat: FakeChat):
         password=ADMIN_PASSWORD,
     )
     app = _app(kb_settings, worker, chat)
-    admin_inner = TestClient(app)
-    admin_inner.__enter__()
-    admin = BrowserClient(admin_inner)
-    admin.login(ADMIN_USER, ADMIN_PASSWORD)
-    jia_id = admin.post(
-        "/users", json={"username": "jia", "role": "employee", "password": EMP_PASSWORD}
-    ).json()["id"]
-    yi_id = admin.post(
-        "/users", json={"username": "yi", "role": "employee", "password": EMP_PASSWORD}
-    ).json()["id"]
-    return app, admin, jia_id, yi_id
+    async with authenticated_browser(app) as admin:
+        jia_id = (
+            await admin.post(
+                "/users", json={"username": "jia", "role": "employee", "password": EMP_PASSWORD}
+            )
+        ).json()["id"]
+        yi_id = (
+            await admin.post(
+                "/users", json={"username": "yi", "role": "employee", "password": EMP_PASSWORD}
+            )
+        ).json()["id"]
+        yield app, admin, jia_id, yi_id
 
 
-def _ingest(admin: BrowserClient, tmp_path: Path) -> str:
+async def _ingest(admin: AsyncBrowserClient, tmp_path: Path) -> str:
     pdf = make_pdf(tmp_path / "a.pdf", ATTENDANCE_PAGES).read_bytes()
-    doc_id = admin.post(
-        "/documents",
-        files={"file": ("a.pdf", pdf, "application/pdf")},
-        data={"category": "制度"},
+    doc_id = (
+        await admin.post(
+            "/documents",
+            files={"file": ("a.pdf", pdf, "application/pdf")},
+            data={"category": "制度"},
+        )
     ).json()["doc_id"]
-    admin.post("/documents/process", json={"doc_ids": [doc_id]})
+    await admin.post("/documents/process", json={"doc_ids": [doc_id]})
     return doc_id
 
 
-def _ask(client: BrowserClient, question: str, **extra: Any):
-    response = client.post("/chat", json={"question": question, **extra})
+async def _ask(client: AsyncBrowserClient, question: str, **extra: Any):
+    response = await client.post("/chat", json={"question": question, **extra})
     assert response.status_code == 200, response.text
     return parse_sse(response.text)
 
 
-def test_cross_user_session_is_404_and_public_stream(
+async def test_cross_user_session_is_404_and_public_stream(
     kb_settings: Settings, worker: InlineWorker, tmp_path: Path
 ) -> None:
     chat = FakeChat(rewrite="迟到的规定")
-    app, admin, jia_id, _yi_id = _setup_users(kb_settings, worker, chat)
-    try:
-        _ingest(admin, tmp_path)
-        with TestClient(app) as jia_inner, TestClient(app) as yi_inner:
-            jia = BrowserClient(jia_inner)
-            yi = BrowserClient(yi_inner)
-            assert jia.login("jia", EMP_PASSWORD).status_code == 200
-            assert yi.login("yi", EMP_PASSWORD).status_code == 200
-            events = _ask(jia, "迟到怎么处理")
+    async with _setup_users(kb_settings, worker, chat) as (app, admin, jia_id, _yi_id):
+        await _ingest(admin, tmp_path)
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            httpx.AsyncClient(transport=transport, base_url=TEST_ORIGIN) as jia_inner,
+            httpx.AsyncClient(transport=transport, base_url=TEST_ORIGIN) as yi_inner,
+        ):
+            jia = AsyncBrowserClient(jia_inner, app)
+            yi = AsyncBrowserClient(yi_inner, app)
+            assert (await jia.login("jia", EMP_PASSWORD)).status_code == 200
+            assert (await yi.login("yi", EMP_PASSWORD)).status_code == 200
+            events = await _ask(jia, "迟到怎么处理")
             names = [item["event"] for item in events]
             assert "node" not in names
             assert names[0] == "meta" and names[-1] in {"done", "error"}
@@ -110,25 +125,29 @@ def test_cross_user_session_is_404_and_public_stream(
                 f"/chat/sessions/{session_id}/messages",
                 f"/chat/sessions/{session_id}/usage",
             ):
-                assert yi.get(path).status_code == 404
-                assert admin.get(path).status_code == 404
-                assert yi.get(path.replace(session_id, unknown)).status_code == 404
-            follow = yi.post("/chat", json={"question": "续问", "session_id": session_id})
+                assert (await yi.get(path)).status_code == 404
+                assert (await admin.get(path)).status_code == 404
+                assert (await yi.get(path.replace(session_id, unknown))).status_code == 404
+            follow = await yi.post("/chat", json={"question": "续问", "session_id": session_id})
             assert follow.status_code == 404
             assert "text/event-stream" not in follow.headers.get("content-type", "")
-            assert yi.delete(f"/chat/sessions/{session_id}").status_code == 404
-            assert admin.delete(f"/chat/sessions/{session_id}").status_code == 404
-            assert jia.get(f"/chat/sessions/{session_id}/messages").status_code == 200
-            assert jia.get("/chat/sessions").json()["sessions"][0]["session_id"] == session_id
-            assert yi.get("/chat/sessions").json()["sessions"] == []
-            assert admin.get("/chat/sessions").json()["sessions"] == []
+            assert (await yi.delete(f"/chat/sessions/{session_id}")).status_code == 404
+            assert (await admin.delete(f"/chat/sessions/{session_id}")).status_code == 404
+            assert (await jia.get(f"/chat/sessions/{session_id}/messages")).status_code == 200
+            assert (await jia.get("/chat/sessions")).json()["sessions"][0][
+                "session_id"
+            ] == session_id
+            assert (await yi.get("/chat/sessions")).json()["sessions"] == []
+            assert (await admin.get("/chat/sessions")).json()["sessions"] == []
 
             if trace_id:
-                assert jia.get(f"/chat/traces/{trace_id}").status_code == 403
-                assert admin.get(f"/chat/traces/{trace_id}").status_code == 404
-            assert admin.get("/api/chat/sessions").status_code == 200
+                assert (await jia.get(f"/chat/traces/{trace_id}")).status_code == 403
+                assert (await admin.get(f"/chat/traces/{trace_id}")).status_code == 404
+            assert (await admin.get("/api/chat/sessions")).status_code == 200
 
-            api_ask = jia.post("/api/chat", json={"question": "再问一次", "session_id": session_id})
+            api_ask = await jia.post(
+                "/api/chat", json={"question": "再问一次", "session_id": session_id}
+            )
             assert api_ask.status_code == 200
             assert "node" not in api_ask.text
 
@@ -137,36 +156,37 @@ def test_cross_user_session_is_404_and_public_stream(
                     f'SELECT owner_id FROM "{kb_settings.schema}".chat_sessions'
                 ).fetchall()
             assert {str(row[0]) for row in owners} == {jia_id}
-    finally:
-        admin.inner.__exit__(None, None, None)
 
 
-def test_repeat_send_conflicts_and_roles_share_knowledge(
+async def test_repeat_send_conflicts_and_roles_share_knowledge(
     kb_settings: Settings, worker: InlineWorker, tmp_path: Path
 ) -> None:
     chat = FakeChat(rewrite="迟到的规定")
-    app, admin, _jia_id, _yi_id = _setup_users(kb_settings, worker, chat)
-    try:
-        _ingest(admin, tmp_path)
+    async with _setup_users(kb_settings, worker, chat) as (app, admin, _jia_id, _yi_id):
+        await _ingest(admin, tmp_path)
         question = ATTENDANCE_QUESTION
-        with TestClient(app) as jia_inner, TestClient(app) as yi_inner:
-            jia = BrowserClient(jia_inner)
-            yi = BrowserClient(yi_inner)
-            jia.login("jia", EMP_PASSWORD)
-            yi.login("yi", EMP_PASSWORD)
-            first = _ask(jia, question)
-            second = _ask(yi, question)
-            admin_events = _ask(admin, question)
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            httpx.AsyncClient(transport=transport, base_url=TEST_ORIGIN) as jia_inner,
+            httpx.AsyncClient(transport=transport, base_url=TEST_ORIGIN) as yi_inner,
+        ):
+            jia = AsyncBrowserClient(jia_inner, app)
+            yi = AsyncBrowserClient(yi_inner, app)
+            await jia.login("jia", EMP_PASSWORD)
+            await yi.login("yi", EMP_PASSWORD)
+            first = await _ask(jia, question)
+            second = await _ask(yi, question)
+            admin_events = await _ask(admin, question)
             for events in (first, second, admin_events):
                 assert events[-1]["event"] == "done"
                 assert events[-1]["data"]["response"]["citations"]
                 assert "node" not in [item["event"] for item in events]
             session_id = first[0]["data"]["session_id"]
             # 空闲会话可续问；占用冲突只能在 running 时出现，这里覆盖删除后 404
-            assert jia.delete(f"/chat/sessions/{session_id}").status_code == 204
-            assert jia.get(f"/chat/sessions/{session_id}/messages").status_code == 404
-            assert jia.delete(f"/chat/sessions/{session_id}").status_code == 404
-            yi_session = yi.get("/chat/sessions").json()["sessions"][0]["session_id"]
+            assert (await jia.delete(f"/chat/sessions/{session_id}")).status_code == 204
+            assert (await jia.get(f"/chat/sessions/{session_id}/messages")).status_code == 404
+            assert (await jia.delete(f"/chat/sessions/{session_id}")).status_code == 404
+            yi_session = (await yi.get("/chat/sessions")).json()["sessions"][0]["session_id"]
             with connect(kb_settings.database_url) as conn:
                 conn.execute(
                     f'''
@@ -177,12 +197,10 @@ def test_repeat_send_conflicts_and_roles_share_knowledge(
                     ("c" * 32, yi_session),
                 )
                 conn.commit()
-            busy = yi.post("/chat", json={"question": question, "session_id": yi_session})
+            busy = await yi.post("/chat", json={"question": question, "session_id": yi_session})
             assert busy.status_code == 409
-            assert yi.get("/chat/sessions").json()["sessions"]
+            assert (await yi.get("/chat/sessions")).json()["sessions"]
             admin_trace = admin_events[-1]["data"]["trace_id"]
-            own = admin.get(f"/chat/traces/{admin_trace}")
+            own = await admin.get(f"/chat/traces/{admin_trace}")
             assert own.status_code == 200
             assert own.json()["session_id"] == admin_events[0]["data"]["session_id"]
-    finally:
-        admin.inner.__exit__(None, None, None)

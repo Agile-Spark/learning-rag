@@ -43,14 +43,14 @@ def _route_update(intent: str, needs_plan: bool) -> dict[str, Any]:
         "history_messages": len(history_of(s)),
     },
 )
-def fast_route(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
+async def fast_route(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str, Any]:
     deps = runtime.context
     question = state.get("question", "")
     history = history_of(state)
     if _CHITCHAT.match(question.strip()):
         return _route_update("chitchat", False)
     try:
-        result = deps.chat.complete(
+        result = await deps.chat.acomplete(
             build_fast_route_messages(question, history),
             temperature=0,
             max_tokens=AUX_MAX_TOKENS,

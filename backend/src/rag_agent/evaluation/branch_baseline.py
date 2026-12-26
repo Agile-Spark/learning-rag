@@ -29,9 +29,9 @@ from rag_agent.evaluation.fact_runtime import (
     FIXED_JUDGE_VERDICTS,
     FixedCandidateChat,
     SampleRun,
+    arun_sample,
     build_offline_runtime,
     offline_settings,
-    run_sample,
 )
 from rag_agent.evaluation.fact_samples import FactSample
 from rag_agent.evaluation.fact_verdict import (
@@ -56,7 +56,7 @@ from rag_agent.evaluation.rules import (
     refused,
     validation_passed,
 )
-from rag_agent.model_gateway.chat import ChatClient, ChatStream
+from rag_agent.model_gateway.chat import AsyncChatStream, ChatClient, ChatStream
 from rag_agent.models.schemas import ChatMessage, ChatResult, Usage
 from rag_agent.rag.generation.semantic_judge import JUDGE_MARKER
 
@@ -136,10 +136,29 @@ class BranchForcedChat:
         max_tokens: int | None = None,
         timeout: float | None = None,
     ) -> ChatResult:
+        if (result := self._forced_result(messages)) is not None:
+            return result
+        return self._base.complete(
+            messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout
+        )
+
+    async def acomplete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> ChatResult:
+        if (result := self._forced_result(messages)) is not None:
+            return result
+        return await self._base.acomplete(
+            messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout
+        )
+
+    def _forced_result(self, messages: list[ChatMessage]) -> ChatResult | None:
         if any(JUDGE_MARKER in message.content for message in messages):
-            return self._base.complete(
-                messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout
-            )
+            return None
         system = messages[0].content if messages else ""
         question = question_from_messages(messages)
         if system == FAST_ROUTE_SYSTEM:
@@ -158,9 +177,7 @@ class BranchForcedChat:
                     }
                 )
             return branch_result({"action": "finish"})
-        return self._base.complete(
-            messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout
-        )
+        return None
 
     def stream(
         self,
@@ -170,6 +187,15 @@ class BranchForcedChat:
         max_tokens: int | None = None,
     ) -> ChatStream:
         return self._base.stream(messages, temperature=temperature, max_tokens=max_tokens)
+
+    def astream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncChatStream:
+        return self._base.astream(messages, temperature=temperature, max_tokens=max_tokens)
 
 
 @dataclass(frozen=True)
@@ -230,7 +256,7 @@ def build_row(sample: FactSample, run: SampleRun) -> BaselineRow:
     )
 
 
-def run_branch(samples: list[FactSample], *, branch: str) -> list[BaselineRow]:
+async def arun_branch(samples: list[FactSample], *, branch: str) -> list[BaselineRow]:
     """在固定候选答案上强制走一条分支，逐样本返回规则得分。"""
     if branch not in BRANCHES:
         raise ValueError(f"未知分支：{branch}")
@@ -243,7 +269,7 @@ def run_branch(samples: list[FactSample], *, branch: str) -> list[BaselineRow]:
         )
         chat = BranchForcedChat(base, branch)
         runtime = build_offline_runtime(sample, mode=branch, chat=chat, judge_chat=chat)
-        run = run_sample(runtime, sample)
+        run = await arun_sample(runtime, sample)
         rows.append(build_row(sample, run))
     return rows
 

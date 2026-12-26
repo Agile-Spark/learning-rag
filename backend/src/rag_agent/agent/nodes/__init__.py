@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from rag_agent.agent.nodes.answer import (
@@ -24,7 +24,7 @@ from rag_agent.agent.nodes.retrieve import (
 )
 from rag_agent.agent.nodes.route import fast_route
 
-Node = Callable[..., dict[str, Any]]
+Node = Callable[..., Awaitable[dict[str, Any]]]
 
 
 def build_nodes() -> dict[str, Node]:

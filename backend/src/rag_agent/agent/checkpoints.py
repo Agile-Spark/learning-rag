@@ -2,40 +2,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
-from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.checkpoint.postgres import PostgresSaver
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import (
+    BaseCheckpointSaver,
+    ChannelVersions,
+    Checkpoint,
+    CheckpointMetadata,
+    CheckpointTuple,
+)
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg import AsyncConnection, Connection
+from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
-from psycopg_pool import AsyncConnectionPool, ConnectionPool
+from psycopg_pool import AsyncConnectionPool
 
 from rag_agent.infrastructure.schema_bind import validate_schema_name
 
-POOL_MAX_SIZE = 10
-CheckpointPool = ConnectionPool[Connection[DictRow]]
 AsyncCheckpointPool = AsyncConnectionPool[AsyncConnection[DictRow]]
-
-
-def open_checkpointer(database_url: str, schema: str) -> tuple[CheckpointPool, PostgresSaver]:
-    """checkpointer 的表建在业务 schema 里（连接的 search_path 指向它），随 schema 一起清理。"""
-    validate_schema_name(schema)
-    pool: CheckpointPool = ConnectionPool(
-        conninfo=database_url,
-        max_size=POOL_MAX_SIZE,
-        kwargs={
-            "autocommit": True,
-            "prepare_threshold": 0,
-            "row_factory": dict_row,
-            "options": f"-c search_path={schema}",
-        },
-        open=True,
-    )
-    saver = PostgresSaver(pool)
-    saver.setup()
-    return pool, saver
 
 
 def _message_role_and_content(message: Any) -> tuple[str, str, dict[str, Any]]:
@@ -58,32 +45,6 @@ def _message_role_and_content(message: Any) -> tuple[str, str, dict[str, Any]]:
     if kind in ("human", "user"):
         return "user", content, extra
     return "assistant", content, extra
-
-
-def history_from_checkpointer(
-    checkpointer: BaseCheckpointSaver, thread_id: str
-) -> list[dict[str, Any]]:
-    """从最新检查点读取用户与助手消息。不回退到旧线程键。"""
-    packed = checkpointer.get_tuple({"configurable": {"thread_id": thread_id}})
-    if packed is None:
-        return []
-    values = packed.checkpoint.get("channel_values") or {}
-    messages = values.get("messages") or []
-    items: list[dict[str, Any]] = []
-    for message in messages:
-        role, content, extra = _message_role_and_content(message)
-        if role == "user":
-            items.append({"role": "user", "content": content})
-        else:
-            items.append(
-                {
-                    "role": "assistant",
-                    "content": content,
-                    "citations": extra.get("citations", []),
-                    "trace_id": extra.get("trace_id", ""),
-                }
-            )
-    return items
 
 
 async def aopen_checkpointer(
@@ -139,3 +100,48 @@ async def ahistory_from_checkpointer(
 
 async def adelete_thread(checkpointer: BaseCheckpointSaver, thread_id: str) -> None:
     await checkpointer.adelete_thread(thread_id)
+
+
+class CompletedTurnSaver(BaseCheckpointSaver):
+    """在图成功退出后提交本轮写入。LangGraph 的 exit 模式在取消时也会调用 saver。"""
+
+    def __init__(self, saver: BaseCheckpointSaver) -> None:
+        super().__init__(serde=saver.serde)
+        self._saver = saver
+        self._writes: list[Callable[[], Awaitable[Any]]] = []
+
+    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        return await self._saver.aget_tuple(config)
+
+    def get_next_version(self, current: Any, channel: None) -> Any:
+        return self._saver.get_next_version(current, channel)
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        self._writes.append(partial(self._saver.aput, config, checkpoint, metadata, new_versions))
+        return {
+            "configurable": {
+                "thread_id": config["configurable"]["thread_id"],
+                "checkpoint_ns": config["configurable"]["checkpoint_ns"],
+                "checkpoint_id": checkpoint["id"],
+            }
+        }
+
+    async def aput_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        self._writes.append(partial(self._saver.aput_writes, config, writes, task_id, task_path))
+
+    async def commit(self) -> None:
+        for write in self._writes:
+            await write()
+        self._writes.clear()
