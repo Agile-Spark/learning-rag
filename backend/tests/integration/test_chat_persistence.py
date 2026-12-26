@@ -214,7 +214,9 @@ async def test_legacy_postgres_checkpoint_reads_and_continues(
     legacy.add_edge(START, "legacy")
     legacy.add_edge("legacy", END)
     thread_id = personal_thread_id("legacy-session")
-    await legacy.compile(checkpointer=saver).ainvoke({}, {"configurable": {"thread_id": thread_id}})
+    config = {"configurable": {"thread_id": thread_id}}
+    legacy_saver = AsyncPostgresSaver(pool)
+    await legacy.compile(checkpointer=legacy_saver).ainvoke({}, config)
 
     runtime = AgentRuntime(
         make_deps(
@@ -226,6 +228,17 @@ async def test_legacy_postgres_checkpoint_reads_and_continues(
         pool=pool,
     )
     try:
+        old = await legacy_saver.aget_tuple(config)
+        assert old is not None
+        for key, value in {
+            "lanes": [{"id": "old"}],
+            "retry_lane_ids": ["old"],
+            "adaptive_retry": 1,
+            "react_steps": [{"iteration": 1}],
+        }.items():
+            assert old.checkpoint["channel_values"][key] == value
+            assert key in old.checkpoint["channel_versions"]
+
         chat = AuthorizedChat(
             user_id="u1",
             session_id="legacy-session",
@@ -242,9 +255,11 @@ async def test_legacy_postgres_checkpoint_reads_and_continues(
         assert history[1]["citations"] == [{"index": 1, "title": "制度1"}]
         assert history[1]["trace_id"] == "old-trace"
         assert await runtime.ahistory_via_graph(thread_id) == history
-        state = (await runtime._graph.aget_state({"configurable": {"thread_id": thread_id}})).values
-        assert not ({"lanes", "retry_lane_ids", "adaptive_retry", "react_steps"} & set(state))
-        assert "chitchat_attempt" not in state
+        latest = await legacy_saver.aget_tuple(config)
+        assert latest is not None and latest.config != old.config
+        transient = {"lanes", "retry_lane_ids", "adaptive_retry", "react_steps", "chitchat_attempt"}
+        assert transient.isdisjoint(latest.checkpoint["channel_values"])
+        assert transient.isdisjoint(latest.checkpoint["channel_versions"])
     finally:
         await runtime.aclose()
 

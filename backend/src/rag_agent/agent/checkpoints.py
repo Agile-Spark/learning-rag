@@ -93,7 +93,7 @@ async def aopen_checkpointer(
             "autocommit": True,
             "prepare_threshold": 0,
             "row_factory": dict_row,
-            "options": f"-c search_path={schema}",
+            "options": f'-c search_path="{schema}"',
         },
     )
     try:

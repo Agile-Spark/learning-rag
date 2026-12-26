@@ -129,15 +129,13 @@ class AgentRuntime:
         # 按 trace.input 里的 order 缓冲同批步骤，保证 node 事件与 steps 和父状态一致。
         pending: dict[tuple[str, ...], list[tuple[int, str, dict[str, Any]]]] = {}
         ledger = RunLedger()
-        ledger_scope = bind_run_ledger(ledger)
-        ledger_scope.__enter__()
-        close_task: asyncio.Task[None] | None = None
+        closing = False
 
-        def start_close() -> asyncio.Task[None]:
-            nonlocal close_task
-            if close_task is None:
-                close_task = asyncio.create_task(graph_stream.aclose())
-            return close_task
+        async def close_graph() -> None:
+            nonlocal closing
+            closing = True
+            with bind_run_ledger(ledger):
+                await graph_stream.aclose()
 
         committed = False
 
@@ -200,7 +198,13 @@ class AgentRuntime:
             durability="exit",
         )
         try:
-            async for namespace, mode, chunk in graph_stream:
+            while True:
+                try:
+                    # 每次驱动结束后恢复消费者上下文，迭代器可以由不同 Task 驱动。
+                    with bind_run_ledger(ledger):
+                        namespace, mode, chunk = await anext(graph_stream)
+                except StopAsyncIteration:
+                    break
                 if mode == "custom":
                     payload = cast("dict[str, Any]", chunk)
                     yield {
@@ -240,13 +244,18 @@ class AgentRuntime:
                 try:
                     await asyncio.shield(commit)
                 except asyncio.CancelledError:
-                    await asyncio.shield(commit)
+                    try:
+                        await asyncio.shield(commit)
+                    except asyncio.CancelledError:
+                        commit.cancel()
+                        raise
+                    committed = True
                     raise
             committed = True
         except (asyncio.CancelledError, GeneratorExit):
 
             async def cleanup_cancelled() -> None:
-                await start_close()
+                await close_graph()
                 flush_all_pending()
                 merged_steps = _merge_cancelled_steps(steps, ledger)
                 if not committed and merged_steps and self._deps.traces is not None:
@@ -271,15 +280,17 @@ class AgentRuntime:
             try:
                 done, _ = await asyncio.wait({cleanup}, timeout=CANCELLED_TRACE_TIMEOUT_SECONDS)
                 if not done:
-                    cleanup.cancel()
-                elif cleanup.exception() is not None:
-                    logger.warning(
-                        "取消轨迹补记失败或超时 request_id=%s",
-                        request_id,
-                        exc_info=cleanup.exception(),
-                    )
+                    logger.warning("取消轨迹补记超时 request_id=%s", request_id)
+                else:
+                    cleanup.result()
+            except asyncio.CancelledError:
+                logger.warning("取消轨迹补记被取消 request_id=%s", request_id)
+            except Exception:
+                logger.warning("取消轨迹补记失败 request_id=%s", request_id, exc_info=True)
             finally:
-                raise
+                if not cleanup.done():
+                    cleanup.cancel()
+            raise
         except Exception as exc:
             for event in flush_all_pending():
                 yield event
@@ -298,11 +309,8 @@ class AgentRuntime:
             yield {"event": "error", "data": {"code": code, "message": message}}
             return
         finally:
-            try:
-                if close_task is None:
-                    await start_close()
-            finally:
-                ledger_scope.__exit__(None, None, None)
+            if not closing:
+                await close_graph()
         yield {
             "event": "done",
             "data": {

@@ -175,11 +175,9 @@ class AsyncLiteLLMChatStream:
     async def __aiter__(self) -> AsyncIterator[str]:
         parts: list[str] = []
         reported = Usage()
-        started_upstream = False
         interrupted = False
         try:
             stream = await self._router.acompletion(**self._request)
-            started_upstream = True
             async with closing_chat_stream(stream):
                 async for chunk in stream:
                     chunk_usage = usage_from(getattr(chunk, "usage", None))
@@ -205,16 +203,15 @@ class AsyncLiteLLMChatStream:
             self.usage, self.estimated, self.usage_status = finalize_usage_with_status(
                 self.model, self._messages, "".join(parts), reported
             )
-            if started_upstream or parts or self.usage.total_tokens:
-                record_current_usage(
-                    call_id=self.call_id,
-                    model=self.model,
-                    usage=self.usage,
-                    usage_status=self.usage_status,
-                    estimated=self.estimated,
-                    completed=not interrupted,
-                    interrupted=interrupted,
-                )
+            record_current_usage(
+                call_id=self.call_id,
+                model=self.model,
+                usage=self.usage,
+                usage_status=self.usage_status,
+                estimated=self.estimated,
+                completed=not interrupted,
+                interrupted=interrupted,
+            )
 
 
 class ChatModel:

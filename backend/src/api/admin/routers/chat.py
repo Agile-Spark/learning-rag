@@ -27,6 +27,7 @@ from api.admin.public import project_event, project_history_message, project_tra
 from rag_agent.agent.authorized import AuthorizedChat
 from rag_agent.agent.chat_sessions import ChatSessionService
 from rag_agent.agent.checkpoints import ahistory_from_checkpointer
+from rag_agent.agent.runtime import CANCELLED_TRACE_TIMEOUT_SECONDS
 from rag_agent.identity.errors import ConflictError, NotFoundError
 from rag_agent.observability.traces import TraceStore
 
@@ -208,7 +209,10 @@ class _ChatResponse(Response):
                     raise OSError("client disconnected")
                 started = True
 
+        closing_stream = False
+
         async def serve() -> None:
+            nonlocal closing_stream
             try:
                 authorized = await asyncio.shield(begin)
             except NotFoundError:
@@ -229,7 +233,10 @@ class _ChatResponse(Response):
                 try:
                     await response.stream_response(send_frame)
                 except OSError:
-                    pass
+                    # ASGI send 可能先于 receive 报告断连。
+                    disconnect.cancel()
+                finally:
+                    closing_stream = True
 
         async def listen() -> None:
             while (await receive())["type"] != "http.disconnect":
@@ -237,6 +244,12 @@ class _ChatResponse(Response):
 
         disconnect = asyncio.create_task(listen())
         stream = asyncio.create_task(serve())
+
+        def consume_stream_result(task: asyncio.Task[None]) -> None:
+            if not task.cancelled():
+                task.exception()
+
+        stream.add_done_callback(consume_stream_result)
 
         async def finish() -> None:
             try:
@@ -246,9 +259,14 @@ class _ChatResponse(Response):
                 if not disconnect.cancelled() and disconnect.done():
                     disconnect.result()
             finally:
-                stream.cancel()
+                if not closing_stream:
+                    stream.cancel()
                 disconnect.cancel()
-                await asyncio.gather(stream, disconnect, return_exceptions=True)
+                # wait() 在超时后不等待被取消的图任务再次完成取消。
+                done, _ = await asyncio.wait({stream}, timeout=CANCELLED_TRACE_TIMEOUT_SECONDS)
+                if not done:
+                    logger.warning("断连清理超时 session_id=%s", self.body_params.session_id)
+                    stream.cancel()
                 await release()
 
         # 在事件循环让出执行权前登记整个生命周期，停机时也能等到尚未开始的释放。

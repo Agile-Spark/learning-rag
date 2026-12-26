@@ -45,8 +45,8 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
     conn = connect(database_url)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:5])
-            assert migrate(conn, schema) == [1, 2, 3, 4, 5]
+            patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:4])
+            assert migrate(conn, schema) == [1, 2, 3, 4]
         owner_id = bootstrap_admin(database_url, schema, username="admin", password="password12")
         before = conn.execute(
             f"INSERT INTO {table} (session_id, owner_id, title, state, active_request_id) "
@@ -56,18 +56,13 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
         constraint_before = conn.execute(constraint_sql, (table, constraint_name)).fetchone()
         conn.commit()
 
-        assert (
-            conn.execute(
-                "SELECT indexdef FROM pg_indexes WHERE schemaname = %s AND indexname = %s",
-                (schema, f"{schema}_chat_sessions_running_lease_idx"),
-            ).fetchone()
-            is not None
-        )
-        assert migrate(conn, schema) == [6]
-        assert migrate(conn, schema) == []
+        with monkeypatch.context() as patch:
+            patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:5])
+            assert migrate(conn, schema) == [5]
+            assert migrate(conn, schema) == []
         assert conn.execute(
             f'SELECT version FROM "{schema}".schema_migrations ORDER BY version'
-        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,)]
         assert conn.execute(
             "SELECT data_type, is_nullable FROM information_schema.columns "
             "WHERE table_schema = %s AND table_name = 'chat_sessions' "
@@ -84,28 +79,55 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
         assert (
             conn.execute(constraint_sql, (table, constraint_name)).fetchone() == constraint_before
         )
-        assert conn.execute(f"SELECT * FROM {table}").fetchone() == before
+        assert conn.execute(f"SELECT * FROM {table}").fetchone() == (*before, None)
         with pytest.raises(errors.CheckViolation) as exc:
             conn.execute(f"UPDATE {table} SET active_request_id = NULL")
         assert exc.value.diag.constraint_name == constraint_name
         conn.rollback()
-        conn.execute(
-            f'INSERT INTO "{schema}".agent_traces '
-            "(trace_id, request_id, session_id, user_id, question, status, steps, latency_ms) "
-            "VALUES (%s, %s, %s, %s, %s, 'cancelled', '[]'::jsonb, 0)",
-            (uuid.uuid4().hex, request_id, session_id, str(owner_id), "test"),
-        )
-        with pytest.raises(errors.CheckViolation):
-            conn.execute(
-                f'INSERT INTO "{schema}".agent_traces '
-                "(trace_id, request_id, session_id, user_id, question, status, steps, latency_ms) "
-                "VALUES (%s, %s, %s, %s, %s, 'unknown', '[]'::jsonb, 0)",
-                (uuid.uuid4().hex, request_id, session_id, str(owner_id), "test"),
-            )
-        conn.rollback()
     finally:
         drop_schema(conn, schema)
         conn.close()
+
+
+def test_v6_upgrades_existing_v5_trace_constraint(database_url, monkeypatch) -> None:
+    schema = f"ingest_test_{uuid.uuid4().hex[:12]}"
+    insert = (
+        f'INSERT INTO "{schema}".agent_traces '
+        "(trace_id, request_id, session_id, user_id, question, status, steps, latency_ms) "
+        "VALUES (%s, 'request', 'session', 'user', 'test', %s, '[]'::jsonb, 0)"
+    )
+    with connect(database_url) as conn:
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:5])
+                assert migrate(conn, schema) == [1, 2, 3, 4, 5]
+
+            conn.execute(insert, ("before-ok", "ok"))
+            conn.execute(insert, ("before-error", "error"))
+            with pytest.raises(errors.CheckViolation), conn.transaction():
+                conn.execute(insert, ("before-cancelled", "cancelled"))
+            conn.commit()
+
+            assert migrate(conn, schema) == [6]
+            assert migrate(conn, schema) == []
+            assert conn.execute(
+                f'SELECT version FROM "{schema}".schema_migrations ORDER BY version'
+            ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,)]
+            for status in ("ok", "error", "cancelled"):
+                conn.execute(insert, (f"after-{status}", status))
+            with pytest.raises(errors.CheckViolation), conn.transaction():
+                conn.execute(insert, ("after-invalid", "unknown"))
+            assert conn.execute(
+                f'SELECT trace_id, status FROM "{schema}".agent_traces ORDER BY trace_id'
+            ).fetchall() == [
+                ("after-cancelled", "cancelled"),
+                ("after-error", "error"),
+                ("after-ok", "ok"),
+                ("before-error", "error"),
+                ("before-ok", "ok"),
+            ]
+        finally:
+            drop_schema(conn, schema)
 
 
 def test_migrate_concurrent_start(database_url: str) -> None:

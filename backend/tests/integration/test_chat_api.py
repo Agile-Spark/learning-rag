@@ -606,6 +606,104 @@ async def test_chat_disconnect_cancels_graph_and_releases_admission(
         assert len(await ahistory_from_checkpointer(saver, thread_id)) == len(messages_before) + 2
 
 
+@pytest.mark.parametrize("phase", ["upstream-close", "send-error", "trace-write", "trace-error"])
+async def test_disconnect_timeout_releases_running_session_and_warns(
+    kb_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    phase: str,
+) -> None:
+    settings = replace(kb_settings, chat_max_active_graphs=1)
+    ensure_admin(settings)
+    waiting = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    allow_close = asyncio.Event()
+    disconnected = asyncio.Event()
+    token_sent = asyncio.Event()
+    fail_send = asyncio.Event()
+
+    class HeldStream:
+        model = "fake"
+        usage = Usage()
+        estimated = False
+
+        async def __aiter__(self):
+            yield "部分回答"
+            waiting.set()
+            try:
+                await asyncio.Future()
+            finally:
+                if phase in {"upstream-close", "send-error"}:
+                    cleanup_started.set()
+                    await allow_close.wait()
+
+    class HeldChat(FakeChat):
+        def astream(self, *args, **kwargs):
+            return HeldStream()
+
+    if phase in {"trace-write", "trace-error"}:
+        # 只缩短 runtime 的本地回退超时，验证其写库超时分支独立告警。
+        monkeypatch.setattr("rag_agent.agent.runtime.CANCELLED_TRACE_TIMEOUT_SECONDS", 0.05)
+
+        async def fail_write(self, trace):
+            cleanup_started.set()
+            if phase == "trace-error":
+                raise OSError("测试写库异常")
+            await asyncio.Future()
+
+        monkeypatch.setattr(TraceStore, "asave_cancelled", fail_write)
+
+    app = create_app(settings, chat_factory=lambda _: HeldChat(intent="chitchat"))
+    async with authenticated_browser(app) as client, asyncio.timeout(8):
+        body = {"question": "等一等"}
+
+        async def send(message):
+            if message.get("body", b"").startswith(b"event: token"):
+                token_sent.set()
+                await fail_send.wait()
+                raise OSError("连接断开")
+
+        request = (
+            call_chat_asgi(client, body, disconnected, send)
+            if phase == "send-error"
+            else _send_until_disconnect(client, body, disconnected, [], token_sent)
+        )
+        task = asyncio.create_task(request)
+        try:
+            await waiting.wait()
+            await token_sent.wait()
+            (active,) = list(app.state.lease_keeper._active)
+            session_id, request_id = active
+            assert app.state.chat_semaphore.locked()
+            if phase == "send-error":
+                fail_send.set()
+            else:
+                disconnected.set()
+            # 上游仍卡住时，给 2 秒收尾上限外留少量数据库释放与调度时间。
+            async with asyncio.timeout(2.4):
+                await cleanup_started.wait()
+                await asyncio.shield(task)
+            assert not app.state.lease_keeper._active
+            assert not app.state.chat_semaphore.locked()
+            assert _session_rows(settings) == [(session_id, "ready", None)]
+            if phase in {"upstream-close", "send-error"}:
+                assert any(
+                    message in caplog.text
+                    for message in ("断连清理超时", f"取消轨迹补记超时 request_id={request_id}")
+                )
+                assert not allow_close.is_set()
+            elif phase == "trace-write":
+                assert f"取消轨迹补记超时 request_id={request_id}" in caplog.text
+            else:
+                assert f"取消轨迹补记失败 request_id={request_id}" in caplog.text
+                assert "测试写库异常" in caplog.text
+        finally:
+            disconnected.set()
+            fail_send.set()
+            allow_close.set()
+            await task
+
+
 def _session_rows(settings: Settings) -> list[tuple]:
     with connect(settings.database_url) as conn:
         return conn.execute(
@@ -920,9 +1018,9 @@ async def test_chat_releases_before_client_sees_eof(
         assert (await _ask(client, "继续", session_id=session_id))[-1]["event"] == "done"
 
 
-@pytest.mark.parametrize("reject_trace", [False, True])
+@pytest.mark.parametrize("persist", ["ok", "reject-trace", "timeout"])
 async def test_chat_disconnect_during_turn_persistence(
-    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch, reject_trace: bool
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch, persist: str
 ) -> None:
     settings = replace(kb_settings, chat_max_active_graphs=1)
     ensure_admin(settings)
@@ -930,13 +1028,14 @@ async def test_chat_disconnect_during_turn_persistence(
     disconnect_received = asyncio.Event()
     checkpoint_written = asyncio.Event()
     allow_commit = asyncio.Event()
+    commit_cancelled = asyncio.Event()
     app = create_app(settings, chat_factory=lambda _: FakeChat(intent="chitchat"))
     frames: list[str] = []
     async with authenticated_browser(app) as client, asyncio.timeout(8):
         session_id, _ = await _new_session(client, "你好")
         history_path = f"/chat/sessions/{session_id}/messages"
         history_before = (await client.get(history_path)).json()["messages"]
-        if reject_trace:
+        if persist == "reject-trace":
             with connect(settings.database_url) as conn:
                 conn.execute(
                     f'ALTER TABLE "{settings.schema}".agent_traces ADD CHECK '
@@ -951,7 +1050,11 @@ async def test_chat_disconnect_during_turn_persistence(
         async def hold_after_aput(self, *args, **kwargs):
             result = await aput(self, *args, **kwargs)
             checkpoint_written.set()
-            await allow_commit.wait()
+            try:
+                await allow_commit.wait()
+            except asyncio.CancelledError:
+                commit_cancelled.set()
+                raise
             return result
 
         monkeypatch.setattr(AsyncPostgresSaver, "aput", hold_after_aput)
@@ -971,6 +1074,10 @@ async def test_chat_disconnect_during_turn_persistence(
             await disconnect_received.wait()
             assert (await client.get(f"/chat/sessions/{session_id}/messages")).status_code == 409
             assert app.state.chat_semaphore.locked()
+            if persist == "timeout":
+                async with asyncio.timeout(2.4):
+                    await asyncio.shield(task)
+                    await commit_cancelled.wait()
         finally:
             allow_commit.set()
             disconnected.set()
@@ -981,14 +1088,14 @@ async def test_chat_disconnect_during_turn_persistence(
         assert not app.state.chat_semaphore.locked()
         history = (await client.get(history_path)).json()["messages"]
         count_after = len([item async for item in saver.alist(config)])
-        if reject_trace:
+        if persist != "ok":
             assert history == history_before
             assert count_after == count_before
             with connect(settings.database_url) as conn:
                 assert conn.execute(
                     f'SELECT status FROM "{settings.schema}".agent_traces WHERE question = %s',
                     ("继续",),
-                ).fetchall() == [("error",)]
+                ).fetchall() == ([("error",)] if persist == "reject-trace" else [])
         else:
             assert len(history) == 4
             assert count_after == count_before + 1
