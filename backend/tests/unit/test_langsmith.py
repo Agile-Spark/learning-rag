@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -14,7 +19,8 @@ from tests.support.fake_agent import FakeChat, FakeReranker, make_deps
 
 from rag_agent.agent.graphs.rag_qa import build_rag_graph
 from rag_agent.agent.runtime import _with_traced_models
-from rag_agent.models.schemas import ChatMessage
+from rag_agent.model_gateway.exceptions import ModelRequestError
+from rag_agent.models.schemas import ChatMessage, ChatResult, RerankHit, Usage
 from rag_agent.observability.langsmith import (
     ENV_NAMES,
     TracedChat,
@@ -215,3 +221,133 @@ def test_graph_still_answers_with_traced_models(tmp_path: Path) -> None:
     assert {"chat.complete", "chat.stream", "rerank"} <= names
     child_runs = [r for r in client.created if r["name"] in {"chat.complete", "chat.stream"}]
     assert all(r.get("parent_run_id") for r in child_runs)  # 都挂在图里的节点下
+
+
+async def test_async_model_calls_are_nested_runs_and_forward_results() -> None:
+    class Stream:
+        usage = Usage()
+        model = "pending"
+        estimated = False
+
+        async def __aiter__(self) -> AsyncIterator[str]:
+            yield "第一段"
+            yield "第二段"
+            self.usage = Usage(20, 8, 28)
+            self.model = "actual"
+            self.estimated = True
+
+    client = RecordingClient()
+    messages = [ChatMessage("user", "问")]
+    completion = ChatResult("答案", "actual", Usage(2, 3, 5))
+    acomplete = AsyncMock(return_value=completion)
+    astream = Mock(return_value=Stream())
+    chat = TracedChat(SimpleNamespace(acomplete=acomplete, astream=astream), "chat-default")
+    ranked = [RerankHit(index=1, score=0.9)]
+    arerank = AsyncMock(return_value=ranked)
+    reranker = TracedReranker(SimpleNamespace(arerank=arerank), "rerank-default")
+
+    @traceable(name="parent", run_type="chain")
+    async def parent() -> None:
+        result = await chat.acomplete(messages, temperature=0, max_tokens=12, timeout=1)
+        assert result is completion
+        stream = chat.astream(messages, temperature=0.2, max_tokens=10)
+        assert [delta async for delta in stream] == ["第一段", "第二段"]
+        assert stream.usage == Usage(20, 8, 28)
+        assert stream.model == "actual"
+        assert stream.estimated
+        assert await reranker.arerank("问题", ["a", "b"], 1) is ranked
+
+    with tracing_context(enabled=True, client=client):
+        await parent()
+
+    acomplete.assert_awaited_once_with(messages, temperature=0, max_tokens=12, timeout=1)
+    astream.assert_called_once_with(messages, temperature=0.2, max_tokens=10)
+    arerank.assert_awaited_once_with("问题", ["a", "b"], top_n=1)
+    parent_id = _by_name(client, "parent")["id"]
+    for name, run_type in [("chat.acomplete", "llm"), ("chat.astream", "llm"), ("rerank", "tool")]:
+        run = _by_name(client, name)
+        assert run["run_type"] == run_type
+        assert run["parent_run_id"] == parent_id
+        if run_type == "llm":
+            assert run["inputs"]["messages"] == [{"role": "user", "content": "问"}]
+            assert "inner_stream" not in run["inputs"]
+
+    complete_outputs = _update_of(client, _by_name(client, "chat.acomplete"))["outputs"]
+    assert complete_outputs["usage_metadata"]["total_tokens"] == 5
+    stream_outputs = _update_of(client, _by_name(client, "chat.astream"))["outputs"]
+    assert stream_outputs["choices"][0]["message"]["content"] == "第一段第二段"
+    assert stream_outputs["model"] == "actual"
+    assert stream_outputs["usage_metadata"] == {
+        "input_tokens": 20,
+        "output_tokens": 8,
+        "total_tokens": 28,
+    }
+    assert _update_of(client, _by_name(client, "rerank"))["outputs"] == {
+        "hits": [{"index": 1, "score": 0.9}]
+    }
+
+
+async def test_traced_astream_closes_inner_iterator_on_early_exit() -> None:
+    closed = False
+
+    class Stream:
+        async def __aiter__(self) -> AsyncIterator[str]:
+            nonlocal closed
+            try:
+                yield "第一段"
+                yield "第二段"
+            finally:
+                closed = True
+
+        model = "chat"
+        usage = Usage()
+        estimated = False
+
+    client = RecordingClient()
+    chat = TracedChat(SimpleNamespace(astream=Mock(return_value=Stream())), "chat")
+    with tracing_context(enabled=True, client=client):
+        async with aclosing(aiter(chat.astream([ChatMessage("user", "问")]))) as iterator:
+            assert await anext(iterator) == "第一段"
+        assert closed
+    assert _update_of(client, _by_name(client, "chat.astream"))["outputs"]["choices"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_traced_astream_preserves_failure_when_inner_close_fails(cancel: bool) -> None:
+    started = asyncio.Event()
+    failure = ModelRequestError("model request failed")
+
+    class Stream:
+        model = "chat"
+        usage = Usage()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            if cancel:
+                await asyncio.Future()
+            raise failure
+
+        aclose = AsyncMock(side_effect=OSError("inner cleanup failed"))
+
+    client = RecordingClient()
+    stream = Stream()
+    chat = TracedChat(SimpleNamespace(astream=Mock(return_value=stream)), "chat")
+    with tracing_context(enabled=True, client=client):
+        iterator = aiter(chat.astream([ChatMessage("user", "问")]))
+        if cancel:
+            task = asyncio.create_task(anext(iterator))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert task.cancelled()
+        else:
+            with pytest.raises(ModelRequestError) as caught:
+                await anext(iterator)
+            assert caught.value is failure
+
+    stream.aclose.assert_awaited_once()
+    assert _update_of(client, _by_name(client, "chat.astream"))["error"]

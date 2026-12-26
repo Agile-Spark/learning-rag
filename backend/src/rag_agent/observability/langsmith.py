@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any
 
 from dotenv import dotenv_values
@@ -22,6 +22,7 @@ from langsmith import traceable
 from langsmith.run_trees import get_cached_client
 
 from rag_agent.config.settings import resolve_env_file
+from rag_agent.model_gateway.chat import AsyncChatStream, closing_chat_stream
 from rag_agent.models.schemas import ChatMessage, ChatResult, RerankHit, Usage
 
 logger = logging.getLogger(__name__)
@@ -156,6 +157,25 @@ class TracedChat:
         ) -> Iterator[str]:
             yield from inner_stream
 
+        @traceable(
+            run_type="llm",
+            name="chat.acomplete",
+            metadata=meta,
+            process_inputs=_chat_inputs,
+            process_outputs=_chat_outputs,
+        )
+        async def acomplete(
+            messages: list[ChatMessage],
+            temperature: float | None = None,
+            max_tokens: int | None = None,
+            timeout: float | None = None,
+        ) -> ChatResult:
+            return await inner.acomplete(
+                messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout
+            )
+
+        self._meta = meta
+        self._acomplete = acomplete
         self._complete = complete
         self._stream = stream
 
@@ -179,11 +199,53 @@ class TracedChat:
         inner_stream = self._inner.stream(messages, temperature=temperature, max_tokens=max_tokens)
         return _TracedChatStream(self._stream, inner_stream, messages, temperature, max_tokens)
 
+    async def acomplete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> ChatResult:
+        return await self._acomplete(messages, temperature, max_tokens, timeout)
+
+    def astream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncChatStream:
+        inner_stream = self._inner.astream(messages, temperature=temperature, max_tokens=max_tokens)
+
+        def outputs(chunks: Sequence[str]) -> dict[str, Any]:
+            return _chat_outputs(
+                ChatResult(text="".join(chunks), model=inner_stream.model, usage=inner_stream.usage)
+            )
+
+        @traceable(
+            run_type="llm",
+            name="chat.astream",
+            metadata=self._meta,
+            process_inputs=_stream_inputs,
+            reduce_fn=outputs,
+        )
+        async def stream(
+            inner_stream: AsyncIterator[str],
+            messages: list[ChatMessage],
+            temperature: float | None,
+            max_tokens: int | None,
+        ) -> AsyncIterator[str]:
+            async for delta in inner_stream:
+                yield delta
+
+        return _AsyncTracedChatStream(stream, inner_stream, messages, temperature, max_tokens)
+
     def __getattr__(self, name: str) -> Any:  # 其余属性（如 logical_model）透传
         return getattr(self._inner, name)
 
 
-class _TracedChatStream:
+class _TracedStream:
     """包一层流式调用：迭代时写入 LangSmith，读完后透传内部流的用量。"""
 
     def __init__(
@@ -200,11 +262,6 @@ class _TracedChatStream:
         self._temperature = temperature
         self._max_tokens = max_tokens
 
-    def __iter__(self) -> Iterator[str]:
-        yield from self._traced_stream(
-            self._inner, self._messages, self._temperature, self._max_tokens
-        )
-
     @property
     def usage(self) -> Usage:
         return self._inner.usage
@@ -216,6 +273,26 @@ class _TracedChatStream:
     @property
     def estimated(self) -> bool:
         return bool(getattr(self._inner, "estimated", False))
+
+
+class _TracedChatStream(_TracedStream):
+    def __iter__(self) -> Iterator[str]:
+        yield from self._traced_stream(
+            self._inner, self._messages, self._temperature, self._max_tokens
+        )
+
+
+class _AsyncTracedChatStream(_TracedStream):
+    async def __aiter__(self) -> AsyncIterator[str]:
+        inner_iterator = aiter(self._inner)
+        # LangSmith 在追踪流提前关闭时不会关闭传入的迭代器。
+        async with closing_chat_stream(inner_iterator):
+            traced = self._traced_stream(
+                inner_iterator, self._messages, self._temperature, self._max_tokens
+            )
+            async with closing_chat_stream(traced):
+                async for delta in traced:
+                    yield delta
 
 
 class TracedReranker:
@@ -233,7 +310,24 @@ class TracedReranker:
         def rerank(query: str, documents: list[str], top_n: int | None = None) -> list[RerankHit]:
             return inner.rerank(query, documents, top_n=top_n)
 
+        @traceable(
+            run_type="tool",
+            name="rerank",
+            metadata={"ls_provider": "litellm", "ls_model_name": model},
+            process_outputs=_rerank_outputs,
+        )
+        async def arerank(
+            query: str, documents: list[str], top_n: int | None = None
+        ) -> list[RerankHit]:
+            return await inner.arerank(query, documents, top_n=top_n)
+
+        self._arerank = arerank
         self._rerank = rerank
 
     def rerank(self, query: str, documents: list[str], top_n: int | None = None) -> list[RerankHit]:
         return self._rerank(query, documents, top_n)
+
+    async def arerank(
+        self, query: str, documents: list[str], top_n: int | None = None
+    ) -> list[RerankHit]:
+        return await self._arerank(query, documents, top_n)

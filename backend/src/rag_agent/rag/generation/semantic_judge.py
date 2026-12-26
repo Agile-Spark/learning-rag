@@ -105,3 +105,24 @@ def run_semantic_judge(
     except ModelGatewayError as exc:
         return JudgeOutcome("unavailable", str(exc) or "裁判不可用")
     return parse_judge_verdict(result.text)
+
+
+async def arun_semantic_judge(
+    client: ChatClient | None,
+    *,
+    question: str,
+    answer: str,
+    citations: list[dict[str, Any]],
+    cited: list[Any],
+    timeout: float,
+) -> JudgeOutcome:
+    if client is None:
+        return JudgeOutcome("unavailable", "未配置裁判客户端")
+    messages = build_judge_messages(question, answer, cited_passages(citations, cited))
+    try:
+        result = await client.acomplete(messages, temperature=0, timeout=timeout)
+    except TimeoutError as exc:
+        return JudgeOutcome("unavailable", str(exc) or "裁判超时")
+    except ModelGatewayError as exc:
+        return JudgeOutcome("unavailable", str(exc) or "裁判不可用")
+    return parse_judge_verdict(result.text)

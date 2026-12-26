@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from rag_agent.agent.deps import AgentDeps
+from rag_agent.agent.deps import AgentDeps, run_in_search_executor
 
 
 def indexed_documents(deps: AgentDeps) -> list[dict[str, Any]]:
@@ -47,3 +47,15 @@ def apply_filters(hits: list[dict[str, Any]], doc_ids: list[str] | None) -> list
         return hits
     allowed = set(doc_ids)
     return [hit for hit in hits if hit.get("doc_id") in allowed]
+
+
+async def aindexed_documents(deps: AgentDeps) -> list[dict[str, Any]]:
+    return await run_in_search_executor(deps, indexed_documents, deps)
+
+
+async def aallowed_doc_ids(
+    deps: AgentDeps, *, category: str = "", requested: list[str] | None = None
+) -> list[str] | None:
+    return await run_in_search_executor(
+        deps, allowed_doc_ids, deps, category=category, requested=requested
+    )

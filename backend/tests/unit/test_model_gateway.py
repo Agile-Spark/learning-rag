@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,6 +20,7 @@ import litellm
 import pytest
 
 from rag_agent.config import EMBEDDING_DIM, ConfigError, Settings
+from rag_agent.model_gateway.chat import ChatModel
 from rag_agent.model_gateway.client import ModelGateway
 from rag_agent.model_gateway.embedding import LiteLLMEmbedder
 from rag_agent.model_gateway.exceptions import (
@@ -37,7 +39,7 @@ from rag_agent.model_gateway.registry import (
 )
 from rag_agent.model_gateway.routing import ModelRouter, build_router
 from rag_agent.models.capabilities import Backend, Capability, LogicalModel
-from rag_agent.models.schemas import ChatMessage
+from rag_agent.models.schemas import ChatMessage, Usage
 
 CONFIG_YAML = """
 model_list:
@@ -101,6 +103,10 @@ class FakeRouter:
 
     def completion(self, **kwargs: Any) -> Any:
         self._record("completion", kwargs)
+        return self._completion
+
+    async def acompletion(self, **kwargs: Any) -> Any:
+        self._record("acompletion", kwargs)
         return self._completion
 
     async def arerank(self, **kwargs: Any) -> Any:
@@ -336,8 +342,6 @@ def test_embedder_check_available_surfaces_translated_errors() -> None:
 
 
 def test_chat_rejects_malformed_response_and_empty_messages(tmp_path: Path) -> None:
-    from rag_agent.model_gateway.chat import ChatModel
-
     chat = ChatModel(FakeRouter(completion=SimpleNamespace(choices=[])), "chat-default")
     with pytest.raises(ModelResponseError):
         chat.complete([ChatMessage("user", "hi")])
@@ -346,8 +350,6 @@ def test_chat_rejects_malformed_response_and_empty_messages(tmp_path: Path) -> N
 
 
 def test_chat_complete_timeout_is_optional_and_forwarded(tmp_path: Path) -> None:
-    from rag_agent.model_gateway.chat import ChatModel
-
     response = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="你好"), finish_reason="stop")],
         usage=SimpleNamespace(prompt_tokens=2, completion_tokens=1, total_tokens=3),
@@ -368,8 +370,6 @@ def test_chat_complete_timeout_is_optional_and_forwarded(tmp_path: Path) -> None
 
 
 def test_chat_complete_timeout_error_still_becomes_unavailable() -> None:
-    from rag_agent.model_gateway.chat import ChatModel
-
     error = litellm.exceptions.Timeout(message="slow", model="m", llm_provider="openai")
     chat = ChatModel(FakeRouter(error=error), "chat-default")
     with pytest.raises(ModelUnavailableError):
@@ -452,16 +452,184 @@ def test_unknown_errors_pass_through_unchanged() -> None:
     known = ModelResponseError("已经是统一异常")
     assert translate_litellm_error(known) is known
     with pytest.raises(TypeError):
-        from rag_agent.model_gateway.chat import ChatModel
-
         ChatModel(FakeRouter(error=bug), "m").complete([ChatMessage("user", "x")])
 
 
 def test_translated_errors_are_gateway_errors() -> None:
     error = _litellm_error(litellm.exceptions.RateLimitError)
-    from rag_agent.model_gateway.chat import ChatModel
-
     with pytest.raises(ModelGatewayError) as info:
         ChatModel(FakeRouter(error=error), "m").complete([ChatMessage("user", "x")])
     assert isinstance(info.value, ModelUnavailableError)
     assert info.value.__cause__ is error
+
+
+async def test_async_chat_through_real_litellm_router(tmp_path: Path) -> None:
+    settings = _settings(
+        tmp_path, embedding_provider="litellm", model_config_path=_config_file(tmp_path)
+    )
+    chat = ModelGateway(settings).chat()
+    messages = [ChatMessage("user", "hi")]
+    result = await chat.acomplete(messages, temperature=0.1, max_tokens=16, timeout=1.5)
+    assert result.text == "你好"
+    assert result.finish_reason == "stop"
+    assert result.model.startswith("gpt-4o")
+    assert result.usage.total_tokens > 0
+    assert not result.estimated
+
+    stream = chat.astream(messages, temperature=0.1)
+    assert "".join([delta async for delta in stream]) == "你好"
+    assert stream.model.startswith("gpt-4o")
+    assert stream.usage.total_tokens > 0
+    assert not stream.estimated
+
+
+async def test_acomplete_validates_request_and_forwards_options() -> None:
+    router = FakeRouter(completion=SimpleNamespace(choices=[]))
+    chat = ChatModel(router, "default")
+    messages = [ChatMessage("user", "hi")]
+    with pytest.raises(ValueError, match="timeout"):
+        await chat.acomplete(messages, timeout=0)
+    with pytest.raises(ValueError, match="messages"):
+        await chat.acomplete([])
+    with pytest.raises(ValueError, match="messages"):
+        chat.astream([])
+    assert not router.calls
+    with pytest.raises(ModelResponseError, match="choices"):
+        await chat.acomplete(messages, temperature=0, max_tokens=5, timeout=2)
+    assert router.calls == [
+        (
+            "acompletion",
+            {
+                "model": "default",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0,
+                "max_tokens": 5,
+                "timeout": 2,
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("reported", [True, False])
+async def test_astream_yields_deltas_and_finalizes_usage(reported: bool) -> None:
+    async def chunks() -> AsyncIterator[SimpleNamespace]:
+        for delta in ["first", " second"]:
+            yield SimpleNamespace(
+                model="gpt-4o", choices=[SimpleNamespace(delta=SimpleNamespace(content=delta))]
+            )
+        if reported:
+            yield SimpleNamespace(
+                choices=[],
+                usage=SimpleNamespace(prompt_tokens=2, completion_tokens=3, total_tokens=5),
+            )
+
+    router = FakeRouter(completion=chunks())
+    stream = ChatModel(router, "default").astream(
+        [ChatMessage("user", "hi")], temperature=0, max_tokens=5
+    )
+    assert not router.calls
+    assert [delta async for delta in stream] == ["first", " second"]
+    assert stream.model == "gpt-4o"
+    assert stream.estimated is not reported
+    if reported:
+        assert stream.usage == Usage(2, 3, 5)
+    else:
+        assert stream.usage.prompt_tokens > 0
+        assert stream.usage.completion_tokens > 0
+    method, request = router.calls[0]
+    assert method == "acompletion"
+    assert request["stream"] and request["stream_options"] == {"include_usage": True}
+    assert request["temperature"] == 0 and request["max_tokens"] == 5
+
+
+async def test_async_chat_translates_startup_and_iteration_errors() -> None:
+    error = _litellm_error(litellm.exceptions.Timeout)
+
+    async def chunks() -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="prefix"))])
+        raise error
+
+    messages = [ChatMessage("user", "hi")]
+    failing_chat = ChatModel(FakeRouter(error=error), "default")
+    with pytest.raises(ModelUnavailableError) as complete_error:
+        await failing_chat.acomplete(messages)
+    assert complete_error.value.__cause__ is error
+    with pytest.raises(ModelUnavailableError) as start_error:
+        await anext(aiter(failing_chat.astream(messages)))
+    assert start_error.value.__cause__ is error
+
+    chat = ChatModel(FakeRouter(completion=chunks()), "default")
+    iterator = aiter(chat.astream(messages))
+    assert await anext(iterator) == "prefix"
+    with pytest.raises(ModelUnavailableError) as iteration_error:
+        await anext(iterator)
+    assert iteration_error.value.__cause__ is error
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_astream_cancellation_closes_provider(close_fails: bool) -> None:
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+
+    class ProviderStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            waiting.set()
+            await asyncio.Future()
+
+        async def aclose(self):
+            closed.set()
+            if close_fails:
+                raise OSError("provider cleanup failed")
+
+    chat = ChatModel(FakeRouter(completion=ProviderStream()), "default")
+    iterator = aiter(chat.astream([ChatMessage("user", "hi")]))
+    task = asyncio.create_task(anext(iterator))
+    await asyncio.wait_for(waiting.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled()
+    assert closed.is_set()
+
+
+@pytest.mark.parametrize("iteration_fails", [False, True])
+async def test_astream_classifies_provider_failure_when_close_fails(iteration_fails: bool) -> None:
+    error = _litellm_error(litellm.exceptions.BadRequestError)
+    close_error = OSError("provider cleanup failed")
+
+    class ProviderStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if iteration_fails:
+                raise error
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            raise close_error
+
+    chat = ChatModel(FakeRouter(completion=ProviderStream()), "default")
+    iterator = aiter(chat.astream([ChatMessage("user", "hi")]))
+    if iteration_fails:
+        with pytest.raises(ModelRequestError) as caught:
+            await anext(iterator)
+        assert caught.value.__cause__ is error
+    else:
+        with pytest.raises(OSError) as caught:
+            await anext(iterator)
+        assert caught.value is close_error
+
+
+async def test_arerank_runs_inside_existing_loop() -> None:
+    from rag_agent.model_gateway.reranker import Reranker
+
+    router = FakeRouter(rerank=SimpleNamespace(results=[{"index": 0, "relevance_score": 0.8}]))
+    hits = await Reranker(router, "rerank-default").arerank("q", ["a"], top_n=1)
+    assert [(hit.index, hit.score) for hit in hits] == [(0, 0.8)]
+    assert router.calls == [
+        ("arerank", {"model": "rerank-default", "query": "q", "documents": ["a"], "top_n": 1})
+    ]
