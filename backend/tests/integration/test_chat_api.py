@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -13,6 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 from tests.integration.conftest import (
     ADMIN_PASSWORD,
     ADMIN_USER,
@@ -20,6 +22,7 @@ from tests.integration.conftest import (
     AsyncBrowserClient,
     InlineWorker,
     authenticated_browser,
+    call_chat_asgi,
     ensure_admin,
 )
 from tests.support.fake_agent import FakeChat, unavailable
@@ -27,7 +30,6 @@ from tests.support.fake_embedder import FakeEmbedder
 from tests.support.pdfs import make_pdf
 
 from api.admin.app import create_app
-from api.admin.routers import chat as chat_router
 from rag_agent.agent.authorized import personal_thread_id
 from rag_agent.agent.chat_sessions import ChatSessionService
 from rag_agent.agent.checkpoints import ahistory_from_checkpointer
@@ -37,6 +39,7 @@ from rag_agent.identity.bootstrap import bootstrap_admin
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.model_gateway.exceptions import ModelNotRegisteredError
 from rag_agent.models.schemas import Usage
+from rag_agent.observability.traces import TraceStore
 
 pytestmark = pytest.mark.integration
 
@@ -456,53 +459,23 @@ async def _send_until_disconnect(
     body: dict[str, str],
     disconnected: asyncio.Event,
     chunks: list[str],
-    token_sent: asyncio.Event,
+    token_sent: asyncio.Event | None = None,
+    *,
+    disconnect_received: asyncio.Event | None = None,
 ) -> None:
-    request = client.inner.build_request(
-        "POST",
-        "/chat",
-        json=body,
-        headers={"origin": TEST_ORIGIN, "x-csrf-token": client.csrf_token},
-    )
-    body_received = False
-
-    async def receive():
-        nonlocal body_received
-        if not body_received:
-            body_received = True
-            return {"type": "http.request", "body": request.content, "more_body": False}
-        await disconnected.wait()
-        return {"type": "http.disconnect"}
-
     async def send(message):
         if message["type"] == "http.response.start":
             assert message["status"] == 200
         elif message.get("body"):
             text = message["body"].decode()
             chunks.append(text)
-            if text.startswith("event: token"):
+            if token_sent is not None and text.startswith("event: token"):
                 token_sent.set()
 
-    await client.app(
-        {
-            "type": "http",
-            "asgi": {"version": "3.0", "spec_version": "2.4"},
-            "http_version": "1.1",
-            "scheme": "http",
-            "method": "POST",
-            "path": "/chat",
-            "raw_path": b"/chat",
-            "query_string": b"",
-            "headers": [(name.lower(), value) for name, value in request.headers.raw],
-            "server": ("testserver", 80),
-            "client": ("127.0.0.1", 54321),
-        },
-        receive,
-        send,
-    )
+    await call_chat_asgi(client, body, disconnected, send, disconnect_received=disconnect_received)
 
 
-@pytest.mark.parametrize("phase", ["before-first-frame", "model-wait", "before-finish"])
+@pytest.mark.parametrize("phase", ["model-wait", "before-finish"])
 async def test_chat_disconnect_cancels_graph_and_releases_admission(
     kb_settings: Settings, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
@@ -546,15 +519,6 @@ async def test_chat_disconnect_cancels_graph_and_releases_admission(
                 return HeldStream()
             return super().astream(messages, **kwargs)
 
-    original_sse = chat_router._sse
-
-    def project_without_first_frame(event):
-        # 正常对话会先发 meta。这里让本轮模型先进入等待，以覆盖首帧未发出时的断连。
-        if is_held and phase == "before-first-frame":
-            return None
-        return original_sse(event)
-
-    monkeypatch.setattr(chat_router, "_sse", project_without_first_frame)
     original_release = ChatSessionService.release
 
     def hold_release(service, chat, *, started):
@@ -580,9 +544,7 @@ async def test_chat_disconnect_cancels_graph_and_releases_admission(
             writes_before = conn.execute(checkpoint_writes_sql, (thread_id,)).fetchone()
 
         is_held = True
-        body = {"question": question}
-        if phase != "before-first-frame":
-            body["session_id"] = session_id
+        body = {"question": question, "session_id": session_id}
         task = asyncio.create_task(
             _send_until_disconnect(client, body, disconnected, chunks, token_sent)
         )
@@ -605,7 +567,7 @@ async def test_chat_disconnect_cancels_graph_and_releases_admission(
                 allow_release.set()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-                await asyncio.gather(*app.state.chat_cleanup_tasks)
+                await asyncio.gather(*app.state.chat_tasks)
             else:
                 await task
         finally:
@@ -631,17 +593,389 @@ async def test_chat_disconnect_cancels_graph_and_releases_admission(
                 f'SELECT count(*) FROM "{settings.schema}".agent_traces WHERE request_id = %s',
                 (request_id,),
             ).fetchone() == (0,)
-        if phase == "before-first-frame":
-            assert chunks == []
-            assert state == ("deleted", None)
-            held_config = {"configurable": {"thread_id": personal_thread_id(held_session_id)}}
-            assert [item async for item in saver.alist(held_config)] == []
-        else:
-            assert chunks[0].startswith("event: meta")
-            assert state == ("ready", None)
+        assert chunks[0].startswith("event: meta")
+        assert state == ("ready", None)
         assert all(not chunk.startswith(("event: error", "event: done")) for chunk in chunks)
 
         is_held = False
         events = await _ask(client, "继续", session_id=session_id)
         assert events[-1]["event"] == "done"
         assert len(await ahistory_from_checkpointer(saver, thread_id)) == len(messages_before) + 2
+
+
+def _session_rows(settings: Settings) -> list[tuple]:
+    with connect(settings.database_url) as conn:
+        return conn.execute(
+            f'SELECT session_id, state, active_request_id FROM "{settings.schema}".chat_sessions'
+        ).fetchall()
+
+
+@pytest.mark.parametrize("phase", ["begin", "agent-factory"])
+async def test_chat_disconnect_during_preflight(
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    settings = replace(kb_settings, chat_max_active_graphs=1)
+    ensure_admin(settings)
+    entered = asyncio.Event()
+    factory_cancelled = asyncio.Event()
+    disconnected = asyncio.Event()
+    disconnect_received = asyncio.Event()
+    allow_begin = Event()
+    loop = asyncio.get_running_loop()
+    original_begin = ChatSessionService.begin
+
+    def begin(service, owner, question, session_id):
+        if phase == "begin" and question == "等待预检":
+            loop.call_soon_threadsafe(entered.set)
+            assert allow_begin.wait(timeout=5)
+        return original_begin(service, owner, question, session_id)
+
+    async def agent_factory(deps):
+        if phase == "agent-factory" and not entered.is_set():
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                factory_cancelled.set()
+                raise
+        return await AgentRuntime.acreate(deps, checkpointer=app.state.checkpointer)
+
+    monkeypatch.setattr(ChatSessionService, "begin", begin)
+    app = create_app(
+        settings, chat_factory=lambda _: FakeChat(intent="chitchat"), agent_factory=agent_factory
+    )
+    frames: list[str] = []
+    async with authenticated_browser(app) as client, asyncio.timeout(8):
+        task = asyncio.create_task(
+            _send_until_disconnect(
+                client,
+                {"question": "等待预检"},
+                disconnected,
+                frames,
+                disconnect_received=disconnect_received,
+            )
+        )
+        try:
+            await entered.wait()
+            assert app.state.chat_semaphore.locked()
+            if phase == "begin":
+                assert _session_rows(settings) == []
+            else:
+                assert len(app.state.lease_keeper._active) == 1
+                assert _session_rows(settings)[0][1] == "running"
+            disconnected.set()
+            await disconnect_received.wait()
+            if phase == "begin":
+                assert app.state.chat_semaphore.locked()
+                allow_begin.set()
+            await task
+
+            assert frames == []
+            if phase == "agent-factory":
+                assert factory_cancelled.is_set()
+            assert not app.state.chat_semaphore.locked()
+            assert not app.state.lease_keeper._active
+            [(session_id, state, request_id)] = _session_rows(settings)
+            assert (state, request_id) == ("deleted", None)
+            assert (
+                await ahistory_from_checkpointer(
+                    app.state.checkpointer, personal_thread_id(session_id)
+                )
+                == []
+            )
+            assert (await client.get("/chat/sessions")).json() == {"sessions": []}
+            assert (await _ask(client, "新请求"))[-1]["event"] == "done"
+        finally:
+            allow_begin.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_chat_first_body_send_failure_hides_new_session(kb_settings: Settings) -> None:
+    ensure_admin(kb_settings)
+    app = create_app(kb_settings, chat_factory=lambda _: FakeChat(intent="chitchat"))
+    attempts = []
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            attempts.append(message["body"])
+            raise OSError("socket closed on first body")
+
+    async with authenticated_browser(app) as client, asyncio.timeout(8):
+        await call_chat_asgi(client, {"question": "你好"}, asyncio.Event(), send)
+        assert len(attempts) == 1 and attempts[0].startswith(b"event: meta")
+        [(session_id, state, request_id)] = _session_rows(kb_settings)
+        assert (state, request_id) == ("deleted", None)
+        assert not app.state.lease_keeper._active
+        assert (
+            await ahistory_from_checkpointer(app.state.checkpointer, personal_thread_id(session_id))
+            == []
+        )
+        assert (await client.get("/chat/sessions")).json() == {"sessions": []}
+
+
+@asynccontextmanager
+async def _live_chat_client(
+    app, *, graceful_timeout: int = 2
+) -> AsyncIterator[tuple[AsyncBrowserClient, uvicorn.Server, asyncio.Task[None]]]:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                lifespan="on",
+                ws="none",
+                access_log=False,
+                timeout_graceful_shutdown=graceful_timeout,
+            )
+        )
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(8):
+                while not server.started and not serving.done():
+                    await asyncio.sleep(0.01)
+                assert server.started
+            url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            async with httpx.AsyncClient(base_url=url, trust_env=False) as inner:
+                client = AsyncBrowserClient(inner, app)
+                assert (await client.login(ADMIN_USER, ADMIN_PASSWORD)).status_code == 200
+                yield client, server, serving
+        finally:
+            server.should_exit = True
+            await serving
+
+
+async def test_chat_releases_before_client_sees_eof(
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = replace(kb_settings, chat_max_active_graphs=1)
+    ensure_admin(settings)
+    releasing = asyncio.Event()
+    allow_release = Event()
+    loop = asyncio.get_running_loop()
+    original_release = ChatSessionService.release
+
+    def hold_release(service, chat, *, started):
+        if not releasing.is_set():
+            loop.call_soon_threadsafe(releasing.set)
+            assert allow_release.wait(timeout=5)
+        return original_release(service, chat, started=started)
+
+    monkeypatch.setattr(ChatSessionService, "release", hold_release)
+    app = create_app(settings, chat_factory=lambda _: FakeChat(intent="chitchat"))
+    async with _live_chat_client(app) as (client, _, _), asyncio.timeout(8):
+        done_received = asyncio.Event()
+
+        async def read_first_turn() -> str:
+            async with client.inner.stream(
+                "POST",
+                "/chat",
+                json={"question": "你好"},
+                headers={"origin": TEST_ORIGIN, "x-csrf-token": client.csrf_token},
+            ) as response:
+                assert response.status_code == 200
+                lines = []
+                async for line in response.aiter_lines():
+                    if line == "event: done":
+                        done_received.set()
+                    lines.append(line)
+            events = parse_sse("\n".join(lines))
+            assert events[-1]["event"] == "done"
+            return events[-1]["data"]["session_id"]
+
+        first = asyncio.create_task(read_first_turn())
+        try:
+            await releasing.wait()
+            assert _session_rows(settings)[0][1] == "running"
+            done, _ = await asyncio.wait({first}, timeout=0.2)
+            assert not done_received.is_set()
+            assert not done, "客户端在数据库释放会话前收到完整响应"
+        finally:
+            allow_release.set()
+            await asyncio.gather(first, return_exceptions=True)
+        session_id = await first
+        assert (await _ask(client, "继续", session_id=session_id))[-1]["event"] == "done"
+
+
+async def test_chat_disconnect_after_checkpoint_write_finishes_turn(
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = replace(kb_settings, chat_max_active_graphs=1)
+    ensure_admin(settings)
+    disconnected = asyncio.Event()
+    disconnect_received = asyncio.Event()
+    checkpoint_written = asyncio.Event()
+    allow_commit = asyncio.Event()
+    app = create_app(settings, chat_factory=lambda _: FakeChat(intent="chitchat"))
+    frames: list[str] = []
+    async with authenticated_browser(app) as client, asyncio.timeout(8):
+        session_id, _ = await _new_session(client, "你好")
+        saver = app.state.checkpointer
+        thread_id = personal_thread_id(session_id)
+        config = {"configurable": {"thread_id": thread_id}}
+        count_before = len([item async for item in saver.alist(config)])
+        aput = saver.aput
+
+        async def hold_after_aput(*args, **kwargs):
+            result = await aput(*args, **kwargs)
+            checkpoint_written.set()
+            await allow_commit.wait()
+            return result
+
+        monkeypatch.setattr(saver, "aput", hold_after_aput)
+        task = asyncio.create_task(
+            _send_until_disconnect(
+                client,
+                {"question": "继续", "session_id": session_id},
+                disconnected,
+                frames,
+                disconnect_received=disconnect_received,
+            )
+        )
+        try:
+            await checkpoint_written.wait()
+            assert len([item async for item in saver.alist(config)]) == count_before + 1
+            disconnected.set()
+            await disconnect_received.wait()
+            assert (await client.get(f"/chat/sessions/{session_id}/messages")).status_code == 409
+            assert app.state.chat_semaphore.locked()
+        finally:
+            allow_commit.set()
+            disconnected.set()
+            await task
+
+        assert not any(frame.startswith("event: done") for frame in frames)
+        assert not app.state.lease_keeper._active
+        assert not app.state.chat_semaphore.locked()
+        history = (await client.get(f"/chat/sessions/{session_id}/messages")).json()["messages"]
+        assert len(history) == 4
+        trace = await client.get(f"/chat/traces/{history[-1]['trace_id']}")
+        assert trace.status_code == 200
+        assert trace.json()["status"] == "ok"
+        assert (await _ask(client, "再问", session_id=session_id))[-1]["event"] == "done"
+
+
+async def test_uvicorn_shutdown_waits_for_cancelled_chat_release(
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = replace(kb_settings, chat_max_active_graphs=1)
+    ensure_admin(settings)
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    releasing = asyncio.Event()
+    allow_release = Event()
+    loop = asyncio.get_running_loop()
+    original_release = ChatSessionService.release
+
+    async def agent_factory(_deps):
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def hold_release(service, chat, *, started):
+        loop.call_soon_threadsafe(releasing.set)
+        assert allow_release.wait(timeout=5)
+        return original_release(service, chat, started=started)
+
+    monkeypatch.setattr(ChatSessionService, "release", hold_release)
+    app = create_app(
+        settings, chat_factory=lambda _: FakeChat(intent="chitchat"), agent_factory=agent_factory
+    )
+    async with _live_chat_client(app, graceful_timeout=0) as (client, server, serving):
+        request = asyncio.create_task(client.post("/chat", json={"question": "等待停机"}))
+        try:
+            async with asyncio.timeout(8):
+                await entered.wait()
+                assert _session_rows(settings)[0][1] == "running"
+                server.should_exit = True
+                await releasing.wait()
+                while not app.state.chat_stopping:
+                    await asyncio.sleep(0)
+                assert cancelled.is_set()
+                assert not serving.done()
+                assert not app.state.db_pool.closed
+                assert not app.state.checkpoint_pool.closed
+                assert app.state.chat_semaphore.locked()
+        finally:
+            allow_release.set()
+            await asyncio.gather(request, return_exceptions=True)
+
+    [(_, state, request_id)] = _session_rows(settings)
+    assert (state, request_id) == ("deleted", None)
+    assert not app.state.lease_keeper._active
+    assert not app.state.chat_semaphore.locked()
+
+
+async def test_cancelled_delete_finishes_checkpoint_and_trace_cleanup(
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_admin(kb_settings)
+    app = create_app(kb_settings, chat_factory=lambda _: FakeChat(intent="chitchat"))
+    deleting = asyncio.Event()
+    allow_delete = asyncio.Event()
+    async with authenticated_browser(app) as client, asyncio.timeout(8):
+        session_id, done = await _new_session(client, "你好")
+        saver = app.state.checkpointer
+        thread_id = personal_thread_id(session_id)
+        delete_thread = saver.adelete_thread
+
+        async def hold_delete(thread):
+            deleting.set()
+            await allow_delete.wait()
+            await delete_thread(thread)
+
+        monkeypatch.setattr(saver, "adelete_thread", hold_delete)
+        request = asyncio.create_task(client.delete(f"/chat/sessions/{session_id}"))
+        try:
+            await deleting.wait()
+            assert _session_rows(kb_settings) == [(session_id, "deleting", None)]
+            assert await ahistory_from_checkpointer(saver, thread_id)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        finally:
+            allow_delete.set()
+            await asyncio.gather(request, return_exceptions=True)
+            await asyncio.gather(*app.state.chat_tasks)
+
+        assert _session_rows(kb_settings) == [(session_id, "deleted", None)]
+        assert await ahistory_from_checkpointer(saver, thread_id) == []
+        assert (await client.get(f"/chat/traces/{done['trace_id']}")).status_code == 404
+
+
+async def test_only_owner_can_retry_partial_delete(
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_admin(kb_settings)
+    app = create_app(kb_settings, chat_factory=lambda _: FakeChat(intent="chitchat"))
+    async with authenticated_browser(app) as client, asyncio.timeout(8):
+        session_id, done = await _new_session(client, "你好")
+        thread_id = personal_thread_id(session_id)
+        url = f"/chat/sessions/{session_id}"
+        delete_traces = TraceStore.delete_owned_session
+
+        def fail_delete_traces(*args):
+            raise OSError("trace store unavailable")
+
+        monkeypatch.setattr(TraceStore, "delete_owned_session", fail_delete_traces)
+        assert (await client.delete(url)).status_code == 503
+        assert _session_rows(kb_settings) == [(session_id, "deleting", None)]
+        assert await ahistory_from_checkpointer(app.state.checkpointer, thread_id) == []
+        user = {"username": "another", "role": "employee", "password": "test-password"}
+        assert (await client.post("/users", json=user)).status_code == 201
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url=TEST_ORIGIN
+        ) as inner:
+            another = AsyncBrowserClient(inner, app)
+            assert (await another.login(user["username"], user["password"])).status_code == 200
+            assert (await another.delete(url)).status_code == 404
+        assert (await client.get(f"{url}/messages")).status_code == 404
+
+        monkeypatch.setattr(TraceStore, "delete_owned_session", delete_traces)
+        assert (await client.delete(url)).status_code == 204
+        assert _session_rows(kb_settings) == [(session_id, "deleted", None)]
+        assert (await client.get(f"/chat/traces/{done['trace_id']}")).status_code == 404
+        assert (await client.delete(url)).status_code == 404

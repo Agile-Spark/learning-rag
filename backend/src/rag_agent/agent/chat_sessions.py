@@ -414,7 +414,11 @@ class ChatSessionService:
                     (self._lease_ttl, session_id),
                 )
                 row = cur.fetchone()
-            if row is None or row["owner_id"] != owner_id or row["state"] not in VISIBLE_STATES:
+            if (
+                row is None
+                or row["owner_id"] != owner_id
+                or row["state"] not in (*VISIBLE_STATES, "deleting")
+            ):
                 raise NotFoundError("会话不存在。")
             if row["state"] == "running" and not row["lease_expired"]:
                 raise ConflictError("该会话正在生成回答，请稍后再试。")

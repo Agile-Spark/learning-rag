@@ -17,6 +17,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.admin.deps import (
     default_agent,
@@ -46,6 +48,37 @@ from rag_agent.rag.adapters.vector_store import build_vector_store
 _DOC_PATHS = {"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
 _PUBLIC_CACHE_PATHS = {"/health", "/api/health"}
 logger = logging.getLogger("uvicorn.error").getChild(__name__)
+
+
+class _NoStoreProtected:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"] in _PUBLIC_CACHE_PATHS:
+            await self.app(scope, receive, send)
+            return
+        response_started = False
+
+        async def send_no_store(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_no_store)
+        except HTTPException:
+            raise
+        except Exception:
+            if response_started:
+                raise
+            response = JSONResponse(
+                status_code=500,
+                content={"detail": "服务内部错误，请稍后重试。"},
+            )
+            await response(scope, receive, send_no_store)
 
 
 def _sanitize_validation(errors: list[dict]) -> list[dict]:
@@ -144,8 +177,9 @@ def create_app(
             app.state.search_executor = search_executor
             resources.callback(search_executor.shutdown, wait=True)
             app.state.chat_semaphore = asyncio.Semaphore(loaded.chat_max_active_graphs)
-            chat_cleanup_tasks: set[asyncio.Task[None]] = set()
-            app.state.chat_cleanup_tasks = chat_cleanup_tasks
+            chat_tasks: set[asyncio.Task[None]] = set()
+            app.state.chat_tasks = chat_tasks
+            app.state.chat_stopping = False
             app.state.agent_lock = asyncio.Lock()
             app.state.agent = None
             app.state.search = None
@@ -172,8 +206,8 @@ def create_app(
             try:
                 yield
             finally:
-                if chat_cleanup_tasks:
-                    await asyncio.gather(*chat_cleanup_tasks, return_exceptions=True)
+                app.state.chat_stopping = True
+                await asyncio.gather(*chat_tasks, return_exceptions=True)
 
     docs = _docs_enabled(settings)
     app = FastAPI(
@@ -220,20 +254,7 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.middleware("http")
-    async def no_store_protected(request: Request, call_next):
-        try:
-            response = await call_next(request)
-        except HTTPException:
-            raise
-        except Exception:  # noqa: BLE001
-            response = JSONResponse(
-                status_code=500,
-                content={"detail": "服务内部错误，请稍后重试。"},
-            )
-        if request.url.path not in _PUBLIC_CACHE_PATHS:
-            response.headers["Cache-Control"] = "no-store"
-        return response
+    app.add_middleware(_NoStoreProtected)
 
     @app.get("/health")
     def health() -> dict[str, str]:

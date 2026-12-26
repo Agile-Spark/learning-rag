@@ -2,35 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Annotated, Any, TypedDict
-from uuid import UUID
 
 import pytest
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from starlette.requests import Request
 from tests.integration.conftest import (
     ADMIN_PASSWORD,
     ADMIN_USER,
     AsyncBrowserClient,
     InlineWorker,
     authenticated_browser,
+    call_chat_asgi,
 )
 from tests.support.fake_agent import FakeChat, FakeSearch, make_deps, unavailable
 from tests.support.fake_embedder import FakeEmbedder
 from tests.support.pdfs import make_pdf
 
 from api.admin.app import create_app
-from api.admin.routers.chat import ChatRequest
-from api.admin.routers.chat import chat as chat_route
 from rag_agent.agent.authorized import AuthorizedChat, personal_thread_id
 from rag_agent.agent.checkpoints import aopen_checkpointer
 from rag_agent.agent.runtime import AgentRuntime
@@ -105,31 +102,25 @@ def _session_state(kb_settings: Settings, session_id: str) -> str:
     return str(row[0])
 
 
-async def _direct_stream(app: Any, user_id: str, question: str, session_id: str) -> Any:
-    request = Request(
-        {
-            "type": "http",
-            "app": app,
-            "method": "POST",
-            "path": "/chat",
-            "headers": [],
-            "query_string": b"",
-        }
-    )
-    request.state.principal = SimpleNamespace(user_id=UUID(user_id))
-    response = await chat_route(ChatRequest(question=question, session_id=session_id), request)
-    return response
-
-
-async def _close_after(response: Any, event_name: str) -> list[str]:
+async def _close_after(client: AsyncBrowserClient, session_id: str, event_name: str) -> list[str]:
+    disconnected = asyncio.Event()
     chunks: list[str] = []
-    body_iterator = response.body_iterator
-    async for chunk in body_iterator:
-        chunks.append(chunk)
-        if chunk.startswith(f"event: {event_name}"):
-            break
-    await body_iterator.aclose()
-    await response.release(bool(chunks))
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif message.get("body"):
+            if disconnected.is_set():
+                await asyncio.Future()
+            frame = message["body"].decode()
+            chunks.append(frame)
+            if frame.startswith(f"event: {event_name}\n"):
+                disconnected.set()
+
+    async with asyncio.timeout(8):
+        await call_chat_asgi(
+            client, {"question": "谢谢", "session_id": session_id}, disconnected, send
+        )
     return chunks
 
 
@@ -373,11 +364,9 @@ async def test_sse_disconnect_releases_session_lock_and_preserves_history(
     async with _app_client(bootstrapped, worker, chat) as client:
         first = await _ask(client, "你好")
         session_id = first[0]["data"]["session_id"]
-        user_id = (await client.get("/auth/me")).json()["id"]
 
         with caplog.at_level(logging.ERROR):
-            body = await _direct_stream(client.app, user_id, "谢谢", session_id)
-            chunks = await _close_after(body, event_name)
+            chunks = await _close_after(client, session_id, event_name)
         assert chunks and chunks[0].startswith("event: meta")
         assert "对话失败" not in caplog.text
         assert _session_state(bootstrapped, session_id) == "ready"

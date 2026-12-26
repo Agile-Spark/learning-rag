@@ -11,6 +11,7 @@ astream_chat 产出的内部事件（HTTP 层再投影为公开 SSE）：
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -19,6 +20,7 @@ from contextlib import aclosing
 from dataclasses import replace
 from typing import Any, cast
 
+from anyio import CancelScope
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.constants import CONFIG_KEY_CHECKPOINTER
@@ -214,7 +216,19 @@ class AgentRuntime:
                         trace_record = update.get("trace_record")
             for event in flush_all_pending():
                 yield event
-            await saver.commit()
+
+            # 进入提交后，断连不能在 checkpoint 与成功轨迹之间截断本轮。
+            async def commit_turn() -> None:
+                await saver.commit()
+                await run_in_search_executor(self._deps, self._save_ok_trace, trace_record)
+
+            commit = asyncio.create_task(commit_turn())
+            with CancelScope(shield=True):
+                try:
+                    await asyncio.shield(commit)
+                except asyncio.CancelledError:
+                    await asyncio.shield(commit)
+                    raise
         except Exception as exc:
             for event in flush_all_pending():
                 yield event
@@ -234,7 +248,6 @@ class AgentRuntime:
             return
         finally:
             await graph_stream.aclose()
-        await run_in_search_executor(self._deps, self._save_ok_trace, trace_record)
         yield {
             "event": "done",
             "data": {

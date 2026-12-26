@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -13,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from llama_index.vector_stores.postgres import PGVectorStore
 from starlette.datastructures import Headers
+from starlette.types import Send
 from tests.support.fake_embedder import FakeEmbedder
 
 from api.admin.app import create_app
@@ -205,6 +207,51 @@ class AsyncBrowserClient(BrowserClient):
         if response.status_code == 200:
             self.csrf_token = response.json()["csrf_token"]
         return response
+
+
+async def call_chat_asgi(
+    client: AsyncBrowserClient,
+    body: dict[str, str],
+    disconnected: asyncio.Event,
+    send: Send,
+    *,
+    disconnect_received: asyncio.Event | None = None,
+) -> None:
+    request = client.inner.build_request(
+        "POST",
+        "/chat",
+        json=body,
+        headers={"origin": TEST_ORIGIN, "x-csrf-token": client.csrf_token},
+    )
+    body_received = False
+
+    async def receive():
+        nonlocal body_received
+        if not body_received:
+            body_received = True
+            return {"type": "http.request", "body": request.content, "more_body": False}
+        await disconnected.wait()
+        if disconnect_received is not None:
+            disconnect_received.set()
+        return {"type": "http.disconnect"}
+
+    await client.app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "scheme": "http",
+            "method": "POST",
+            "path": "/chat",
+            "raw_path": b"/chat",
+            "query_string": b"",
+            "headers": [(name.lower(), value) for name, value in request.headers.raw],
+            "server": ("testserver", 80),
+            "client": ("127.0.0.1", 54321),
+        },
+        receive,
+        send,
+    )
 
 
 @asynccontextmanager

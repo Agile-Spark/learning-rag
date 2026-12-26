@@ -6,7 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from fastapi.responses import Response
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from tests.integration.conftest import (
     ADMIN_PASSWORD,
@@ -174,7 +174,7 @@ def test_unstarted_chat_response_releases_occupancy(
     with TestClient(app) as inner:
         client = BrowserClient(inner)
         client.login(ADMIN_USER, ADMIN_PASSWORD)
-        monkeypatch.setattr(chat_router, "_ChatStreamingResponse", boom)
+        monkeypatch.setattr(chat_router, "StreamingResponse", boom)
         failed = client.post("/chat", json={"question": "你好"})
         assert failed.status_code == 500
         assert failed.json()["detail"] == "服务内部错误，请稍后重试。"
@@ -187,21 +187,24 @@ def test_unstarted_chat_response_releases_occupancy(
             state == "deleted" for _sid, state in _session_states(kb_settings)
         )
 
-        held: dict[str, object] = {}
+        class EmptyStream(StreamingResponse):
+            async def stream_response(self, send):
+                states = [state for _, state in _session_states(kb_settings)]
+                running = [state for state in states if state == "running"]
+                assert running == ["running"]
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": self.raw_headers,
+                    }
+                )
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-        class HoldResponse(Response):
-            def __init__(self, content, release):
-                held["stream"] = content
-                held["release"] = release
-                super().__init__(content=b"", media_type="text/event-stream")
-
-        monkeypatch.setattr(chat_router, "_ChatStreamingResponse", HoldResponse)
+        monkeypatch.setattr(chat_router, "StreamingResponse", EmptyStream)
         held_resp = client.post("/chat", json={"question": "第二问"})
         assert held_resp.status_code == 200
-        running = [state for _sid, state in _session_states(kb_settings) if state == "running"]
-        assert running == ["running"]
-        inner.portal.call(held["stream"].aclose)
-        inner.portal.call(held["release"])
+        assert held_resp.content == b""
         visible = client.get("/chat/sessions").json()["sessions"]
         assert visible == []
         assert all(state != "running" for _sid, state in _session_states(kb_settings))
