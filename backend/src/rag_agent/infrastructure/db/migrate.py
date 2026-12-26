@@ -253,6 +253,34 @@ def _v5_chat_session_lease(cur: Cursor, schema: str) -> None:
     )
 
 
+def _v6_agent_traces_cancelled_status(cur: Cursor, schema: str) -> None:
+    ident = sql.Identifier(schema)
+    cur.execute(
+        """
+        SELECT c.conname
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
+        WHERE n.nspname = %s AND t.relname = 'agent_traces'
+          AND c.contype = 'c' AND a.attname = 'status'
+        """,
+        (schema,),
+    )
+    for (name,) in cur.fetchall():
+        cur.execute(
+            sql.SQL("ALTER TABLE {}.agent_traces DROP CONSTRAINT {}").format(
+                ident, sql.Identifier(name)
+            )
+        )
+    cur.execute(
+        sql.SQL(
+            "ALTER TABLE {}.agent_traces ADD CONSTRAINT {} "
+            "CHECK (status IN ('ok', 'error', 'cancelled'))"
+        ).format(ident, sql.Identifier(f"{schema}_agent_traces_status_check"))
+    )
+
+
 # (版本号, 说明, 执行函数)。只追加，不修改已发布的版本。
 MIGRATIONS: list[tuple[int, str, Callable[[Cursor, str], None]]] = [
     (1, "documents 与 chunks", _v1_documents_and_chunks),
@@ -260,6 +288,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[Cursor, str], None]]] = [
     (3, "agent_traces：Agent 执行轨迹", _v3_agent_traces),
     (4, "users、auth_sessions、chat_sessions 与账号审计", _v4_identity_and_chat_sessions),
     (5, "chat_sessions 会话租约", _v5_chat_session_lease),
+    (6, "agent_traces 支持 cancelled 状态", _v6_agent_traces_cancelled_status),
 ]
 
 

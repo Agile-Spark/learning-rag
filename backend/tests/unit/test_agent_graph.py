@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
@@ -27,6 +28,7 @@ from rag_agent.agent.nodes.answer import EMPTY_FALLBACK, quality_gate
 from rag_agent.agent.planning.prompts import PLAN_SYSTEM
 from rag_agent.agent.planning.types import CHITCHAT_FALLBACK, MAX_STANDARD_RETRIES
 from rag_agent.agent.runtime import GRAPH_RECURSION_LIMIT, AgentRuntime
+from rag_agent.model_gateway.ledger import current_run_ledger
 from rag_agent.rag.generation.prompts import (
     FALLBACK_HEADER,
     NO_EVIDENCE_REPLY,
@@ -569,6 +571,39 @@ async def test_per_request_state_is_reset_between_turns(tmp_path: Path) -> None:
 async def test_empty_question_is_rejected(tmp_path: Path) -> None:
     events = await _run(_runtime(tmp_path), "   ")
     assert events[-1]["event"] == "error" and events[-1]["data"]["code"] == "internal"
+
+
+@pytest.mark.parametrize("close_early", [False, True])
+async def test_runtime_stream_can_be_driven_by_different_tasks(
+    tmp_path: Path, close_early: bool
+) -> None:
+    model_ledgers = []
+
+    class BoundChat(FakeChat):
+        def astream(self, *args, **kwargs):
+            model_ledgers.append(current_run_ledger())
+            return super().astream(*args, **kwargs)
+
+    runtime = _runtime(tmp_path, chat=BoundChat(intent="chitchat"))
+    stream = runtime.astream_chat("你好", _chat())
+
+    async def next_event():
+        assert current_run_ledger() is None
+        event = await anext(stream, None)
+        assert current_run_ledger() is None
+        return event
+
+    events = []
+    while (event := await asyncio.create_task(next_event())) is not None:
+        events.append(event["event"])
+        if close_early and model_ledgers:
+            await asyncio.create_task(stream.aclose())
+            break
+    assert events[0] == "meta"
+    assert model_ledgers and model_ledgers[0] is not None
+    assert all(ledger is model_ledgers[0] for ledger in model_ledgers)
+    assert ("done" in events) is not close_early
+    assert current_run_ledger() is None
 
 
 async def test_runtime_requires_authorized_context(tmp_path: Path) -> None:

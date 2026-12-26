@@ -49,16 +49,28 @@ def with_usage(
     model: str,
     usage: Usage,
     estimated: bool = False,
+    usage_status: str | None = None,
+    call_id: str | None = None,
 ) -> dict[str, Any]:
     """把一次聊天调用的用量挂到节点更新上，由 traced 写入该步轨迹。"""
     total = usage.total_tokens or (usage.prompt_tokens + usage.completion_tokens)
+    status = usage_status or ("estimated" if estimated else ("reported" if total else "unknown"))
+    if status == "unknown" and total:
+        status = "reported"
+    if status == "unknown":
+        total = 0
+        usage = Usage()
+        estimated = False
     update["_usage"] = {
         "model": model,
         "prompt_tokens": int(usage.prompt_tokens),
         "completion_tokens": int(usage.completion_tokens),
         "total_tokens": int(total),
         "estimated": bool(estimated),
+        "usage_status": status,
     }
+    if call_id is not None:
+        update["_usage"]["call_id"] = call_id
     return update
 
 

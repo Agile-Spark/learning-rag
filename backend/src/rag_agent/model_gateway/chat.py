@@ -8,7 +8,8 @@ from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
 from rag_agent.model_gateway.exceptions import ModelResponseError, translate_litellm_error
-from rag_agent.model_gateway.usage import finalize_usage, usage_from
+from rag_agent.model_gateway.ledger import RunLedger, record_current_usage
+from rag_agent.model_gateway.usage import finalize_usage_with_status, usage_from
 from rag_agent.models.schemas import ChatMessage, ChatResult, Usage
 
 
@@ -33,6 +34,12 @@ class AsyncChatStream(Protocol):
 
     @property
     def estimated(self) -> bool: ...
+
+    @property
+    def usage_status(self) -> str: ...
+
+    @property
+    def call_id(self) -> str | None: ...
 
     def __aiter__(self) -> AsyncIterator[str]: ...
 
@@ -94,6 +101,8 @@ class LiteLLMChatStream:
         self.usage = Usage()
         self.model = logical_model
         self.estimated = False
+        self.usage_status = "unknown"
+        self.call_id = RunLedger.new_call_id()
 
     def __iter__(self) -> Iterator[str]:
         options: dict[str, Any] = {"stream": True, "stream_options": {"include_usage": True}}
@@ -126,7 +135,7 @@ class LiteLLMChatStream:
                     yield str(text)
         except Exception as exc:
             raise translate_litellm_error(exc) from exc
-        self.usage, self.estimated = finalize_usage(
+        self.usage, self.estimated, self.usage_status = finalize_usage_with_status(
             self.model, self._messages, "".join(parts), reported
         )
 
@@ -160,10 +169,13 @@ class AsyncLiteLLMChatStream:
         self.usage = Usage()
         self.model = request["model"]
         self.estimated = False
+        self.usage_status = "unknown"
+        self.call_id = RunLedger.new_call_id()
 
     async def __aiter__(self) -> AsyncIterator[str]:
         parts: list[str] = []
         reported = Usage()
+        interrupted = False
         try:
             stream = await self._router.acompletion(**self._request)
             async with closing_chat_stream(stream):
@@ -182,11 +194,24 @@ class AsyncLiteLLMChatStream:
                     if text:
                         parts.append(str(text))
                         yield parts[-1]
-        except Exception as exc:
+        except BaseException as exc:
+            interrupted = True
+            if isinstance(exc, (CancelledError, GeneratorExit)):
+                raise
             raise translate_litellm_error(exc) from exc
-        self.usage, self.estimated = finalize_usage(
-            self.model, self._messages, "".join(parts), reported
-        )
+        finally:
+            self.usage, self.estimated, self.usage_status = finalize_usage_with_status(
+                self.model, self._messages, "".join(parts), reported
+            )
+            record_current_usage(
+                call_id=self.call_id,
+                model=self.model,
+                usage=self.usage,
+                usage_status=self.usage_status,
+                estimated=self.estimated,
+                completed=not interrupted,
+                interrupted=interrupted,
+            )
 
 
 class ChatModel:
@@ -283,8 +308,18 @@ class ChatModel:
         except (AttributeError, IndexError, TypeError) as exc:
             raise ModelResponseError("chat 响应缺少 choices[0].message.content。") from exc
         model = str(getattr(response, "model", None) or self.logical_model)
-        usage, estimated = finalize_usage(
+        usage, estimated, usage_status = finalize_usage_with_status(
             model, messages, str(text), usage_from(getattr(response, "usage", None))
+        )
+        call_id = RunLedger.new_call_id()
+        record_current_usage(
+            call_id=call_id,
+            model=model,
+            usage=usage,
+            usage_status=usage_status,
+            estimated=estimated,
+            completed=True,
+            interrupted=False,
         )
         return ChatResult(
             text=str(text),
@@ -292,4 +327,6 @@ class ChatModel:
             usage=usage,
             finish_reason=getattr(choice, "finish_reason", None),
             estimated=estimated,
+            usage_status=usage_status,
+            call_id=call_id,
         )

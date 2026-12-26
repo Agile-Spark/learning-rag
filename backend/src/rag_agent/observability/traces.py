@@ -17,11 +17,14 @@ from rag_agent.infrastructure.schema_bind import validate_schema_name
 _TZ = ZoneInfo("Asia/Shanghai")
 
 _USAGE_SELECT = """
-    COALESCE(SUM((step->'usage'->>'prompt_tokens')::int), 0),
-    COALESCE(SUM((step->'usage'->>'completion_tokens')::int), 0),
-    COALESCE(SUM((step->'usage'->>'total_tokens')::int), 0),
-    BOOL_OR(step ? 'usage'),
-    BOOL_OR(COALESCE((step->'usage'->>'estimated')::boolean, false))
+    COALESCE(SUM(CASE WHEN step->'usage'->>'usage_status' IS DISTINCT FROM 'unknown'
+                    THEN (step->'usage'->>'prompt_tokens')::int ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN step->'usage'->>'usage_status' IS DISTINCT FROM 'unknown'
+                    THEN (step->'usage'->>'completion_tokens')::int ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN step->'usage'->>'usage_status' IS DISTINCT FROM 'unknown'
+                    THEN (step->'usage'->>'total_tokens')::int ELSE 0 END), 0),
+    BOOL_OR(step ? 'usage' AND COALESCE(step->'usage'->>'usage_status', '') <> 'unknown'),
+    BOOL_OR(step ? 'usage' AND COALESCE((step->'usage'->>'estimated')::boolean, false))
 """
 
 _STEPS_LATERAL = """
@@ -66,20 +69,57 @@ class TraceStore:
         with borrow_connection(self._database_url, self._pool) as conn:
             conn.execute(query, params)
 
+    async def asave_cancelled(self, trace: dict[str, Any]) -> None:
+        """有界写入取消轨迹，并与会话释放/删除串行化。"""
+        async with await AsyncConnection.connect(self._database_url, autocommit=True) as conn:
+            await conn.execute("SET statement_timeout = '1500ms'")
+            await conn.execute("SET lock_timeout = '1000ms'")
+            query, params = self._insert(trace, guard_running_session=True)
+            await conn.execute(query, params)
+
     async def asave_in_transaction(self, conn: AsyncConnection, trace: dict[str, Any]) -> None:
         query, params = self._insert(trace)
         result = await conn.execute(query, params)
         if result.rowcount != 1:
             raise ValueError("轨迹 ID 已被其他请求使用。")
 
-    def _insert(self, trace: dict[str, Any]) -> tuple[sql.Composed, tuple[Any, ...]]:
+    def _insert(
+        self, trace: dict[str, Any], *, guard_running_session: bool = False
+    ) -> tuple[sql.Composed, tuple[Any, ...]]:
+        params = (
+            trace["trace_id"],
+            trace["request_id"],
+            trace["session_id"],
+            trace["user_id"],
+            trace["question"],
+            trace.get("intent"),
+            trace["status"],
+            trace.get("answer"),
+            trace.get("error"),
+            json.dumps(trace["steps"], ensure_ascii=False, default=str),
+            int(trace["latency_ms"]),
+        )
+        if guard_running_session:
+            params += (trace["session_id"], trace["user_id"], trace["request_id"])
+        values_sql = (
+            "SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s "
+            "WHERE EXISTS (SELECT 1 FROM {}.chat_sessions "
+            "WHERE session_id = %s AND owner_id::text = %s "
+            "AND state = 'running' AND active_request_id = %s FOR UPDATE)"
+            if guard_running_session
+            else "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)"
+        )
         return (
             sql.SQL(
                 """
             INSERT INTO {}.agent_traces
                 (trace_id, request_id, session_id, user_id, question, intent,
                  status, answer, error, steps, latency_ms)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+            """
+            ).format(self._schema)
+            + sql.SQL(values_sql).format(self._schema)
+            + sql.SQL(
+                """
             ON CONFLICT (trace_id) DO UPDATE SET
                 intent = EXCLUDED.intent, status = EXCLUDED.status,
                 answer = EXCLUDED.answer, error = EXCLUDED.error,
@@ -87,21 +127,10 @@ class TraceStore:
             WHERE {}.agent_traces.session_id = EXCLUDED.session_id
               AND {}.agent_traces.user_id = EXCLUDED.user_id
               AND {}.agent_traces.request_id = EXCLUDED.request_id
+              AND {}.agent_traces.status <> 'ok'
             """
             ).format(self._schema, self._schema, self._schema, self._schema),
-            (
-                trace["trace_id"],
-                trace["request_id"],
-                trace["session_id"],
-                trace["user_id"],
-                trace["question"],
-                trace.get("intent"),
-                trace["status"],
-                trace.get("answer"),
-                trace.get("error"),
-                json.dumps(trace["steps"], ensure_ascii=False, default=str),
-                int(trace["latency_ms"]),
-            ),
+            params,
         )
 
     def owned_totals(self, session_id: str, user_id: str) -> dict[str, Any]:

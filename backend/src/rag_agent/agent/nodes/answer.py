@@ -107,6 +107,8 @@ async def generate_answer(state: AgentState, runtime: Runtime[AgentDeps]) -> dic
         model=stream.model,
         usage=stream.usage,
         estimated=stream.estimated,
+        usage_status=getattr(stream, "usage_status", None),
+        call_id=getattr(stream, "call_id", None),
     )
 
 

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from rag_agent.models.schemas import ChatMessage, Usage
+
+UsageStatus = Literal["reported", "estimated", "unknown"]
 
 
 def usage_from(obj: Any) -> Usage:
@@ -60,3 +62,25 @@ def finalize_usage(
     if has_usage(estimated):
         return estimated, True
     return Usage(), False
+
+
+def finalize_usage_with_status(
+    model: str,
+    messages: list[ChatMessage],
+    completion: str,
+    reported: Usage,
+) -> tuple[Usage, bool, UsageStatus]:
+    if has_usage(reported):
+        total = reported.total_tokens or (reported.prompt_tokens + reported.completion_tokens)
+        return (
+            Usage(reported.prompt_tokens, reported.completion_tokens, total),
+            False,
+            "reported",
+        )
+    try:
+        estimated = estimate_usage(model, messages, completion)
+    except Exception:
+        return Usage(), False, "unknown"
+    if has_usage(estimated):
+        return estimated, True, "estimated"
+    return Usage(), False, "unknown"

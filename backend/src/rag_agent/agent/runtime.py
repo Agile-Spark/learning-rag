@@ -40,6 +40,7 @@ from rag_agent.agent.deps import AgentDeps, run_in_search_executor
 from rag_agent.agent.graphs.rag_qa import build_rag_graph
 from rag_agent.agent.tracing import NODE_ATTR
 from rag_agent.model_gateway.exceptions import ModelGatewayError, ModelUnavailableError
+from rag_agent.model_gateway.ledger import RunLedger, bind_run_ledger
 from rag_agent.observability.langsmith import (
     TracedChat,
     TracedReranker,
@@ -52,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 GRAPH_RECURSION_LIMIT = 64
 GRAPH_MAX_CONCURRENCY = 4
+CANCELLED_TRACE_TIMEOUT_SECONDS = 2.0
 _SUBGRAPH_NODES = frozenset({"execute_agentic", "execute_adaptive"})
 # 并行执行的同批步骤（Adaptive Send 动作、Standard 双路检索）在 trace.input 中携带顺序下标。
 _PARALLEL_ORDER_KEY = "order"
@@ -126,6 +128,16 @@ class AgentRuntime:
         # 并行步骤的更新按完成顺序到达 stream，父图 reducer 按任务顺序合并；
         # 按 trace.input 里的 order 缓冲同批步骤，保证 node 事件与 steps 和父状态一致。
         pending: dict[tuple[str, ...], list[tuple[int, str, dict[str, Any]]]] = {}
+        ledger = RunLedger()
+        closing = False
+
+        async def close_graph() -> None:
+            nonlocal closing
+            closing = True
+            with bind_run_ledger(ledger):
+                await graph_stream.aclose()
+
+        committed = False
 
         def emit_update(node: str, update: dict[str, Any]) -> list[dict[str, Any]]:
             nonlocal response, trace_id, trace_record
@@ -186,7 +198,13 @@ class AgentRuntime:
             durability="exit",
         )
         try:
-            async for namespace, mode, chunk in graph_stream:
+            while True:
+                try:
+                    # 每次驱动结束后恢复消费者上下文，迭代器可以由不同 Task 驱动。
+                    with bind_run_ledger(ledger):
+                        namespace, mode, chunk = await anext(graph_stream)
+                except StopAsyncIteration:
+                    break
                 if mode == "custom":
                     payload = cast("dict[str, Any]", chunk)
                     yield {
@@ -226,8 +244,53 @@ class AgentRuntime:
                 try:
                     await asyncio.shield(commit)
                 except asyncio.CancelledError:
-                    await asyncio.shield(commit)
+                    try:
+                        await asyncio.shield(commit)
+                    except asyncio.CancelledError:
+                        commit.cancel()
+                        raise
+                    committed = True
                     raise
+            committed = True
+        except (asyncio.CancelledError, GeneratorExit):
+
+            async def cleanup_cancelled() -> None:
+                await close_graph()
+                flush_all_pending()
+                merged_steps = _merge_cancelled_steps(steps, ledger)
+                if not committed and merged_steps and self._deps.traces is not None:
+                    trace = {
+                        "trace_id": trace_id or uuid.uuid4().hex,
+                        "request_id": request_id,
+                        "session_id": session_id,
+                        "user_id": user_id,
+                        "question": question,
+                        "status": "cancelled",
+                        "answer": None,
+                        "error": None,
+                        "steps": merged_steps,
+                        "latency_ms": int((time.monotonic() - started) * 1000),
+                    }
+                    if isinstance(self._deps.traces, TraceStore):
+                        await self._deps.traces.asave_cancelled(trace)
+                    else:
+                        await run_in_search_executor(self._deps, self._deps.traces.save, trace)
+
+            cleanup = asyncio.create_task(cleanup_cancelled())
+            try:
+                done, _ = await asyncio.wait({cleanup}, timeout=CANCELLED_TRACE_TIMEOUT_SECONDS)
+                if not done:
+                    logger.warning("取消轨迹补记超时 request_id=%s", request_id)
+                else:
+                    cleanup.result()
+            except asyncio.CancelledError:
+                logger.warning("取消轨迹补记被取消 request_id=%s", request_id)
+            except Exception:
+                logger.warning("取消轨迹补记失败 request_id=%s", request_id, exc_info=True)
+            finally:
+                if not cleanup.done():
+                    cleanup.cancel()
+            raise
         except Exception as exc:
             for event in flush_all_pending():
                 yield event
@@ -246,7 +309,8 @@ class AgentRuntime:
             yield {"event": "error", "data": {"code": code, "message": message}}
             return
         finally:
-            await graph_stream.aclose()
+            if not closing:
+                await close_graph()
         yield {
             "event": "done",
             "data": {
@@ -382,6 +446,39 @@ def _input_order(record: dict[str, Any] | None) -> int | None:
     if isinstance(order, int) and not isinstance(order, bool):
         return order
     return None
+
+
+def _merge_cancelled_steps(steps: list[dict[str, Any]], ledger: RunLedger) -> list[dict[str, Any]]:
+    merged = list(steps)
+    known = {
+        record.get("usage", {}).get("call_id")
+        for record in merged
+        if isinstance(record.get("usage"), dict)
+    }
+    for entry in ledger.entries():
+        if entry.call_id in known:
+            continue
+        usage = {
+            "model": entry.model,
+            "prompt_tokens": entry.usage.prompt_tokens if entry.usage_status != "unknown" else 0,
+            "completion_tokens": entry.usage.completion_tokens
+            if entry.usage_status != "unknown"
+            else 0,
+            "total_tokens": entry.usage.total_tokens if entry.usage_status != "unknown" else 0,
+            "estimated": entry.estimated if entry.usage_status != "unknown" else False,
+            "usage_status": entry.usage_status,
+            "call_id": entry.call_id,
+        }
+        merged.append(
+            {
+                "node": "llm_cancelled",
+                "status": "degraded",
+                "reason": "client_disconnected",
+                "summary": {"interrupted": entry.interrupted, "usage_status": entry.usage_status},
+                "usage": usage,
+            }
+        )
+    return merged
 
 
 def _describe_error(exc: Exception) -> tuple[str, str]:

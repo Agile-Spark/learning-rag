@@ -363,7 +363,9 @@ class ChatSessionService:
             raise NotFoundError("会话不存在。")
         return row
 
-    def release(self, chat: AuthorizedChat, *, started: bool) -> bool:
+    def release(
+        self, chat: AuthorizedChat, *, started: bool, unregister_lease: bool = True
+    ) -> bool:
         if chat.is_evaluation:
             return True
         hide_unstarted_create = chat.created and not started
@@ -396,7 +398,7 @@ class ChatSessionService:
                 conn.commit()
                 return updated.rowcount == 1
         finally:
-            if self._lease_keeper is not None:
+            if unregister_lease and self._lease_keeper is not None:
                 self._lease_keeper.unregister(chat.session_id, chat.request_id)
 
     def begin_delete(self, owner_id: UUID, session_id: str) -> AuthorizedChat:

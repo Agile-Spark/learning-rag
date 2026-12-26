@@ -116,5 +116,14 @@ async def plan_request(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[s
             model=result.model,
             usage=result.usage,
             estimated=result.estimated,
+            usage_status=getattr(result, "usage_status", None),
+            call_id=getattr(result, "call_id", None),
         )
-    return with_usage(update, model=result.model, usage=result.usage, estimated=result.estimated)
+    return with_usage(
+        update,
+        model=result.model,
+        usage=result.usage,
+        estimated=result.estimated,
+        usage_status=getattr(result, "usage_status", None),
+        call_id=getattr(result, "call_id", None),
+    )

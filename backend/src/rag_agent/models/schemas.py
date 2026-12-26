@@ -55,6 +55,8 @@ class ChatResult:
     usage: Usage = field(default_factory=Usage)
     finish_reason: str | None = None
     estimated: bool = False  # True 表示用量来自本地分词，不是供应商返回
+    usage_status: str = "unknown"
+    call_id: str | None = None
 
 
 @dataclass(frozen=True)

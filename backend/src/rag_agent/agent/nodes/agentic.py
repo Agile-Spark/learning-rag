@@ -119,12 +119,22 @@ async def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> di
     if decision["action"] == "finish":
         update["stop_reason"] = STOP_FINISH
         return with_usage(
-            update, model=result.model, usage=result.usage, estimated=result.estimated
+            update,
+            model=result.model,
+            usage=result.usage,
+            estimated=result.estimated,
+            usage_status=getattr(result, "usage_status", None),
+            call_id=getattr(result, "call_id", None),
         )
     if tool_calls >= MAX_AGENTIC_TOOLS:
         update["stop_reason"] = STOP_MAX_TOOLS
         return with_usage(
-            update, model=result.model, usage=result.usage, estimated=result.estimated
+            update,
+            model=result.model,
+            usage=result.usage,
+            estimated=result.estimated,
+            usage_status=getattr(result, "usage_status", None),
+            call_id=getattr(result, "call_id", None),
         )
 
     action = {
@@ -149,7 +159,12 @@ async def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> di
         else:
             update["stop_reason"] = ""
         return with_usage(
-            update, model=result.model, usage=result.usage, estimated=result.estimated
+            update,
+            model=result.model,
+            usage=result.usage,
+            estimated=result.estimated,
+            usage_status=getattr(result, "usage_status", None),
+            call_id=getattr(result, "call_id", None),
         )
 
     if key is not None:
@@ -159,7 +174,14 @@ async def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> di
     update["tool_calls"] = tool_calls + 1
     update["pending_action"] = action
     update["stop_reason"] = ""
-    return with_usage(update, model=result.model, usage=result.usage, estimated=result.estimated)
+    return with_usage(
+        update,
+        model=result.model,
+        usage=result.usage,
+        estimated=result.estimated,
+        usage_status=getattr(result, "usage_status", None),
+        call_id=getattr(result, "call_id", None),
+    )
 
 
 def _tool_summary(update: dict[str, Any]) -> dict[str, Any]:
