@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from asyncio import CancelledError
 from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
 from rag_agent.model_gateway.exceptions import ModelResponseError, translate_litellm_error
@@ -129,6 +131,25 @@ class LiteLLMChatStream:
         )
 
 
+@asynccontextmanager
+async def closing_chat_stream(stream: Any) -> AsyncIterator[None]:
+    """关闭流并保留迭代失败或取消，显式关闭时仍报告清理错误。"""
+    failed = False
+    try:
+        yield
+    except BaseException as exc:
+        failed = not isinstance(exc, GeneratorExit)
+        raise
+    finally:
+        try:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
+        except (Exception, CancelledError):
+            if not failed:
+                raise
+
+
 class AsyncLiteLLMChatStream:
     """异步消费 Router 的流式响应，并在结束时汇总用量。"""
 
@@ -145,7 +166,7 @@ class AsyncLiteLLMChatStream:
         reported = Usage()
         try:
             stream = await self._router.acompletion(**self._request)
-            try:
+            async with closing_chat_stream(stream):
                 async for chunk in stream:
                     chunk_usage = usage_from(getattr(chunk, "usage", None))
                     if chunk_usage.total_tokens or chunk_usage.prompt_tokens:
@@ -161,10 +182,6 @@ class AsyncLiteLLMChatStream:
                     if text:
                         parts.append(str(text))
                         yield parts[-1]
-            finally:
-                close = getattr(stream, "aclose", None)
-                if close is not None:
-                    await close()
         except Exception as exc:
             raise translate_litellm_error(exc) from exc
         self.usage, self.estimated = finalize_usage(

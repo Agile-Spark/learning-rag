@@ -12,7 +12,7 @@ import pytest
 from tests.support.fake_agent import FakeDocs, FakeSearch, make_deps
 
 from rag_agent.agent.deps import AgentDeps, run_in_search_executor
-from rag_agent.agent.tools import actions
+from rag_agent.agent.tools import actions, passages
 from rag_agent.agent.tools.filters import aindexed_documents
 from rag_agent.agent.tools.passages import asearch_passages, search_passages
 from rag_agent.model_gateway.exceptions import (
@@ -127,6 +127,34 @@ async def test_execute_action_classifies_without_leaking(
     monkeypatch.setattr(search, "dense", Mock(side_effect=error(sensitive)))
     deps = make_deps(tmp_path, search=search)
     assert await actions.aexecute_action(deps, _SEARCH, category="") == expected
+
+
+@pytest.mark.parametrize("dense_fails", [False, True])
+async def test_aexecute_action_classifies_sparse_first_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dense_fails: bool
+) -> None:
+    deps = make_deps(tmp_path)
+    if dense_fails:
+        monkeypatch.setattr(deps.search, "dense", Mock(side_effect=ModelRequestError("model")))
+    monkeypatch.setattr(deps.search, "sparse", Mock(side_effect=psycopg.OperationalError("db")))
+    sparse_finished = asyncio.Event()
+    completion_order: list[str] = []
+
+    async def run_in_order(_deps, search, *args):
+        if search is deps.search.sparse:
+            try:
+                return search(*args)
+            finally:
+                completion_order.append("sparse")
+                sparse_finished.set()
+        await sparse_finished.wait()
+        completion_order.append("dense")
+        return search(*args)
+
+    monkeypatch.setattr(passages, "run_in_search_executor", run_in_order)
+    expected = actions.execute_action(deps, _SEARCH, category="")
+    assert await actions.aexecute_action(deps, _SEARCH, category="") == expected
+    assert completion_order == ["sparse", "dense"]
 
 
 @pytest.mark.parametrize("action", [None, {}, {"type": "unknown"}, {"type": ["search_passages"]}])

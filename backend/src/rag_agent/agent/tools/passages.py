@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
 from rag_agent.agent.deps import AgentDeps, run_in_search_executor
@@ -52,10 +53,21 @@ async def asearch_passages(
 ) -> list[dict[str, Any]]:
     filters = await aallowed_doc_ids(deps, category=category, requested=doc_ids)
     candidate_k = _candidate_k(filters)
-    dense, sparse = await asyncio.gather(
-        run_in_search_executor(deps, deps.search.dense, query, candidate_k),
-        run_in_search_executor(deps, deps.search.sparse, query, candidate_k),
-    )
+
+    async def retrieve(
+        search: Callable[[str, int], list[dict[str, Any]]],
+    ) -> list[dict[str, Any]] | Exception:
+        try:
+            return await run_in_search_executor(deps, search, query, candidate_k)
+        except Exception as exc:
+            return exc
+
+    dense, sparse = await asyncio.gather(retrieve(deps.search.dense), retrieve(deps.search.sparse))
+    # 两路均失败时沿用同步入口的 dense 优先顺序。
+    if isinstance(dense, Exception):
+        raise dense
+    if isinstance(sparse, Exception):
+        raise sparse
     fused = fuse_hits(apply_filters(dense, filters), apply_filters(sparse, filters), FUSION_K)
     if not fused or not deps.settings.agent_rerank or deps.reranker is None:
         return fused[:top_k]

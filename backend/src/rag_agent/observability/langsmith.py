@@ -15,7 +15,6 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import AsyncIterator, Iterator, Sequence
-from contextlib import aclosing
 from typing import Any
 
 from dotenv import dotenv_values
@@ -23,7 +22,7 @@ from langsmith import traceable
 from langsmith.run_trees import get_cached_client
 
 from rag_agent.config.settings import resolve_env_file
-from rag_agent.model_gateway.chat import AsyncChatStream
+from rag_agent.model_gateway.chat import AsyncChatStream, closing_chat_stream
 from rag_agent.models.schemas import ChatMessage, ChatResult, RerankHit, Usage
 
 logger = logging.getLogger(__name__)
@@ -286,18 +285,14 @@ class _TracedChatStream(_TracedStream):
 class _AsyncTracedChatStream(_TracedStream):
     async def __aiter__(self) -> AsyncIterator[str]:
         inner_iterator = aiter(self._inner)
-        try:
+        # LangSmith 在追踪流提前关闭时不会关闭传入的迭代器。
+        async with closing_chat_stream(inner_iterator):
             traced = self._traced_stream(
                 inner_iterator, self._messages, self._temperature, self._max_tokens
             )
-            async with aclosing(traced):
+            async with closing_chat_stream(traced):
                 async for delta in traced:
                     yield delta
-        finally:
-            # LangSmith 在追踪流提前关闭时不会关闭传入的迭代器。
-            close = getattr(inner_iterator, "aclose", None)
-            if close is not None:
-                await close()
 
 
 class TracedReranker:

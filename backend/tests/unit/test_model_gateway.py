@@ -566,7 +566,8 @@ async def test_async_chat_translates_startup_and_iteration_errors() -> None:
     assert iteration_error.value.__cause__ is error
 
 
-async def test_astream_cancellation_closes_provider() -> None:
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_astream_cancellation_closes_provider(close_fails: bool) -> None:
     waiting = asyncio.Event()
     closed = asyncio.Event()
 
@@ -580,6 +581,8 @@ async def test_astream_cancellation_closes_provider() -> None:
 
         async def aclose(self):
             closed.set()
+            if close_fails:
+                raise OSError("provider cleanup failed")
 
     chat = ChatModel(FakeRouter(completion=ProviderStream()), "default")
     iterator = aiter(chat.astream([ChatMessage("user", "hi")]))
@@ -588,7 +591,37 @@ async def test_astream_cancellation_closes_provider() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert task.cancelled()
     assert closed.is_set()
+
+
+@pytest.mark.parametrize("iteration_fails", [False, True])
+async def test_astream_classifies_provider_failure_when_close_fails(iteration_fails: bool) -> None:
+    error = _litellm_error(litellm.exceptions.BadRequestError)
+    close_error = OSError("provider cleanup failed")
+
+    class ProviderStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if iteration_fails:
+                raise error
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            raise close_error
+
+    chat = ChatModel(FakeRouter(completion=ProviderStream()), "default")
+    iterator = aiter(chat.astream([ChatMessage("user", "hi")]))
+    if iteration_fails:
+        with pytest.raises(ModelRequestError) as caught:
+            await anext(iterator)
+        assert caught.value.__cause__ is error
+    else:
+        with pytest.raises(OSError) as caught:
+            await anext(iterator)
+        assert caught.value is close_error
 
 
 async def test_arerank_runs_inside_existing_loop() -> None:

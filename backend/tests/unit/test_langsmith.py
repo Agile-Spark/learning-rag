@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import aclosing
@@ -18,6 +19,7 @@ from tests.support.fake_agent import FakeChat, FakeReranker, make_deps
 
 from rag_agent.agent.graphs.rag_qa import build_rag_graph
 from rag_agent.agent.runtime import _with_traced_models
+from rag_agent.model_gateway.exceptions import ModelRequestError
 from rag_agent.models.schemas import ChatMessage, ChatResult, RerankHit, Usage
 from rag_agent.observability.langsmith import (
     ENV_NAMES,
@@ -308,3 +310,44 @@ async def test_traced_astream_closes_inner_iterator_on_early_exit() -> None:
             assert await anext(iterator) == "第一段"
         assert closed
     assert _update_of(client, _by_name(client, "chat.astream"))["outputs"]["choices"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_traced_astream_preserves_failure_when_inner_close_fails(cancel: bool) -> None:
+    started = asyncio.Event()
+    failure = ModelRequestError("model request failed")
+
+    class Stream:
+        model = "chat"
+        usage = Usage()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            if cancel:
+                await asyncio.Future()
+            raise failure
+
+        aclose = AsyncMock(side_effect=OSError("inner cleanup failed"))
+
+    client = RecordingClient()
+    stream = Stream()
+    chat = TracedChat(SimpleNamespace(astream=Mock(return_value=stream)), "chat")
+    with tracing_context(enabled=True, client=client):
+        iterator = aiter(chat.astream([ChatMessage("user", "问")]))
+        if cancel:
+            task = asyncio.create_task(anext(iterator))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert task.cancelled()
+        else:
+            with pytest.raises(ModelRequestError) as caught:
+                await anext(iterator)
+            assert caught.value is failure
+
+    stream.aclose.assert_awaited_once()
+    assert _update_of(client, _by_name(client, "chat.astream"))["error"]
