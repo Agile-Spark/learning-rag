@@ -123,6 +123,7 @@ class _ChatResponse(Response):
             return
 
         sessions = _sessions(request)
+        lease_keeper = getattr(request.app.state, "lease_keeper", None)
         owner = _owner(request)
         executor = get_search_executor(request)
         loop = asyncio.get_running_loop()
@@ -140,6 +141,13 @@ class _ChatResponse(Response):
                 return False
             else:
                 try:
+                    if lease_keeper is not None:
+                        await loop.run_in_executor(
+                            executor,
+                            lease_keeper.unregister,
+                            authorized.session_id,
+                            authorized.request_id,
+                        )
                     return await loop.run_in_executor(
                         executor, partial(sessions.release, authorized, started=started)
                     )

@@ -159,7 +159,7 @@ export interface SessionUsageTurn extends UsageTotals {
   question: string;
   created_at: string;
   latency_ms: number;
-  status: "ok" | "error";
+  status: "ok" | "error" | "cancelled";
 }
 
 export interface SessionUsage extends UsageTotals {
@@ -186,7 +186,7 @@ export interface TraceRecord {
   trace_id: string;
   question: string;
   intent: string | null;
-  status: "ok" | "error";
+  status: "ok" | "error" | "cancelled";
   answer: string | null;
   error: string | null;
   steps: TraceStep[];

@@ -70,6 +70,8 @@ async def fast_route(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str
             model=result.model,
             usage=result.usage,
             estimated=result.estimated,
+            usage_status=getattr(result, "usage_status", None),
+            call_id=getattr(result, "call_id", None),
         )
     needs_plan = parsed["needs_plan"] or bool(history)
     return with_usage(
@@ -77,4 +79,6 @@ async def fast_route(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[str
         model=result.model,
         usage=result.usage,
         estimated=result.estimated,
+        usage_status=getattr(result, "usage_status", None),
+        call_id=getattr(result, "call_id", None),
     )

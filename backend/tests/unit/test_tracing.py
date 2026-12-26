@@ -82,6 +82,7 @@ async def test_traced_preserves_signature_and_records_update(is_async, takes_run
             "completion_tokens": 3,
             "total_tokens": 8,
             "estimated": True,
+            "usage_status": "estimated",
         },
     }
     assert result["trace_record"]["steps"] == [{"node": "prior"}, record]

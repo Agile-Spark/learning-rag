@@ -45,7 +45,7 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
     conn = connect(database_url)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:-1])
+            patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:4])
             assert migrate(conn, schema) == [1, 2, 3, 4]
         owner_id = bootstrap_admin(database_url, schema, username="admin", password="password12")
         before = conn.execute(
@@ -56,11 +56,11 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
         constraint_before = conn.execute(constraint_sql, (table, constraint_name)).fetchone()
         conn.commit()
 
-        assert migrate(conn, schema) == [5]
+        assert migrate(conn, schema) == [5, 6]
         assert migrate(conn, schema) == []
         assert conn.execute(
             f'SELECT version FROM "{schema}".schema_migrations ORDER BY version'
-        ).fetchall() == [(1,), (2,), (3,), (4,), (5,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,)]
         assert conn.execute(
             "SELECT data_type, is_nullable FROM information_schema.columns "
             "WHERE table_schema = %s AND table_name = 'chat_sessions' "
@@ -81,6 +81,20 @@ def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> N
         with pytest.raises(errors.CheckViolation) as exc:
             conn.execute(f"UPDATE {table} SET active_request_id = NULL")
         assert exc.value.diag.constraint_name == constraint_name
+        conn.rollback()
+        conn.execute(
+            f'INSERT INTO "{schema}".agent_traces '
+            "(trace_id, request_id, session_id, user_id, question, status, steps, latency_ms) "
+            "VALUES (%s, %s, %s, %s, %s, 'cancelled', '[]'::jsonb, 0)",
+            (uuid.uuid4().hex, request_id, session_id, str(owner_id), "test"),
+        )
+        with pytest.raises(errors.CheckViolation):
+            conn.execute(
+                f'INSERT INTO "{schema}".agent_traces '
+                "(trace_id, request_id, session_id, user_id, question, status, steps, latency_ms) "
+                "VALUES (%s, %s, %s, %s, %s, 'unknown', '[]'::jsonb, 0)",
+                (uuid.uuid4().hex, request_id, session_id, str(owner_id), "test"),
+            )
         conn.rollback()
     finally:
         drop_schema(conn, schema)

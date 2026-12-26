@@ -17,11 +17,14 @@ from rag_agent.infrastructure.schema_bind import validate_schema_name
 _TZ = ZoneInfo("Asia/Shanghai")
 
 _USAGE_SELECT = """
-    COALESCE(SUM((step->'usage'->>'prompt_tokens')::int), 0),
-    COALESCE(SUM((step->'usage'->>'completion_tokens')::int), 0),
-    COALESCE(SUM((step->'usage'->>'total_tokens')::int), 0),
-    BOOL_OR(step ? 'usage'),
-    BOOL_OR(COALESCE((step->'usage'->>'estimated')::boolean, false))
+    COALESCE(SUM(CASE WHEN step->'usage'->>'usage_status' IS DISTINCT FROM 'unknown'
+                    THEN (step->'usage'->>'prompt_tokens')::int ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN step->'usage'->>'usage_status' IS DISTINCT FROM 'unknown'
+                    THEN (step->'usage'->>'completion_tokens')::int ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN step->'usage'->>'usage_status' IS DISTINCT FROM 'unknown'
+                    THEN (step->'usage'->>'total_tokens')::int ELSE 0 END), 0),
+    BOOL_OR(step ? 'usage' AND COALESCE(step->'usage'->>'usage_status', '') <> 'unknown'),
+    BOOL_OR(step ? 'usage' AND COALESCE((step->'usage'->>'estimated')::boolean, false))
 """
 
 _STEPS_LATERAL = """
@@ -87,8 +90,9 @@ class TraceStore:
             WHERE {}.agent_traces.session_id = EXCLUDED.session_id
               AND {}.agent_traces.user_id = EXCLUDED.user_id
               AND {}.agent_traces.request_id = EXCLUDED.request_id
+              AND {}.agent_traces.status <> 'ok'
             """
-            ).format(self._schema, self._schema, self._schema, self._schema),
+            ).format(self._schema, self._schema, self._schema, self._schema, self._schema),
             (
                 trace["trace_id"],
                 trace["request_id"],

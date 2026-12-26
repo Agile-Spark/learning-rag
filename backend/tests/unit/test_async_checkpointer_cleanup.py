@@ -18,7 +18,7 @@ async def test_aopen_checkpointer_closes_pool_when_setup_fails(
     monkeypatch.setattr(checkpoints, "AsyncConnectionPool", MagicMock(return_value=pool))
     saver = MagicMock()
     saver.setup = AsyncMock(side_effect=error)
-    monkeypatch.setattr(checkpoints, "AsyncPostgresSaver", MagicMock(return_value=saver))
+    monkeypatch.setattr(checkpoints, "SlimCheckpointSaver", MagicMock(return_value=saver))
 
     with pytest.raises(type(error)):
         await checkpoints.aopen_checkpointer("postgresql://db", "ingest_test_abc")

@@ -274,6 +274,15 @@ class _TracedStream:
     def estimated(self) -> bool:
         return bool(getattr(self._inner, "estimated", False))
 
+    @property
+    def usage_status(self) -> str:
+        return str(getattr(self._inner, "usage_status", "unknown"))
+
+    @property
+    def call_id(self) -> str | None:
+        value = getattr(self._inner, "call_id", None)
+        return str(value) if value is not None else None
+
 
 class _TracedChatStream(_TracedStream):
     def __iter__(self) -> Iterator[str]:

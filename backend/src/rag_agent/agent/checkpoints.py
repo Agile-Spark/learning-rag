@@ -16,6 +16,7 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
 )
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.constants import TASKS
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -23,6 +24,37 @@ from psycopg_pool import AsyncConnectionPool
 from rag_agent.infrastructure.schema_bind import validate_schema_name
 
 AsyncCheckpointPool = AsyncConnectionPool[AsyncConnection[DictRow]]
+
+_CONTROL_CHANNELS = {str(TASKS)}
+
+
+def _is_retained_channel(key: str) -> bool:
+    return (
+        key == "messages"
+        or key.startswith("__")
+        or key.startswith("branch:")
+        or key in _CONTROL_CHANNELS
+    )
+
+
+class SlimCheckpointSaver(AsyncPostgresSaver):
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        slim = dict(checkpoint)
+        for field in ("channel_values", "channel_versions"):
+            values = checkpoint.get(field) or {}
+            slim[field] = {
+                key: value for key, value in values.items() if _is_retained_channel(str(key))
+            }
+        slim_versions = {
+            key: value for key, value in new_versions.items() if _is_retained_channel(str(key))
+        }
+        return await super().aput(config, slim, metadata, slim_versions)
 
 
 def _message_role_and_content(message: Any) -> tuple[str, str, dict[str, Any]]:
@@ -66,7 +98,7 @@ async def aopen_checkpointer(
     )
     try:
         await pool.open()
-        saver = AsyncPostgresSaver(pool)
+        saver = SlimCheckpointSaver(pool)
         await saver.setup()
         return pool, saver
     except BaseException:
@@ -111,7 +143,7 @@ async def acheckpoint_transaction(
     connection = source.connection() if is_pool else nullcontext(source)
     async with nullcontext() if is_pool else saver.lock, connection as conn:
         async with conn.transaction():
-            yield conn, AsyncPostgresSaver(conn, serde=saver.serde)
+            yield conn, type(saver)(conn, serde=saver.serde)
 
 
 class CompletedTurnSaver(BaseCheckpointSaver):
