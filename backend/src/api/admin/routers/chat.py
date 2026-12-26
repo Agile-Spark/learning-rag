@@ -51,7 +51,12 @@ class ChatRequest(BaseModel):
 
 def _sessions(request: Request) -> ChatSessionService:
     settings = get_settings(request)
-    return ChatSessionService(settings.database_url, settings.schema)
+    return ChatSessionService(
+        settings.database_url,
+        settings.schema,
+        lease_ttl_seconds=settings.chat_session_lease_ttl_seconds,
+        lease_keeper=getattr(request.app.state, "lease_keeper", None),
+    )
 
 
 def _traces(request: Request) -> TraceStore:

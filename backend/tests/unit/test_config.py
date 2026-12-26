@@ -7,6 +7,12 @@ import pytest
 from rag_agent.config import ConfigError, load_settings
 from rag_agent.rag.generation.risk import DEFAULT_HIGH_RISK_KEYWORDS, is_high_risk
 
+_LEASE_ENV = (
+    "RAG_CHAT_SESSION_LEASE_TTL_SECONDS",
+    "RAG_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS",
+    "RAG_CHAT_SESSION_LEASE_MAX_SECONDS",
+)
+
 
 @pytest.fixture(autouse=True)
 def _isolate_default_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -43,6 +49,7 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "RAG_JUDGE_TIMEOUT_SECONDS",
         "RAG_HIGH_RISK_KEYWORDS",
         "RAG_RERANK_MODEL",
+        *_LEASE_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -414,3 +421,36 @@ def test_invalid_model_settings_rejected(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.setenv("RAG_MODEL_CONFIG", str(tmp_path / "missing.yaml"))
     with pytest.raises(ConfigError, match="不存在"):
         load_settings()
+
+
+@pytest.mark.parametrize("override", [None, (8, 2, 8), (20, 3, 91)])
+def test_chat_lease_settings(monkeypatch, tmp_path, override) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    if override is not None:
+        for name, value in zip(_LEASE_ENV, override, strict=True):
+            monkeypatch.setenv(name, str(value))
+    settings = load_settings()
+    assert (
+        settings.chat_session_lease_ttl_seconds,
+        settings.chat_session_heartbeat_interval_seconds,
+        settings.chat_session_lease_max_seconds,
+    ) == (override or (60, 15, 900))
+
+
+@pytest.mark.parametrize(
+    "values",
+    [("0", "1", "3"), ("2", "-1", "3"), ("2", "1", "3.5"), ("2", "2", "4"), ("3", "1", "2")],
+)
+def test_invalid_chat_lease_settings(monkeypatch, tmp_path, values) -> None:
+    _set_valid_env(monkeypatch, tmp_path)
+    for name, value in zip(_LEASE_ENV, values, strict=True):
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError, match="RAG_CHAT_SESSION_"):
+        load_settings()
+
+
+def test_env_example_documents_chat_lease_defaults() -> None:
+    env_example = Path(__file__).resolve().parents[2] / ".env.example"
+    text = env_example.read_text(encoding="utf-8")
+    for name, value in zip(_LEASE_ENV, (60, 15, 900), strict=True):
+        assert f"{name}={value}" in text

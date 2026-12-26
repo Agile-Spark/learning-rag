@@ -18,6 +18,7 @@ from rag_agent.agent.planning.parse import parse_agentic_decision
 from rag_agent.agent.planning.prompts import build_agentic_messages
 from rag_agent.agent.planning.types import (
     AGENTIC_TIMEOUT_S,
+    AGENTIC_TOOL_FAILURE_LIMIT,
     AUX_MAX_TOKENS,
     CONSECUTIVE_DUP_LIMIT,
     MAX_AGENTIC_ITERS,
@@ -26,7 +27,7 @@ from rag_agent.agent.planning.types import (
     TOP_K,
 )
 from rag_agent.agent.state import history_of
-from rag_agent.agent.tools.actions import action_key, run_action
+from rag_agent.agent.tools.actions import action_key, execute_action
 from rag_agent.agent.tracing import degraded, traced, with_usage
 from rag_agent.model_gateway.exceptions import ModelGatewayError
 
@@ -39,6 +40,7 @@ STOP_MAX_ITERS = "max_iters"
 STOP_MAX_TOOLS = "max_tools"
 STOP_DUPLICATES = "duplicate_limit"
 STOP_MODEL_ERROR = "model_error"
+STOP_TOOL_ERROR = "tool_error"
 
 
 def _clip(text: str) -> str:
@@ -128,11 +130,11 @@ def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str
     action = {
         "id": f"t{iteration}",
         "type": decision["name"],
-        "query": decision.get("query") or question,
-        "titles": decision.get("titles") or [],
-        "category": decision.get("category") or category,
-        "title_keywords": decision.get("title_keywords") or [],
-        "doc_ids": [],
+        "query": question if decision["query"] == "" else decision["query"],
+        "category": category if decision["category"] == "" else decision["category"],
+        "titles": decision["titles"],
+        "title_keywords": decision["title_keywords"],
+        "doc_ids": decision["doc_ids"],
     }
     key = action_key(action)
     seen_calls = list(state.get("seen_calls") or [])
@@ -150,7 +152,8 @@ def agentic_decide(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str
             update, model=result.model, usage=result.usage, estimated=result.estimated
         )
 
-    seen_calls.append(key)
+    if key is not None:
+        seen_calls.append(key)
     update["consecutive_dups"] = 0
     update["seen_calls"] = seen_calls
     update["tool_calls"] = tool_calls + 1
@@ -163,6 +166,8 @@ def _tool_summary(update: dict[str, Any]) -> dict[str, Any]:
     return {
         "hits": len(update.get("hits") or []),
         "observations": len(update.get("observations") or []),
+        "stop_reason": update.get("stop_reason", ""),
+        "error_code": update.get("error_code"),
     }
 
 
@@ -178,7 +183,10 @@ def agentic_tool(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str, 
     deps = runtime.context
     action = dict(state.get("pending_action") or {})
     category = state.get("category", "")
-    payload = run_action(deps, action, category=category, top_k=TOP_K)
+    deadline_at = float(state.get("deadline_at") or 0.0)
+    if deadline_at > 0 and time.time() >= deadline_at:
+        return {"pending_action": None, "stop_reason": STOP_TIMEOUT}
+    payload = execute_action(deps, action, category=category, top_k=TOP_K)
     hits = list(state.get("hits") or [])
     seen = set(state.get("seen_chunks") or [])
     for hit in payload.get("hits") or []:
@@ -186,16 +194,42 @@ def agentic_tool(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str, 
         if chunk_id not in seen:
             seen.add(chunk_id)
             hits.append(hit)
-    observations = [
-        *list(state.get("observations") or []),
-        _observe(action.get("type", ""), payload),
-    ]
-    return {
+    observations = list(state.get("observations") or [])
+    error_code = payload.get("error_code")
+    failures = int(state.get("consecutive_tool_failures") or 0)
+    successes = int(state.get("tool_successes") or 0)
+    errors = list(state.get("tool_errors") or [])
+    update: dict[str, Any] = {
         "hits": hits,
         "seen_chunks": sorted(seen),
         "observations": observations,
         "pending_action": None,
+        "stop_reason": "",
     }
+    if error_code is None:
+        observations.append(_observe(action.get("type", ""), payload))
+        update["consecutive_tool_failures"] = 0
+        update["tool_successes"] = successes + 1
+        return update
+    failures += 1
+    errors.append(
+        {
+            "tool": action.get("type", ""),
+            "error_code": error_code,
+            "retryable": bool(payload.get("retryable")),
+        }
+    )
+    observations.append(f"{action.get('type', '')} 执行失败（{error_code}）")
+    update.update(
+        {
+            "consecutive_tool_failures": failures,
+            "tool_errors": errors,
+            "error_code": error_code,
+        }
+    )
+    if not payload.get("retryable") or failures >= AGENTIC_TOOL_FAILURE_LIMIT:
+        update["stop_reason"] = STOP_TOOL_ERROR
+    return degraded(update, f"{action.get('type', '')} 执行失败：{error_code}")
 
 
 def _audit_summary(update: dict[str, Any]) -> dict[str, Any]:
@@ -205,6 +239,7 @@ def _audit_summary(update: dict[str, Any]) -> dict[str, Any]:
         "next_action": update["next_action"],
         "verdict": audit["verdict"],
         "conflicts": len(audit["conflicts"]),
+        **{key: audit[key] for key in ("tool_errors", "error_codes") if key in audit},
     }
 
 
@@ -221,9 +256,31 @@ def agentic_audit(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str,
     deps = runtime.context
     question = state.get("rewritten_query") or state.get("question", "")
     hits = list(state.get("hits") or [])
+    tool_errors = list(state.get("tool_errors") or [])
+    tool_successes = int(state.get("tool_successes") or 0)
     tool_calls = int(state.get("tool_calls", 0))
     need = state.get("need") or {}
     signals = need.get("signals") or {}
+    if not hits and tool_errors and tool_successes == 0:
+        codes = [item.get("error_code") for item in tool_errors]
+        return {
+            "reranked_results": [],
+            "evidence_score": 0.0,
+            "evidence_sufficient": False,
+            "evidence_audit": {
+                "verdict": "tool_unavailable",
+                "next_action": "tool_unavailable",
+                "relevance": 0.0,
+                "gaps": [],
+                "conflicts": [],
+                "tool_errors": len(tool_errors),
+                "error_codes": codes,
+            },
+            "partial": False,
+            "coverage_gaps": [],
+            "next_action": "tool_unavailable",
+            "fixed_reply": "tool_unavailable",
+        }
     audit = audit_evidence(
         state.get("question", "") or question,
         hits,
@@ -238,17 +295,25 @@ def agentic_audit(state: AgenticState, runtime: Runtime[AgentDeps]) -> dict[str,
     )
     verdict = audit["verdict"]
     action = audit["next_action"]
+    gaps = list(audit["gaps"])
     update: dict[str, Any] = {
         "reranked_results": hits,
         "evidence_score": audit["relevance"],
         "evidence_sufficient": verdict in ("sufficient", "partial"),
         "evidence_audit": audit,
         "partial": verdict == "partial",
-        "coverage_gaps": audit["gaps"],
+        "coverage_gaps": gaps,
         "next_action": action,
     }
     if action in ("refuse", "clarify"):
         update["evidence_sufficient"] = False
         update["partial"] = False
         update["fixed_reply"] = "no_evidence" if action == "refuse" else "clarify"
+    elif tool_errors:
+        update["partial"] = True
+        for item in tool_errors:
+            gap = f"部分检索工具暂不可用（{item.get('error_code')}）"
+            if gap not in gaps:
+                gaps.append(gap)
+        update["coverage_gaps"] = gaps
     return update

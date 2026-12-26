@@ -4,7 +4,9 @@ import threading
 import uuid
 
 import pytest
+from psycopg import errors
 
+from rag_agent.identity.bootstrap import bootstrap_admin
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.infrastructure.db.migrate import MIGRATIONS, migrate
 from rag_agent.infrastructure.db.schema import SchemaError, drop_schema, schema_exists, table_exists
@@ -28,6 +30,60 @@ def test_migrate_idempotent(database_url: str, temp_schema: str) -> None:
             cur.execute("SELECT COUNT(*) FROM pg_extension WHERE extname = 'vector'")
             assert cur.fetchone()[0] == 1
     finally:
+        conn.close()
+
+
+def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> None:
+    schema = f"ingest_test_{uuid.uuid4().hex[:12]}"
+    table = f'"{schema}".chat_sessions'
+    constraint_name = f"{schema}_chat_sessions_running_lock"
+    session_id, request_id = uuid.uuid4().hex, uuid.uuid4().hex
+    constraint_sql = (
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conrelid = %s::regclass AND conname = %s"
+    )
+    conn = connect(database_url)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr("rag_agent.infrastructure.db.migrate.MIGRATIONS", MIGRATIONS[:-1])
+            assert migrate(conn, schema) == [1, 2, 3, 4]
+        owner_id = bootstrap_admin(database_url, schema, username="admin", password="password12")
+        before = conn.execute(
+            f"INSERT INTO {table} (session_id, owner_id, title, state, active_request_id) "
+            "VALUES (%s, %s, '旧会话', 'running', %s) RETURNING *",
+            (session_id, owner_id, request_id),
+        ).fetchone()
+        constraint_before = conn.execute(constraint_sql, (table, constraint_name)).fetchone()
+        conn.commit()
+
+        assert migrate(conn, schema) == [5]
+        assert migrate(conn, schema) == []
+        assert conn.execute(
+            f'SELECT version FROM "{schema}".schema_migrations ORDER BY version'
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,)]
+        assert conn.execute(
+            "SELECT data_type, is_nullable FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = 'chat_sessions' "
+            "AND column_name = 'lease_expires_at'",
+            (schema,),
+        ).fetchone() == ("timestamp with time zone", "YES")
+        index = conn.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = %s AND indexname = %s",
+            (schema, f"{schema}_chat_sessions_running_lease_idx"),
+        ).fetchone()
+        assert index is not None
+        assert "(lease_expires_at) WHERE (state = 'running'::text)" in index[0]
+        assert constraint_before is not None
+        assert (
+            conn.execute(constraint_sql, (table, constraint_name)).fetchone() == constraint_before
+        )
+        assert conn.execute(f"SELECT * FROM {table}").fetchone() == (*before, None)
+        with pytest.raises(errors.CheckViolation) as exc:
+            conn.execute(f"UPDATE {table} SET active_request_id = NULL")
+        assert exc.value.diag.constraint_name == constraint_name
+        conn.rollback()
+    finally:
+        drop_schema(conn, schema)
         conn.close()
 
 

@@ -655,7 +655,13 @@ def test_adaptive_run_action_degrades_with_fixed_lane_shape(
     runtime = _rt(deps)
 
     def boom(deps, action, *, category, top_k):
-        raise RuntimeError("boom-search")
+        return {
+            "ok": False,
+            "hits": [],
+            "documents": [],
+            "error_code": "tool_execution_error",
+            "retryable": True,
+        }
 
     monkeypatch.setattr(adaptive_nodes, "run_action", boom)
     action = {"id": "lane-1", "type": "search_passages", "query": "坏查询"}
@@ -668,12 +674,12 @@ def test_adaptive_run_action_degrades_with_fixed_lane_shape(
             "query": "坏查询",
             "ok": False,
             "hits": [],
-            "error": "RuntimeError: boom-search",
+            "error": "tool_execution_error",
         }
     ]
     record = update["trace"][-1]
     assert record["node"] == "adaptive_run_action" and record["status"] == "degraded"
-    assert record["reason"] == "动作 lane-1(search_passages) 执行失败：boom-search"
+    assert record["reason"] == "动作 lane-1(search_passages) 执行失败：tool_execution_error"
 
     def interrupt(deps, action, *, category, top_k):
         raise KeyboardInterrupt

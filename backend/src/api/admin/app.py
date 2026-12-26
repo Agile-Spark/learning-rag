@@ -6,6 +6,7 @@ frontend 前端的 Vite 代理会去掉 /api 前缀，所以同一组路由同�
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -25,6 +26,7 @@ from api.admin.deps import (
 from api.admin.routers import assert_routes_classified, include_business_routers
 from api.admin.security import LoginLimiter
 from api.admin.workers import spawn_ingestion_worker
+from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, Settings, load_settings
@@ -40,6 +42,7 @@ from rag_agent.rag.adapters.vector_store import build_vector_store
 
 _DOC_PATHS = {"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
 _PUBLIC_CACHE_PATHS = {"/health", "/api/health"}
+logger = logging.getLogger("uvicorn.error").getChild(__name__)
 
 
 def _sanitize_validation(errors: list[dict]) -> list[dict]:
@@ -101,19 +104,37 @@ def create_app(
             jobs.recover_stale(store)
         finally:
             conn.close()
-        vector_store = build_vector_store(
-            loaded.database_url, loaded.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
+        recovered = ChatSessionService(
+            loaded.database_url,
+            loaded.schema,
+            lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
+        ).recover_stale()
+        logger.info("启动时回收过期会话租约 %d 条", recovered)
+        lease_keeper = LeaseKeeper(
+            loaded.database_url,
+            loaded.schema,
+            lease_ttl_seconds=loaded.chat_session_lease_ttl_seconds,
+            heartbeat_interval_seconds=loaded.chat_session_heartbeat_interval_seconds,
+            lease_max_seconds=loaded.chat_session_lease_max_seconds,
         )
-        app.state.vector_store = vector_store
+        app.state.lease_keeper = lease_keeper
+        vector_store = None
         try:
+            lease_keeper.start()
+            vector_store = build_vector_store(
+                loaded.database_url, loaded.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
+            )
+            app.state.vector_store = vector_store
             yield
         finally:
+            lease_keeper.stop()
             if app.state.agent is not None:
                 app.state.agent.close()
             pool = getattr(app.state, "checkpoint_pool", None)
             if pool is not None:
                 pool.close()
-            await vector_store.close()
+            if vector_store is not None:
+                await vector_store.close()
 
     docs = _docs_enabled(settings)
     app = FastAPI(
@@ -142,6 +163,7 @@ def create_app(
     app.state.login_limiter = LoginLimiter()
     app.state.checkpointer = None
     app.state.checkpoint_pool = None
+    app.state.lease_keeper = None
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:

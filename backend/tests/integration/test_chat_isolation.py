@@ -9,9 +9,10 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from tests.integration.conftest import ADMIN_PASSWORD, ADMIN_USER, BrowserClient, InlineWorker
+from tests.integration.test_chat_api import ATTENDANCE_PAGES, ATTENDANCE_QUESTION
 from tests.support.fake_agent import FakeChat
 from tests.support.fake_embedder import FakeEmbedder
-from tests.support.pdfs import ARTICLE_PAGES, make_pdf
+from tests.support.pdfs import make_pdf
 
 from api.admin.app import create_app
 from rag_agent.config import Settings
@@ -62,7 +63,7 @@ def _setup_users(kb_settings: Settings, worker: InlineWorker, chat: FakeChat):
 
 
 def _ingest(admin: BrowserClient, tmp_path: Path) -> str:
-    pdf = make_pdf(tmp_path / "a.pdf", ARTICLE_PAGES).read_bytes()
+    pdf = make_pdf(tmp_path / "a.pdf", ATTENDANCE_PAGES).read_bytes()
     doc_id = admin.post(
         "/documents",
         files={"file": ("a.pdf", pdf, "application/pdf")},
@@ -146,8 +147,8 @@ def test_repeat_send_conflicts_and_roles_share_knowledge(
     chat = FakeChat(rewrite="迟到的规定")
     app, admin, _jia_id, _yi_id = _setup_users(kb_settings, worker, chat)
     try:
-        doc_id = _ingest(admin, tmp_path)
-        question = admin.get(f"/documents/{doc_id}/chunks").json()["items"][0]["text"]
+        _ingest(admin, tmp_path)
+        question = ATTENDANCE_QUESTION
         with TestClient(app) as jia_inner, TestClient(app) as yi_inner:
             jia = BrowserClient(jia_inner)
             yi = BrowserClient(yi_inner)

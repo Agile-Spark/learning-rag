@@ -33,6 +33,9 @@ DEFAULT_RERANK_MODEL = "rerank-default"
 # Agent：检索证据达到这个分数才认为「有依据」，否则拒答。分数含义见 agent/nodes/evaluate.py。
 DEFAULT_AGENT_EVIDENCE_THRESHOLD = 0.6
 DEFAULT_JUDGE_TIMEOUT_SECONDS = 20.0
+DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS = 60
+DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS = 15
+DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS = 900
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,9 @@ class Settings:
     trusted_origins: tuple[str, ...] = DEFAULT_TRUSTED_ORIGINS
     cookie_secure: bool = False
     cookie_name: str = "nexa_session"
+    chat_session_lease_ttl_seconds: int = DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS
+    chat_session_heartbeat_interval_seconds: int = DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS
+    chat_session_lease_max_seconds: int = DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS
 
     @property
     def upload_dir(self) -> Path:
@@ -125,6 +131,9 @@ class _EnvValues(BaseSettings):
     rag_rerank_model: str | None = None
     rag_agent_rerank: str | None = None
     rag_agent_evidence_threshold: str | None = None
+    rag_chat_session_lease_ttl_seconds: str | None = None
+    rag_chat_session_heartbeat_interval_seconds: str | None = None
+    rag_chat_session_lease_max_seconds: str | None = None
     # 已移除的选项：仍被设置时只警告，不生效。
     rag_embed_backend: str | None = None
     rag_schema: str | None = None
@@ -286,6 +295,26 @@ def load_settings() -> Settings:
     if app_env == "production" and not cookie_secure:
         raise ConfigError("生产环境必须启用安全 Cookie（RAG_AUTH_COOKIE_SECURE=true）。")
     cookie_name = "__Host-nexa_session" if cookie_secure else "nexa_session"
+    lease_ttl = _positive_int(
+        "RAG_CHAT_SESSION_LEASE_TTL_SECONDS",
+        values.rag_chat_session_lease_ttl_seconds or "",
+        DEFAULT_CHAT_SESSION_LEASE_TTL_SECONDS,
+    )
+    heartbeat = _positive_int(
+        "RAG_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS",
+        values.rag_chat_session_heartbeat_interval_seconds or "",
+        DEFAULT_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS,
+    )
+    lease_max = _positive_int(
+        "RAG_CHAT_SESSION_LEASE_MAX_SECONDS",
+        values.rag_chat_session_lease_max_seconds or "",
+        DEFAULT_CHAT_SESSION_LEASE_MAX_SECONDS,
+    )
+    if not heartbeat < lease_ttl <= lease_max:
+        raise ConfigError(
+            "必须满足 RAG_CHAT_SESSION_HEARTBEAT_INTERVAL_SECONDS < "
+            "RAG_CHAT_SESSION_LEASE_TTL_SECONDS <= RAG_CHAT_SESSION_LEASE_MAX_SECONDS。"
+        )
     from rag_agent.infrastructure.schema_bind import assert_schema_binding, default_schema
 
     schema = default_schema(REAL_MODEL_NAME, EMBEDDING_DIM)
@@ -340,4 +369,7 @@ def load_settings() -> Settings:
         trusted_origins=trusted_origins,
         cookie_secure=cookie_secure,
         cookie_name=cookie_name,
+        chat_session_lease_ttl_seconds=lease_ttl,
+        chat_session_heartbeat_interval_seconds=heartbeat,
+        chat_session_lease_max_seconds=lease_max,
     )

@@ -50,7 +50,11 @@ def after_adaptive(state: AgentState) -> str:
 
 def after_agentic(state: AgentState) -> str:
     action = state.get("next_action")
-    return "reply_fixed" if action in ("refuse", "clarify") else "assemble_context"
+    return (
+        "reply_fixed"
+        if action in ("refuse", "clarify", "tool_unavailable") or state.get("fixed_reply")
+        else "assemble_context"
+    )
 
 
 def after_gate(state: AgentState) -> str:

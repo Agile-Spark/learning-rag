@@ -8,9 +8,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from langchain_core.messages import HumanMessage
+from langgraph.runtime import Runtime
 from tests.support.fake_agent import FakeChat, make_deps, make_hit, unavailable
 
+from api.admin.public import project_trace
 from rag_agent.agent.graphs.adaptive import build_adaptive_graph
 from rag_agent.agent.graphs.agentic import build_agentic_graph
 from rag_agent.agent.nodes import agentic as agentic_nodes
@@ -20,9 +23,12 @@ from rag_agent.agent.nodes.agentic import (
     STOP_MAX_ITERS,
     STOP_MAX_TOOLS,
     STOP_TIMEOUT,
+    STOP_TOOL_ERROR,
 )
 from rag_agent.agent.planning.prompts import AGENTIC_SYSTEM
+from rag_agent.agent.planning.validate import validate_plan
 from rag_agent.agent.runtime import GRAPH_MAX_CONCURRENCY
+from rag_agent.agent.tools import actions as action_tools
 
 QUESTION = "迟到怎么处理？"
 HIT_TEXT = "迟到超过30分钟按旷工半天处理。"
@@ -275,10 +281,143 @@ def test_agentic_wall_clock_timeout_uses_deadline_at(tmp_path: Path, monkeypatch
     deps = make_deps(tmp_path, chat=chat, search=search)
     output = _run_agentic(deps)
 
-    assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_decide", "agentic_audit"]
-    assert _decide_stops(output) == ["", STOP_TIMEOUT]
+    assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_audit"]
+    assert _decide_stops(output) == [""]
     assert len(chat.complete_calls) == 1
     assert _usage_total(output["trace"]) == 16
+    assert search.calls == []
+    assert output["trace"][1]["summary"]["stop_reason"] == STOP_TIMEOUT
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_queries", "code"),
+    [
+        (ConnectionError, ["q1", "q2"], "tool_connection_error"),
+        (ValueError, ["q1"], "invalid_action_params"),
+    ],
+)
+def test_agentic_tool_failure_circuit_breaker(tmp_path, failure, expected_queries, code) -> None:
+    secret = "SELECT private FROM vault; postgresql://u:SECRET@example.invalid/db"
+    queries = ["q1", "q2", "q3"]
+    search = ScriptedSearch(script={query: [failure(secret)] for query in queries})
+    chat = FakeChat(
+        agentic=[{"action": "tool", "name": "search_passages", "query": q} for q in queries]
+    )
+    output = _run_agentic(make_deps(tmp_path, chat=chat, search=search))
+    assert search.calls == expected_queries
+    assert _nodes(output) == ["agentic_decide", "agentic_tool"] * len(expected_queries) + [
+        "agentic_audit"
+    ]
+    assert output["trace"][-2]["summary"]["stop_reason"] == STOP_TOOL_ERROR
+    assert output["fixed_reply"] == output["next_action"] == "tool_unavailable"
+    projected = project_trace({"steps": output["trace"]})
+    audit_summary = projected["steps"][-1]["summary"]
+    assert audit_summary["tool_errors"] == len(expected_queries)
+    assert audit_summary["error_codes"] == [code] * len(expected_queries)
+    assert projected["steps"][-2]["summary"]["error_code"] == code
+    assert "SECRET" not in str(projected) and "SELECT private" not in str(projected)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"query": {"value": "考勤"}},
+        {"query": False},
+        {"category": 0},
+        {"titles": 12},
+        {"titles": [None]},
+        {"doc_ids": ["doc1", 12]},
+        {"title_keywords": False},
+    ],
+)
+@pytest.mark.parametrize("mode", ["agentic", "adaptive"])
+def test_malformed_model_action_is_rejected_in_subgraph(tmp_path, monkeypatch, params, mode):
+    executed = []
+    monkeypatch.setattr(
+        action_tools,
+        "run_action",
+        lambda *args, **kwargs: executed.append(args) or {"hits": []},
+    )
+    fields = {"query": QUESTION, **params}
+    if mode == "agentic":
+        chat = FakeChat(agentic=[{"action": "tool", "name": "search_passages", **fields}])
+        output = _run_agentic(make_deps(tmp_path, chat=chat))
+        assert _nodes(output) == ["agentic_decide", "agentic_tool", "agentic_audit"]
+        assert len(chat.complete_calls) == 1
+        assert output["fixed_reply"] == "tool_unavailable"
+        assert output["trace"][1]["summary"]["error_code"] == "invalid_action_params"
+        assert output["trace"][1]["summary"]["stop_reason"] == STOP_TOOL_ERROR
+    else:
+        plan = validate_plan(
+            {"mode": "adaptive", "actions": [{"type": "search_passages", **fields}]},
+            question=QUESTION,
+            rewritten="",
+            category="",
+        )
+        output = _run_adaptive(make_deps(tmp_path), plan["actions"])
+        steps = [step for step in output["trace"] if step["node"] == "adaptive_run_action"]
+        assert steps
+        assert all(step["summary"]["error"] == "invalid_action_params" for step in steps)
+    assert executed == []
+
+
+def test_agentic_success_resets_failure_count_and_does_not_expose_tool_exception(tmp_path) -> None:
+    secret = "SELECT private FROM vault; postgresql://u:SECRET@example.invalid/db"
+    search = ScriptedSearch(script={"q": [ConnectionError(secret), [], ConnectionError(secret)]})
+    runtime = Runtime(context=make_deps(tmp_path, search=search))
+    state = _agentic_input()
+    for count in [1, 0, 1]:
+        state["pending_action"] = {"type": "search_passages", "query": "q"}
+        state.update(agentic_nodes.agentic_tool(state, runtime))
+        assert state["consecutive_tool_failures"] == count
+        assert state["stop_reason"] == ""
+    assert state["tool_successes"] == 1
+    assert (
+        state["tool_errors"]
+        == [{"tool": "search_passages", "error_code": "tool_connection_error", "retryable": True}]
+        * 2
+    )
+    assert state["observations"].count("search_passages 执行失败（tool_connection_error）") == 2
+    for value in (state["observations"], state["tool_errors"]):
+        assert "SECRET" not in str(value) and "SELECT private" not in str(value)
+
+
+@pytest.mark.parametrize(
+    ("with_hits", "with_errors", "verdict", "action", "fixed", "partial"),
+    [
+        (True, True, "sufficient", "answer", None, True),
+        (True, True, "partial", "answer", None, True),
+        (True, True, "topical_only", "refuse", "no_evidence", False),
+        (True, True, "conflict", "clarify", "clarify", False),
+        (False, True, "insufficient", "refuse", "no_evidence", False),
+        (True, False, "sufficient", "answer", None, False),
+    ],
+)
+def test_agentic_audit_preserves_priority_and_evidence(
+    tmp_path, monkeypatch, with_hits, with_errors, verdict, action, fixed, partial
+) -> None:
+    hits = [_hit("doc:1")] if with_hits else []
+    errors = [{"error_code": "tool_timeout"}] * 2 if with_errors else []
+    monkeypatch.setattr(
+        agentic_nodes,
+        "audit_evidence",
+        lambda *_args, **_kwargs: {
+            "verdict": verdict,
+            "next_action": action,
+            "gaps": ["原有缺口"],
+            "relevance": 0.8,
+            "conflicts": [],
+        },
+    )
+    state = _agentic_input(hits=hits, tool_errors=errors, tool_successes=1)
+    result = agentic_nodes.agentic_audit(state, Runtime(context=make_deps(tmp_path)))
+    assert result["reranked_results"] == hits
+    assert result["next_action"] == action
+    assert result.get("fixed_reply") == fixed
+    assert result["partial"] is partial
+    assert result["coverage_gaps"] == ["原有缺口"] + (
+        ["部分检索工具暂不可用（tool_timeout）"] if errors and action == "answer" else []
+    )
 
 
 # ---- Adaptive 子图 ----
@@ -375,7 +514,7 @@ def test_adaptive_retry_failure_keeps_degraded_lane_and_marks_partial(tmp_path: 
     assert len(bad_records) == 2
     assert bad_records[0]["status"] == "ok" and bad_records[0]["summary"]["ok"] is False
     assert bad_records[1]["status"] == "degraded"
-    assert bad_records[1]["summary"]["error"] == "RuntimeError: retry-boom"
+    assert bad_records[1]["summary"]["error"] == "tool_execution_error"
     assert [hit["chunk_id"] for hit in output["reranked_results"]] == ["c1:0"]
     assert output["partial"] is True and output["evidence_sufficient"] is True
     assert output["coverage_gaps"] == ["q-bad"]
@@ -387,9 +526,10 @@ def test_adaptive_single_lane_exception_degrades_without_breaking_others(tmp_pat
         {"id": "bad", "type": "search_passages", "query": "q-bad"},
         {"id": "good", "type": "search_passages", "query": "q-good"},
     ]
+    secret = "SELECT private FROM vault; postgresql://u:SECRET@example.invalid/db"
     search = ScriptedSearch(
         script={
-            "q-bad": [RuntimeError("boom"), RuntimeError("boom")],
+            "q-bad": [RuntimeError(secret), RuntimeError(secret)],
             "q-good": [[_hit("c1:0")]],
         }
     )
@@ -403,8 +543,13 @@ def test_adaptive_single_lane_exception_degrades_without_breaking_others(tmp_pat
     ]
     assert len(bad_records) == 2
     assert all(r["status"] == "degraded" for r in bad_records)
-    assert all("动作 bad(search_passages) 执行失败：boom" in r["reason"] for r in bad_records)
-    assert all(r["summary"]["error"] == "RuntimeError: boom" for r in bad_records)
+    assert all(
+        "动作 bad(search_passages) 执行失败：tool_execution_error" in r["reason"]
+        for r in bad_records
+    )
+    assert all(r["summary"]["error"] == "tool_execution_error" for r in bad_records)
+    projected = project_trace({"steps": output["trace"]})
+    assert "SECRET" not in str(projected) and "SELECT private" not in str(projected)
     good_records = [
         r
         for r in output["trace"]

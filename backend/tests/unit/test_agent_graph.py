@@ -27,7 +27,12 @@ from rag_agent.agent.nodes.answer import EMPTY_FALLBACK, quality_gate
 from rag_agent.agent.planning.prompts import PLAN_SYSTEM
 from rag_agent.agent.planning.types import CHITCHAT_FALLBACK, MAX_STANDARD_RETRIES
 from rag_agent.agent.runtime import GRAPH_RECURSION_LIMIT, AgentRuntime
-from rag_agent.rag.generation.prompts import FALLBACK_HEADER, NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY
+from rag_agent.rag.generation.prompts import (
+    FALLBACK_HEADER,
+    NO_EVIDENCE_REPLY,
+    OUT_OF_SCOPE_REPLY,
+    TOOL_UNAVAILABLE_REPLY,
+)
 
 TEST_USER = "11111111-1111-1111-1111-111111111111"
 
@@ -322,6 +327,42 @@ def test_agentic_calls_passage_search(tmp_path: Path) -> None:
     assert "execute_agentic" not in _nodes(events)
     assert any(kind == "dense" and query == "考勤审批" for kind, query, _ in search.queries)
     assert _done(events)["response"]["mode"] == "agentic"
+
+
+def test_agentic_all_tools_unavailable_returns_fixed_done(tmp_path: Path) -> None:
+    chat = FakeChat(
+        needs_plan=True,
+        plan={
+            "rewritten_query": "对比两份制度",
+            "task": "compare",
+            "evidence_kind": "mixed",
+            "mode": "agentic",
+            "actions": [{"type": "search_passages", "query": "对比两份制度"}],
+            "signals": {"needs_iteration": True, "multi_doc": True},
+        },
+        agentic=[
+            {"action": "tool", "name": "search_passages", "query": "考勤审批"},
+            {"action": "tool", "name": "search_passages", "query": "印章审批"},
+        ],
+    )
+
+    class UnavailableSearch(FakeSearch):
+        def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
+            raise unavailable()
+
+    runtime = _runtime(tmp_path, chat=chat, search=UnavailableSearch())
+    events = _run(runtime, "这两份制度审批有何不同")
+    response = _done(events)["response"]
+    assert response["answer"] == TOOL_UNAVAILABLE_REPLY
+    assert response["citations"] == []
+    assert response["partial"] is False
+    assert _nodes(events)[-4:] == [
+        "agentic_audit",
+        "reply_fixed",
+        "format_response",
+        "persist_trace",
+    ]
+    assert not chat.stream_calls
 
 
 # ---- 辅助调用 ----
@@ -1828,18 +1869,15 @@ def test_subgraph_exception_saves_steps_consistent_with_runtime(tmp_path: Path) 
     runtime = _runtime(tmp_path, chat=chat, search=RaisingSearch({"坏查询"}), traces=traces)
     events = _run(runtime, "迟到怎么处理？", session_id="s-exception")
 
-    assert events[-1]["event"] == "error"
+    assert events[-1]["event"] == "done"
     steps = [e["data"] for e in events if e["event"] == "node"]
     saved = traces.saved[0]
-    assert saved["status"] == "error" and saved["error"].startswith("agentic_tool:")
+    assert saved["status"] == "ok"
     assert saved["steps"] == steps
-    assert [s["node"] for s in steps] == [
-        "initialize",
-        "fast_route",
-        "plan_request",
-        "agentic_decide",
-    ]
-    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == 48
+    node_names = [s["node"] for s in steps]
+    assert node_names[:4] == ["initialize", "fast_route", "plan_request", "agentic_decide"]
+    assert "agentic_tool" in node_names and "agentic_audit" in node_names
+    assert sum(s.get("usage", {}).get("total_tokens", 0) for s in steps) == 64
 
 
 # ---- 递归上限与最深路径（AC-9） ----
