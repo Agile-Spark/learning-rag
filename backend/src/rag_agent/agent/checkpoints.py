@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
-from functools import partial
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -102,13 +102,25 @@ async def adelete_thread(checkpointer: BaseCheckpointSaver, thread_id: str) -> N
     await checkpointer.adelete_thread(thread_id)
 
 
+@asynccontextmanager
+async def acheckpoint_transaction(
+    saver: AsyncPostgresSaver,
+) -> AsyncIterator[tuple[AsyncConnection, AsyncPostgresSaver]]:
+    source = saver.conn
+    is_pool = isinstance(source, AsyncConnectionPool)
+    connection = source.connection() if is_pool else nullcontext(source)
+    async with nullcontext() if is_pool else saver.lock, connection as conn:
+        async with conn.transaction():
+            yield conn, AsyncPostgresSaver(conn, serde=saver.serde)
+
+
 class CompletedTurnSaver(BaseCheckpointSaver):
     """在图成功退出后提交本轮写入。LangGraph 的 exit 模式在取消时也会调用 saver。"""
 
     def __init__(self, saver: BaseCheckpointSaver) -> None:
         super().__init__(serde=saver.serde)
         self._saver = saver
-        self._writes: list[Callable[[], Awaitable[Any]]] = []
+        self._writes: list[Callable[[BaseCheckpointSaver], Awaitable[Any]]] = []
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return await self._saver.aget_tuple(config)
@@ -123,7 +135,7 @@ class CompletedTurnSaver(BaseCheckpointSaver):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
-        self._writes.append(partial(self._saver.aput, config, checkpoint, metadata, new_versions))
+        self._writes.append(lambda saver: saver.aput(config, checkpoint, metadata, new_versions))
         return {
             "configurable": {
                 "thread_id": config["configurable"]["thread_id"],
@@ -139,9 +151,10 @@ class CompletedTurnSaver(BaseCheckpointSaver):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        self._writes.append(partial(self._saver.aput_writes, config, writes, task_id, task_path))
+        self._writes.append(lambda saver: saver.aput_writes(config, writes, task_id, task_path))
 
-    async def commit(self) -> None:
+    async def commit(self, saver: BaseCheckpointSaver | None = None) -> None:
+        target = self._saver if saver is None else saver
         for write in self._writes:
-            await write()
+            await write(target)
         self._writes.clear()

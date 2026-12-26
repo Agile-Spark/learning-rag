@@ -131,28 +131,29 @@ class _ChatResponse(Response):
             executor, sessions.begin, owner, self.body_params.question, self.body_params.session_id
         )
         started = False
-        release_task: asyncio.Task[None] | None = None
+        release_task: asyncio.Task[bool] | None = None
 
-        async def do_release() -> None:
+        async def do_release() -> bool:
             try:
                 authorized = await begin
             except Exception:
-                return
+                return False
             else:
                 try:
-                    await loop.run_in_executor(
+                    return await loop.run_in_executor(
                         executor, partial(sessions.release, authorized, started=started)
                     )
                 except Exception:
                     logger.exception("释放对话租约失败 request_id=%s", authorized.request_id)
+                    return False
             finally:
                 sem.release()
 
-        async def release() -> None:
+        async def release() -> bool:
             nonlocal release_task
             if release_task is None:
                 release_task = asyncio.create_task(do_release())
-            await asyncio.shield(release_task)
+            return await asyncio.shield(release_task)
 
         terminal_frame = b""
 
@@ -166,11 +167,28 @@ class _ChatResponse(Response):
                     terminal_frame = payload
                     return
                 if not message.get("more_body"):
-                    await release()
+                    released = await release()
+                    if terminal_frame.startswith(b"event: done\n") and not released:
+                        frame = _sse(
+                            {
+                                "event": "error",
+                                "data": {
+                                    "code": "internal",
+                                    "message": "服务内部错误，请稍后重试。",
+                                    "request_id": begin.result().request_id,
+                                },
+                            }
+                        )
+                        terminal_frame = (frame or "").encode()
                     if terminal_frame:
                         message = {**message, "body": terminal_frame}
+            if disconnect.done():
+                raise OSError("client disconnected")
             await send(message)
-            if is_body and message.get("body"):
+            if is_body and message.get("body") and not started:
+                # Uvicorn 可能丢弃断连期间的 send 并正常返回。
+                if disconnect.done():
+                    raise OSError("client disconnected")
                 started = True
 
         async def serve() -> None:

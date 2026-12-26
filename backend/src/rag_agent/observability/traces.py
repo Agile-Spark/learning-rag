@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from psycopg import sql
+from psycopg import AsyncConnection, sql
 from psycopg_pool import ConnectionPool
 
 from rag_agent.infrastructure.db.connect import borrow_connection
@@ -62,37 +62,47 @@ class TraceStore:
 
     def save(self, trace: dict[str, Any]) -> None:
         """写入一条轨迹。同一主体/会话/请求的重复写入是幂等的，不能覆盖他人记录。"""
+        query, params = self._insert(trace)
         with borrow_connection(self._database_url, self._pool) as conn:
-            conn.execute(
-                sql.SQL(
-                    """
-                    INSERT INTO {}.agent_traces
-                        (trace_id, request_id, session_id, user_id, question, intent,
-                         status, answer, error, steps, latency_ms)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
-                    ON CONFLICT (trace_id) DO UPDATE SET
-                        intent = EXCLUDED.intent, status = EXCLUDED.status,
-                        answer = EXCLUDED.answer, error = EXCLUDED.error,
-                        steps = EXCLUDED.steps, latency_ms = EXCLUDED.latency_ms
-                    WHERE {}.agent_traces.session_id = EXCLUDED.session_id
-                      AND {}.agent_traces.user_id = EXCLUDED.user_id
-                      AND {}.agent_traces.request_id = EXCLUDED.request_id
-                    """
-                ).format(self._schema, self._schema, self._schema, self._schema),
-                (
-                    trace["trace_id"],
-                    trace["request_id"],
-                    trace["session_id"],
-                    trace["user_id"],
-                    trace["question"],
-                    trace.get("intent"),
-                    trace["status"],
-                    trace.get("answer"),
-                    trace.get("error"),
-                    json.dumps(trace["steps"], ensure_ascii=False, default=str),
-                    int(trace["latency_ms"]),
-                ),
-            )
+            conn.execute(query, params)
+
+    async def asave_in_transaction(self, conn: AsyncConnection, trace: dict[str, Any]) -> None:
+        query, params = self._insert(trace)
+        result = await conn.execute(query, params)
+        if result.rowcount != 1:
+            raise ValueError("轨迹 ID 已被其他请求使用。")
+
+    def _insert(self, trace: dict[str, Any]) -> tuple[sql.Composed, tuple[Any, ...]]:
+        return (
+            sql.SQL(
+                """
+            INSERT INTO {}.agent_traces
+                (trace_id, request_id, session_id, user_id, question, intent,
+                 status, answer, error, steps, latency_ms)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+            ON CONFLICT (trace_id) DO UPDATE SET
+                intent = EXCLUDED.intent, status = EXCLUDED.status,
+                answer = EXCLUDED.answer, error = EXCLUDED.error,
+                steps = EXCLUDED.steps, latency_ms = EXCLUDED.latency_ms
+            WHERE {}.agent_traces.session_id = EXCLUDED.session_id
+              AND {}.agent_traces.user_id = EXCLUDED.user_id
+              AND {}.agent_traces.request_id = EXCLUDED.request_id
+            """
+            ).format(self._schema, self._schema, self._schema, self._schema),
+            (
+                trace["trace_id"],
+                trace["request_id"],
+                trace["session_id"],
+                trace["user_id"],
+                trace["question"],
+                trace.get("intent"),
+                trace["status"],
+                trace.get("answer"),
+                trace.get("error"),
+                json.dumps(trace["steps"], ensure_ascii=False, default=str),
+                int(trace["latency_ms"]),
+            ),
+        )
 
     def owned_totals(self, session_id: str, user_id: str) -> dict[str, Any]:
         with borrow_connection(self._database_url, self._pool) as conn:

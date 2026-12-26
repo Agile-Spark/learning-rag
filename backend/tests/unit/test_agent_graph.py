@@ -519,13 +519,11 @@ async def test_unexpected_errors_do_not_leak_details(tmp_path: Path) -> None:
     assert events[-1]["data"] == {"code": "internal", "message": "服务内部错误，请稍后重试。"}
 
 
-async def test_trace_persistence_failure_does_not_break_the_answer(tmp_path: Path) -> None:
-    events = await _run(_runtime(tmp_path, traces=FakeTraces(fail=True)), "迟到怎么处理？")
-    persist = next(
-        e["data"] for e in events if e["event"] == "node" and e["data"]["node"] == "persist_trace"
-    )
-    assert persist["node"] == "persist_trace" and persist["status"] == "ok"
-    assert _done(events)["response"]["answer"]
+async def test_trace_persistence_failure_keeps_history_unchanged(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path, traces=FakeTraces(fail=True))
+    events = await _run(runtime, "迟到怎么处理？", session_id="trace-error")
+    assert events[-1]["event"] == "error"
+    assert await runtime.ahistory(personal_thread_id("trace-error")) == []
 
 
 # ---- 多轮对话 ----

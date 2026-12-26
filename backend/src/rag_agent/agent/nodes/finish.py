@@ -85,7 +85,7 @@ async def persist_trace(state: AgentState, runtime: Runtime[AgentDeps]) -> dict[
     update: dict[str, Any] = {"trace_id": trace_id}
     if deps.traces is None:
         return update
-    # 只组装记录，真正落库由 runtime 在发出 done 之后异步执行，避免拖住主链路。
+    # 只组装记录，由 runtime 在发出 done 前与本轮 checkpoint 一起落库。
     update["trace_record"] = {
         "trace_id": trace_id,
         "request_id": state["request_id"],

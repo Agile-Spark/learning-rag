@@ -23,6 +23,7 @@ from typing import Any, cast
 from anyio import CancelScope
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.graph.state import CompiledStateGraph
 
@@ -30,6 +31,7 @@ from rag_agent.agent.authorized import AuthorizedChat, evaluation_context
 from rag_agent.agent.checkpoints import (
     AsyncCheckpointPool,
     CompletedTurnSaver,
+    acheckpoint_transaction,
     adelete_thread,
     ahistory_from_checkpointer,
     aopen_checkpointer,
@@ -44,6 +46,7 @@ from rag_agent.observability.langsmith import (
     configure_langsmith,
     flush_langsmith,
 )
+from rag_agent.observability.traces import TraceStore
 
 logger = logging.getLogger(__name__)
 
@@ -218,11 +221,7 @@ class AgentRuntime:
                 yield event
 
             # 进入提交后，断连不能在 checkpoint 与成功轨迹之间截断本轮。
-            async def commit_turn() -> None:
-                await saver.commit()
-                await run_in_search_executor(self._deps, self._save_ok_trace, trace_record)
-
-            commit = asyncio.create_task(commit_turn())
+            commit = asyncio.create_task(self._commit_turn(saver, trace_record))
             with CancelScope(shield=True):
                 try:
                     await asyncio.shield(commit)
@@ -267,13 +266,20 @@ class AgentRuntime:
             async for event in stream:
                 yield event
 
-    def _save_ok_trace(self, record: dict[str, Any] | None) -> None:
-        if record is None or self._deps.traces is None:
-            return
-        try:
-            self._deps.traces.save(record)
-        except Exception:
-            logger.exception("轨迹落库失败 trace_id=%s", record.get("trace_id"))
+    async def _commit_turn(
+        self, saver: CompletedTurnSaver, trace_record: dict[str, Any] | None
+    ) -> None:
+        traces = self._deps.traces
+        if trace_record is not None and traces is not None:
+            if isinstance(self._checkpointer, AsyncPostgresSaver) and isinstance(
+                traces, TraceStore
+            ):
+                async with acheckpoint_transaction(self._checkpointer) as (conn, target):
+                    await saver.commit(target)
+                    await traces.asave_in_transaction(conn, trace_record)
+                return
+            await run_in_search_executor(self._deps, traces.save, trace_record)
+        await saver.commit()
 
     def _save_failed_trace(
         self,

@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
@@ -15,7 +16,7 @@ from uuid import UUID
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from psycopg import Connection, Error, sql, waiting
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from rag_agent.agent.authorized import (
     AuthorizedChat,
@@ -362,41 +363,41 @@ class ChatSessionService:
             raise NotFoundError("会话不存在。")
         return row
 
-    def release(self, chat: AuthorizedChat, *, started: bool) -> None:
+    def release(self, chat: AuthorizedChat, *, started: bool) -> bool:
         if chat.is_evaluation:
-            return
+            return True
         hide_unstarted_create = chat.created and not started
-        if self._lease_keeper is not None:
-            self._lease_keeper.unregister(chat.session_id, chat.request_id)
-        with borrow_connection(self._database_url, self._pool) as conn:
-            if hide_unstarted_create:
-                conn.execute(
+        state = "deleted" if hide_unstarted_create else "ready"
+        try:
+            with ExitStack() as stack:
+                try:
+                    conn = stack.enter_context(borrow_connection(self._database_url, self._pool))
+                except PoolTimeout:
+                    conn = stack.enter_context(borrow_connection(self._database_url, self._pool))
+                updated = conn.execute(
                     self._sql(
                         """
                         UPDATE {}.chat_sessions
-                        SET state = 'deleted', active_request_id = NULL,
-                            lease_expires_at = NULL, title = '',
-                            updated_at = NOW()
+                        SET state = %s, active_request_id = NULL,
+                            lease_expires_at = NULL, updated_at = NOW(),
+                            title = CASE WHEN %s THEN '' ELSE title END
                         WHERE session_id = %s AND owner_id = %s
                           AND state = 'running' AND active_request_id = %s
                         """
                     ),
-                    (chat.session_id, UUID(chat.user_id), chat.request_id),
-                )
-            else:
-                conn.execute(
-                    self._sql(
-                        """
-                        UPDATE {}.chat_sessions
-                        SET state = 'ready', active_request_id = NULL,
-                            lease_expires_at = NULL, updated_at = NOW()
-                        WHERE session_id = %s AND owner_id = %s
-                          AND state = 'running' AND active_request_id = %s
-                        """
+                    (
+                        state,
+                        hide_unstarted_create,
+                        chat.session_id,
+                        UUID(chat.user_id),
+                        chat.request_id,
                     ),
-                    (chat.session_id, UUID(chat.user_id), chat.request_id),
                 )
-            conn.commit()
+                conn.commit()
+                return updated.rowcount == 1
+        finally:
+            if self._lease_keeper is not None:
+                self._lease_keeper.unregister(chat.session_id, chat.request_id)
 
     def begin_delete(self, owner_id: UUID, session_id: str) -> AuthorizedChat:
         with borrow_connection(self._database_url, self._pool) as conn:
